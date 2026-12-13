@@ -123,13 +123,13 @@ pub fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) ->
 mod tests {
     use super::*;
     use crate::config::{RootPort, Size, State};
-    use crate::pci::recording_irq;
+    use crate::pci::{IoEvents, recording_irq};
     use std::num::NonZeroU8;
     use vm_memory::GuestAddress;
 
     fn setup() -> (Fabric, Vm) {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let fabric = Fabric::new(recording_irq().0, mem);
+        let fabric = Fabric::new(recording_irq().0, mem, IoEvents::new(|_, _| {}));
         let rp = |id: &str| {
             Device::RootPort(RootPort {
                 id: id.into(),

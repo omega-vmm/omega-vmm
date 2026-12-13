@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -57,6 +58,8 @@ pub enum Device {
     RootPort(RootPort),
     Switch(Switch),
     VfioUser(VfioUser),
+    Net(Net),
+    Disk(Disk),
 }
 
 /// A hot-plug slot on bus 0.
@@ -85,6 +88,36 @@ pub struct VfioUser {
     pub vfs: Vec<PathBuf>,
 }
 
+/// virtio-net on a tap, one tap queue per queue pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Net {
+    pub tap: String,
+    /// Random if not given.
+    #[serde(default)]
+    pub mac: Option<Mac>,
+    #[serde(default = "one")]
+    pub queues: NonZeroU8,
+}
+
+/// virtio-blk on a file or block device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disk {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+    #[serde(default = "one")]
+    pub queues: NonZeroU8,
+    /// What the guest reads as its serial number, up to 20 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+}
+
+const fn one() -> NonZeroU8 {
+    NonZeroU8::MIN
+}
+
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -98,6 +131,8 @@ impl fmt::Display for Device {
                     n => write!(f, " ({n} VFs)"),
                 }
             }
+            Self::Net(n) => write!(f, "net on tap {}", n.tap),
+            Self::Disk(d) => write!(f, "disk {}", d.path.display()),
         }
     }
 }
@@ -157,6 +192,60 @@ impl FromStr for ConsoleTo {
                 _ => Err("expected tty, file=PATH or off".into()),
             },
         }
+    }
+}
+
+/// A MAC address, written as six hex bytes: "52:54:00:12:34:56".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Mac(pub [u8; 6]);
+
+impl Mac {
+    /// A random unicast address, locally administered.
+    pub fn random() -> Self {
+        // A hasher's keys are random.
+        let bits = RandomState::new().build_hasher().finish().to_le_bytes();
+        let mut mac = [0; 6];
+        mac.copy_from_slice(&bits[..6]);
+        mac[0] = mac[0] & 0xfc | 0x02;
+        Self(mac)
+    }
+}
+
+impl FromStr for Mac {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let bytes: Vec<u8> = s
+            .split(':')
+            .map(|b| u8::from_str_radix(b, 16))
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("MAC address {s:?}"))?;
+        let bytes = bytes.try_into().ok();
+        Ok(Self(bytes.with_context(|| {
+            format!("MAC address {s:?} is not 6 bytes")
+        })?))
+    }
+}
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes: Vec<String> = self.0.iter().map(|b| format!("{b:02x}")).collect();
+        f.write_str(&bytes.join(":"))
+    }
+}
+
+impl TryFrom<String> for Mac {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<Mac> for String {
+    fn from(m: Mac) -> Self {
+        m.to_string()
     }
 }
 
@@ -233,6 +322,20 @@ pub struct Devices {
         value_parser = vfio_user
     )]
     vfio_user: Vec<Placed>,
+    /// virtio-net on a tap; more than one queue pair needs a multi-queue tap.
+    #[arg(
+        long = "net",
+        value_name = "tap=NAME[,mac=MAC][,queues=N][,bus=PORT]",
+        value_parser = net
+    )]
+    net: Vec<Placed>,
+    /// virtio-blk on a file or block device.
+    #[arg(
+        long = "disk",
+        value_name = "path=PATH[,readonly=on][,queues=N][,serial=TEXT][,bus=PORT]",
+        value_parser = disk
+    )]
+    disk: Vec<Placed>,
 }
 
 impl Devices {
@@ -242,7 +345,8 @@ impl Devices {
         let mut below = BTreeMap::new();
         let mut roots = Vec::new();
         let all = self.root_ports.into_iter().chain(self.switches);
-        for Placed { bus, device } in all.chain(self.vfio_user) {
+        let endpoints = self.vfio_user.into_iter().chain(self.net).chain(self.disk);
+        for Placed { bus, device } in all.chain(endpoints) {
             match bus {
                 None => roots.push(device),
                 Some(port) => {
@@ -283,7 +387,7 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
             }
             Device::Switch(s)
         }
-        d @ Device::VfioUser(_) => d,
+        d @ (Device::VfioUser(_) | Device::Net(_) | Device::Disk(_)) => d,
     }
 }
 
@@ -339,6 +443,40 @@ fn vfio_user(s: &str) -> Result<Placed> {
     let device = Device::VfioUser(VfioUser {
         socket: required(&mut o, "socket")?.into(),
         vfs,
+    });
+    let bus = o.remove("bus").map(String::from);
+    Ok(Placed { bus, device })
+}
+
+fn queues(options: &mut BTreeMap<&str, &str>) -> Result<NonZeroU8> {
+    options
+        .remove("queues")
+        .map_or(Ok(NonZeroU8::MIN), |n| n.parse().context("queues="))
+}
+
+fn net(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["tap", "mac", "queues", "bus"])?;
+    let device = Device::Net(Net {
+        tap: required(&mut o, "tap")?,
+        mac: o.remove("mac").map(str::parse).transpose()?,
+        queues: queues(&mut o)?,
+    });
+    let bus = o.remove("bus").map(String::from);
+    Ok(Placed { bus, device })
+}
+
+fn disk(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["path", "readonly", "queues", "serial", "bus"])?;
+    let readonly = match o.remove("readonly") {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(v) => bail!("readonly={v}: expected on or off"),
+    };
+    let device = Device::Disk(Disk {
+        path: required(&mut o, "path")?.into(),
+        readonly,
+        queues: queues(&mut o)?,
+        serial: o.remove("serial").map(String::from),
     });
     let bus = o.remove("bus").map(String::from);
     Ok(Placed { bus, device })
@@ -431,6 +569,36 @@ mod tests {
         assert_eq!(s.ports, [None, Some(vfio("a"))]);
         let two = Flags::try_parse_from("--vfio-user socket=a --vfio-user socket=b".split(' '));
         assert!(two.unwrap().devices.subtree().is_err());
+    }
+
+    #[test]
+    fn virtio_flags() {
+        let pci = assemble(
+            "--root-port id=rp0 --net tap=t0,mac=52:54:00:00:00:01,queues=2,bus=rp0 \
+             --disk path=d.img,readonly=on,serial=0001",
+        )
+        .unwrap();
+        let net = Device::Net(Net {
+            tap: "t0".into(),
+            mac: Some(Mac([0x52, 0x54, 0, 0, 0, 1])),
+            queues: NonZeroU8::new(2).unwrap(),
+        });
+        let disk = Device::Disk(Disk {
+            path: "d.img".into(),
+            readonly: true,
+            queues: NonZeroU8::MIN,
+            serial: Some("0001".into()),
+        });
+        let rp = Device::RootPort(RootPort {
+            id: "rp0".into(),
+            device: Some(Box::new(net)),
+        });
+        assert_eq!(pci, [rp, disk]);
+        assert!(assemble("--net tap=t,mac=52:54").is_err());
+        assert!(assemble("--disk path=d,readonly=yes").is_err());
+        let json = serde_json::to_string(&pci).unwrap();
+        assert!(json.contains(r#""mac":"52:54:00:00:00:01""#), "{json}");
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
     }
 
     #[test]

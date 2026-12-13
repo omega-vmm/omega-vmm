@@ -13,6 +13,7 @@ const CMD_RW: u32 = 0x0546;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum PortType {
+    Endpoint = 0,
     RootPort = 4,
     Upstream = 5,
     Downstream = 6,

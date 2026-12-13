@@ -21,6 +21,7 @@ use port::Port;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use vmm_sys_util::eventfd::EventFd;
 
 pub(crate) const VENDOR: u16 = 0x1234;
 pub(crate) const HOST_BRIDGE: PciId = PciId {
@@ -125,6 +126,44 @@ pub(crate) trait Device: Send + fmt::Debug {
     /// Appends each hot-plug port at or below this device, which is at
     /// `at` once its bus is numbered.
     fn ports(&self, _at: Option<Bdf>, _out: &mut Vec<Status>) {}
+    /// Appends each doorbell that a memory write from the CPU would reach.
+    fn doorbells(&self, _out: &mut Vec<Doorbell>) {}
+}
+
+/// An address whose writes only signal `fd`, so the hypervisor can signal
+/// it without leaving the kernel.
+#[derive(Clone, Debug)]
+pub(crate) struct Doorbell {
+    pub addr: u64,
+    pub fd: Arc<EventFd>,
+}
+
+/// Has the hypervisor signal a doorbell itself (true), or stop (false).
+#[derive(Clone)]
+pub(crate) struct IoEvents(Arc<SetDoorbell>);
+
+type SetDoorbell = dyn Fn(&Doorbell, bool) + Send + Sync;
+
+impl IoEvents {
+    pub(crate) fn new(f: impl Fn(&Doorbell, bool) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn set(&self, doorbell: &Doorbell, on: bool) {
+        (self.0)(doorbell, on);
+    }
+}
+
+impl fmt::Debug for IoEvents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IoEvents")
+    }
+}
+
+impl PartialEq for Doorbell {
+    fn eq(&self, other: &Self) -> bool {
+        self.addr == other.addr && Arc::ptr_eq(&self.fd, &other.fd)
+    }
 }
 
 /// Delivers MSI writes.

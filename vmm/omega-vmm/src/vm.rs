@@ -1,10 +1,10 @@
 use crate::boot;
 use crate::fabric::Fabric;
 use crate::layout::{self, EXIT, PCI_CONFIG_IO, RESET, RESET_VALUE, S5, SLEEP_CONTROL};
-use crate::pci::{Access, Irq};
+use crate::pci::{Access, IoEvents, Irq};
 use anyhow::{Context, Result, anyhow};
 use kvm_bindings::{KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config, kvm_userspace_memory_region};
-use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
+use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
 use std::fs::File;
 use std::os::fd::FromRawFd;
@@ -104,6 +104,23 @@ impl Vm {
             };
             if let Err(e) = vm.signal_msi(msi) {
                 warn!("MSI {addr:#x} {data:#x}: {e}");
+            }
+        })
+    }
+
+    /// Doorbells as KVM ioeventfds: a write of any width to one signals
+    /// its eventfd without leaving the kernel.
+    pub(crate) fn io_events(&self) -> IoEvents {
+        let vm = Arc::clone(&self.fd);
+        IoEvents::new(move |d, on| {
+            let addr = IoEventAddress::Mmio(d.addr);
+            let result = if on {
+                vm.register_ioevent(&d.fd, &addr, NoDatamatch)
+            } else {
+                vm.unregister_ioevent(&d.fd, &addr, NoDatamatch)
+            };
+            if let Err(e) = result {
+                warn!("doorbell at {:#x}: {e}", d.addr);
             }
         })
     }

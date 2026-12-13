@@ -1,18 +1,108 @@
-//! A virtio PCI driver for the sim tests, and the tests every virtio chip
-//! passes.
+//! A virtio PCI driver for device tests, and the tests every virtio
+//! device passes, the chips' and the VMM's alike.
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! tests {
+    ($module:ident, $arg:expr; $($test:ident,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $crate::$module::$test($arg);
+            }
+        )*
+    };
+}
+
+pub mod blk;
 pub mod conformance;
+pub mod net;
 
 use pcie_bridge::chip::Chip;
-use pcie_bridge::rc::RootComplex;
-use pcie_bridge::testing::{self, BAR0, HOST, HOST_SIZE, PAGE};
+use pcie_bridge::rc::{MSI_WINDOW, RootComplex};
+pub use pcie_bridge::testing::{BAR0, HOST, HOST_SIZE, NOWHERE, PAGE, pattern};
 use pcie_spec::virtio::{self, common};
-use pcie_spec::{CAP_VENDOR, caps};
+use pcie_spec::{CAP_MSIX, CAP_VENDOR, CMD_BUS_MASTER, CMD_MEM, COMMAND, caps, find_cap, msix};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK,
 };
-use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use virtio_bindings::virtio_ring::{
+    VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+
+/// Features this driver never negotiates, since it implements neither.
+pub const UNSUPPORTED: u64 = 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
+
+/// One PCI function as a host sees it out of reset, with RAM at `HOST`
+/// and nothing else in memory. An access returns once the function has
+/// done the work it starts.
+pub trait Function {
+    fn cfg_read(&mut self, reg: u16) -> u32;
+    fn cfg_write(&mut self, reg: u16, be: u8, data: u32);
+    fn mem_read(&mut self, addr: u64, be: u8) -> u32;
+    fn mem_write(&mut self, addr: u64, be: u8, data: u32);
+    fn ram_read(&mut self, addr: u64, data: &mut [u8]);
+    fn ram_write(&mut self, addr: u64, data: &[u8]);
+    /// The data of each MSI-X message sent since the last call.
+    fn take_msis(&mut self) -> Vec<u32>;
+}
+
+/// The far end of a network device's wire.
+pub trait Wire {
+    /// Returns once the device has taken the frame or dropped it.
+    fn arrive(&mut self, frame: &[u8]);
+    /// The frames the device has sent since the last call.
+    fn sent(&mut self) -> Vec<Vec<u8>>;
+}
+
+/// Chip `C`, as `Function` has it.
+pub fn chip<C: Chip>() -> RootComplex<C> {
+    let mut rc = RootComplex::new(C::new(None));
+    rc.memory.map_ram(HOST, HOST_SIZE);
+    rc
+}
+
+impl<C: Chip> Function for RootComplex<C> {
+    fn cfg_read(&mut self, reg: u16) -> u32 {
+        Self::cfg_read(self, reg)
+    }
+
+    fn cfg_write(&mut self, reg: u16, be: u8, data: u32) {
+        Self::cfg_write(self, reg, be, data);
+    }
+
+    fn mem_read(&mut self, addr: u64, be: u8) -> u32 {
+        Self::mem_read(self, addr, be)
+    }
+
+    fn mem_write(&mut self, addr: u64, be: u8, data: u32) {
+        Self::mem_write(self, addr, be, data);
+    }
+
+    fn ram_read(&mut self, addr: u64, data: &mut [u8]) {
+        self.memory.read(addr, data).unwrap();
+    }
+
+    fn ram_write(&mut self, addr: u64, data: &[u8]) {
+        self.memory.write(addr, data).unwrap();
+    }
+
+    fn take_msis(&mut self) -> Vec<u32> {
+        Self::take_msis(self)
+    }
+}
+
+impl<C: Chip> Wire for RootComplex<C> {
+    fn arrive(&mut self, frame: &[u8]) {
+        self.link.push(frame.to_vec());
+        self.run();
+    }
+
+    fn sent(&mut self) -> Vec<Vec<u8>> {
+        self.link.take()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Buf {
@@ -33,9 +123,10 @@ pub struct Vq {
 }
 
 #[derive(Debug)]
-pub struct Driver<C: Chip> {
-    pub rc: RootComplex<C>,
+pub struct Driver<F> {
+    pub dev: F,
     pub vqs: Vec<Vq>,
+    pub vectors: u32,
     features: u64,
     common: u64,
     notify: u64,
@@ -45,15 +136,30 @@ pub struct Driver<C: Chip> {
     next: u64,
 }
 
-impl<C: Chip> Driver<C> {
-    /// Not started; `features` are those `start` negotiates.
-    pub fn new(features: u64) -> Self {
-        let mut rc = testing::master();
-        testing::enable_msix(&mut rc);
+impl<F: Function> Driver<F> {
+    /// With BAR0, bus mastering and MSI-X on, vector n sending data n; not
+    /// started. `features` are those `start` negotiates.
+    pub fn new(mut dev: F, features: u64) -> Self {
+        dev.cfg_write(pcie_spec::BAR0, 0xf, BAR0 as u32);
+        dev.cfg_write(COMMAND, 0x3, CMD_MEM | CMD_BUS_MASTER);
+        let cap = find_cap(|reg| dev.cfg_read(reg), CAP_MSIX).expect("an MSI-X capability");
+        let table = dev.cfg_read(cap + msix::TABLE);
+        assert_eq!(table & 7, 0, "the MSI-X table in BAR0");
+        let table = BAR0 + u64::from(table);
+        let vectors = (dev.cfg_read(cap) >> 16 & 0x7ff) + 1;
+        for v in 0..vectors {
+            let entry = table + 16 * u64::from(v);
+            dev.mem_write(entry, 0xf, MSI_WINDOW.start as u32);
+            dev.mem_write(entry + 4, 0xf, (MSI_WINDOW.start >> 32) as u32);
+            dev.mem_write(entry + 8, 0xf, v);
+            dev.mem_write(entry + 12, 0xf, 0);
+        }
+        dev.cfg_write(cap, 0x8, msix::ENABLE);
 
         let mut d = Self {
-            rc,
+            dev,
             vqs: Vec::new(),
+            vectors,
             features,
             common: 0,
             notify: 0,
@@ -74,29 +180,29 @@ impl<C: Chip> Driver<C> {
         d
     }
 
-    pub fn ready(features: u64) -> Self {
-        let mut d = Self::new(features);
+    pub fn ready(dev: F, features: u64) -> Self {
+        let mut d = Self::new(dev, features);
         d.start();
         d
     }
 
     fn find_structures(&mut self) {
-        let structures: Vec<u16> = caps(|reg| self.rc.cfg_read(reg))
+        let structures: Vec<u16> = caps(|reg| self.dev.cfg_read(reg))
             .filter(|&(id, _)| id == CAP_VENDOR)
             .map(|(_, at)| at)
             .collect();
         for at in structures {
-            let field = |rc: &mut RootComplex<C>, off: u16| {
+            let field = |dev: &mut F, off: u16| {
                 let reg = at + off;
-                rc.cfg_read(reg & !3) >> (8 * (reg & 3))
+                dev.cfg_read(reg & !3) >> (8 * (reg & 3))
             };
-            assert_eq!(field(&mut self.rc, virtio::CAP_BAR) as u8, 0, "in BAR0");
-            let offset = u64::from(field(&mut self.rc, virtio::CAP_OFFSET));
-            match field(&mut self.rc, virtio::CAP_CFG_TYPE) as u8 {
+            assert_eq!(field(&mut self.dev, virtio::CAP_BAR) as u8, 0, "in BAR0");
+            let offset = u64::from(field(&mut self.dev, virtio::CAP_OFFSET));
+            match field(&mut self.dev, virtio::CAP_CFG_TYPE) as u8 {
                 virtio::COMMON_CFG => self.common = offset,
                 virtio::NOTIFY_CFG => {
                     self.notify = offset;
-                    let multiplier = field(&mut self.rc, virtio::CAP_NOTIFY_MULTIPLIER);
+                    let multiplier = field(&mut self.dev, virtio::CAP_NOTIFY_MULTIPLIER);
                     self.notify_multiplier = u64::from(multiplier);
                 }
                 virtio::ISR_CFG => self.isr = offset,
@@ -120,7 +226,7 @@ impl<C: Chip> Driver<C> {
                 | VIRTIO_CONFIG_S_FEATURES_OK
                 | VIRTIO_CONFIG_S_DRIVER_OK,
         );
-        self.rc.take_msis();
+        self.dev.take_msis();
     }
 
     pub fn alloc(&mut self, len: u64, align: u64) -> u64 {
@@ -146,7 +252,7 @@ impl<C: Chip> Driver<C> {
         if size == 8 {
             return self.bar(offset, 4) | self.bar(offset + 4, 4) << 32;
         }
-        let dw = self.rc.mem_read(BAR0 + (offset & !3), 0xf);
+        let dw = self.dev.mem_read(BAR0 + (offset & !3), 0xf);
         let v = dw >> (8 * (offset & 3));
         u64::from(if size == 4 {
             v
@@ -162,7 +268,7 @@ impl<C: Chip> Driver<C> {
         }
         let lane = offset & 3;
         let be = ((1_u8 << size) - 1) << lane;
-        self.rc
+        self.dev
             .mem_write(BAR0 + (offset & !3), be, (value as u32) << (8 * lane));
     }
 
@@ -236,12 +342,12 @@ impl<C: Chip> Driver<C> {
 
     pub fn mem(&mut self, addr: u64, len: usize) -> Vec<u8> {
         let mut b = vec![0; len];
-        self.rc.memory.read(addr, &mut b).unwrap();
+        self.dev.ram_read(addr, &mut b);
         b
     }
 
     pub fn set_mem(&mut self, addr: u64, data: &[u8]) {
-        self.rc.memory.write(addr, data).unwrap();
+        self.dev.ram_write(addr, data);
     }
 
     fn mem16(&mut self, addr: u64) -> u16 {

@@ -5,39 +5,37 @@ mod acpi;
 pub mod api;
 mod boot;
 pub mod config;
-mod console;
 mod fabric;
 mod layout;
 mod pci;
 mod vfio;
+mod virtio;
 mod vm;
 
 use anyhow::{Context, Result};
 use config::{ConsoleTo, Vm};
-use console::{Console, Stdin};
 use fabric::Fabric;
 use log::{info, warn};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use virtio::{Console, Stdin};
 
 /// Boots `config` and runs it until the guest stops it; returns the exit
 /// status for vmm.
 pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Result<u8> {
     let vm = vm::Vm::new(config.memory.0)?;
-    let fabric = Arc::new(Fabric::new(vm.irq(), vm.mem.clone()));
-    let add_console = |out: Box<dyn Write + Send>| {
-        let console = Console::new(vm.mem.clone(), out, vm.irq());
-        let input = console.input();
+    let fabric = Arc::new(Fabric::new(vm.irq(), vm.mem.clone(), vm.io_events()));
+    let add_console = |out: Box<dyn Write + Send>, input: bool| {
+        let (console, input) = Console::new(out, input)?;
         fabric.add(Box::new(console)).map(|()| input)
     };
     let input = match console {
-        ConsoleTo::Tty => Some(add_console(Box::new(std::io::stdout()))?),
+        ConsoleTo::Tty => add_console(Box::new(std::io::stdout()), true)?,
         ConsoleTo::File(path) => {
             let file = File::create(path).with_context(|| path.display().to_string())?;
-            add_console(Box::new(file))?;
-            None
+            add_console(Box::new(file), false)?
         }
         ConsoleTo::Off => None,
     };

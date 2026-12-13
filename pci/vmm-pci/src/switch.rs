@@ -1,7 +1,7 @@
 use super::bridge::Bridge;
 use super::config_space::PortType;
-use super::port::Port;
-use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Irq, UPSTREAM_PORT};
+use super::port::{self, Port};
+use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Doorbell, Irq, UPSTREAM_PORT};
 use crate::config;
 use crate::config::Status;
 
@@ -80,6 +80,12 @@ impl Device for Switch {
             id: self.id.clone(),
             ports: self.ports.0.iter().map(|p| p.device()).collect(),
         }))
+    }
+
+    fn doorbells(&self, out: &mut Vec<Doorbell>) {
+        let from = out.len();
+        self.ports.doorbells(out);
+        port::forwarded(&self.upstream, out, from);
     }
 
     fn ports(&self, _at: Option<Bdf>, out: &mut Vec<Status>) {

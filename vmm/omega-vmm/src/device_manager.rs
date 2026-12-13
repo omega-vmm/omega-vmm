@@ -1,9 +1,12 @@
 use crate::config::{Device, Status};
+use crate::layout::ECAM;
+use crate::pci::config_space::PortType;
 use crate::pci::port::Port;
 use crate::pci::root::RootComplex;
 use crate::pci::switch::Switch;
-use crate::pci::{self, Access, Irq};
+use crate::pci::{self, Access, Doorbell, IoEvents, Irq};
 use crate::vfio::{Client, Vfio, VfioDevice};
+use crate::virtio::{Blk, Net, VirtioDevice, VirtioPci};
 use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -44,21 +47,42 @@ pub(crate) struct Fabric {
     irq: Irq,
     mem: GuestMemoryMmap,
     slots: AtomicU16,
+    io_events: IoEvents,
+    /// The doorbells the hypervisor signals: those the root complex can
+    /// reach as configuration last left it.
+    doorbells: Mutex<Vec<Doorbell>>,
 }
 
 impl Fabric {
-    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap) -> Self {
+    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Self {
         Self {
             root: Mutex::default(),
             irq,
             mem,
             slots: AtomicU16::new(1),
+            io_events,
+            doorbells: Mutex::default(),
         }
     }
 
-    /// Puts a device the VMM makes itself in the next slot of bus 0.
-    pub(crate) fn add(&self, dev: Box<dyn pci::Device>) -> anyhow::Result<()> {
+    /// Puts a virtio device the VMM makes itself in the next slot of bus 0.
+    pub(crate) fn add(&self, dev: Box<dyn VirtioDevice>) -> anyhow::Result<()> {
+        let dev = self.virtio(dev, true)?;
         self.root.lock().unwrap().add(dev)
+    }
+
+    /// Registers the doorbells `root` can now reach, and unregisters the
+    /// rest.
+    fn sync_doorbells(&self, root: &RootComplex) {
+        let now = root.doorbells();
+        let mut was = self.doorbells.lock().unwrap();
+        for d in was.iter().filter(|d| !now.contains(d)) {
+            self.io_events.set(d, false);
+        }
+        for d in now.iter().filter(|d| !was.contains(d)) {
+            self.io_events.set(d, true);
+        }
+        *was = now;
     }
 
     /// Adds bus 0's devices, then numbers the buses as firmware would.
@@ -77,11 +101,22 @@ impl Fabric {
     }
 
     pub(crate) fn mmio(&self, addr: u64, access: Access<'_>) {
-        self.root.lock().unwrap().mmio(addr, access);
+        let cfg_write = access.is_write() && ECAM.contains(&addr);
+        self.access(cfg_write, |root| root.mmio(addr, access));
     }
 
     pub(crate) fn pio(&self, port: u16, access: Access<'_>) {
-        self.root.lock().unwrap().pio(port, access);
+        let cfg_write = access.is_write() && port >= 0xcfc;
+        self.access(cfg_write, |root| root.pio(port, access));
+    }
+
+    /// A configuration write can change what the bridges forward.
+    fn access(&self, cfg_write: bool, f: impl FnOnce(&mut RootComplex)) {
+        let mut root = self.root.lock().unwrap();
+        f(&mut root);
+        if cfg_write {
+            self.sync_doorbells(&root);
+        }
     }
 
     /// Hot-adds `dev`, with everything below it, to an empty slot.
@@ -94,6 +129,7 @@ impl Fabric {
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
         port.plug(built).map_err(|_| Error::Occupied(id.into()))?;
+        self.sync_doorbells(&root);
         drop(root);
         self.port(id)
     }
@@ -105,6 +141,7 @@ impl Fabric {
         if !port.unplug() {
             return Err(Error::Empty(id.into()));
         }
+        self.sync_doorbells(&root);
         drop(root);
         self.port(id)
     }
@@ -176,7 +213,23 @@ impl Fabric {
                     .collect::<anyhow::Result<_>>()?;
                 Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq))
             }
+            Device::Net(n) => self.virtio(Box::new(Net::new(n)?), on_bus0)?,
+            Device::Disk(d) => self.virtio(Box::new(Blk::new(d)?), on_bus0)?,
         })
+    }
+
+    fn virtio(
+        &self,
+        dev: Box<dyn VirtioDevice>,
+        on_bus0: bool,
+    ) -> anyhow::Result<Box<dyn pci::Device>> {
+        let kind = if on_bus0 {
+            PortType::Integrated
+        } else {
+            PortType::Endpoint
+        };
+        let pci = VirtioPci::new(dev, kind, self.mem.clone(), self.irq.clone())?;
+        Ok(Box::new(pci))
     }
 
     fn slots(&self, n: u16) -> u16 {
@@ -194,7 +247,7 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
             out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
             s.ports.iter().flatten().collect()
         }
-        Device::VfioUser(_) => Vec::new(),
+        Device::VfioUser(_) | Device::Net(_) | Device::Disk(_) => Vec::new(),
     };
     for d in below {
         port_ids(d, out);

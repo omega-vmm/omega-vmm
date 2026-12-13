@@ -1,5 +1,5 @@
 use super::port::Port;
-use super::{Access, Bdf, Cfg, Device};
+use super::{Access, Bdf, Cfg, Device, Doorbell};
 use crate::config::Status;
 
 /// The devices on one bus, device n at index n.
@@ -43,6 +43,10 @@ impl<D: Device + ?Sized> Bus<D> {
 
     pub(crate) fn port(&mut self, id: &str) -> Option<&mut Port> {
         self.0.iter_mut().find_map(|d| d.port(id))
+    }
+
+    pub(crate) fn doorbells(&self, out: &mut Vec<Doorbell>) {
+        self.0.iter().for_each(|d| d.doorbells(out));
     }
 
     pub(crate) fn ports(&self, number: Option<u8>, out: &mut Vec<Status>) {

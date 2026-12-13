@@ -1,0 +1,140 @@
+use log::warn;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+/// What a worker thread does with the file descriptors it watches.
+pub(crate) trait Handler: Send + 'static {
+    /// Watches its descriptors and does the work already waiting.
+    fn start(&mut self, poll: &Poll);
+    fn event(&mut self, token: u64, events: EventSet, poll: &Poll);
+    /// Nothing to do until something outside changes.
+    fn idle(&self) -> bool;
+}
+
+/// The epoll set of a worker, as its handler changes it.
+#[derive(Debug)]
+pub(crate) struct Poll(Epoll);
+
+impl Poll {
+    /// Watches `fd` for `events`, or stops watching it if they are empty.
+    pub(crate) fn watch(&self, fd: &impl AsRawFd, token: u64, events: EventSet) {
+        self.ctl(fd.as_raw_fd(), token, events);
+    }
+
+    fn ctl(&self, fd: RawFd, token: u64, events: EventSet) {
+        let event = EpollEvent::new(events, token);
+        if events.is_empty() {
+            // Not Modify, which would still report errors and hang-ups.
+            drop(self.0.ctl(ControlOperation::Delete, fd, event));
+            return;
+        }
+        let result = self
+            .0
+            .ctl(ControlOperation::Modify, fd, event)
+            .or_else(|_| self.0.ctl(ControlOperation::Add, fd, event));
+        if let Err(e) = result {
+            warn!("epoll: {e}");
+        }
+    }
+}
+
+enum Ctl {
+    Stop,
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests wait for workers"))]
+    Settle(Sender<()>),
+}
+
+const WAKE: u64 = u64::MAX;
+
+/// A thread running a `Handler`, stopped when this drops.
+#[derive(Debug)]
+pub(crate) struct Worker {
+    ctl: Sender<Ctl>,
+    wake: EventFd,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(crate) fn spawn(name: String, mut handler: impl Handler) -> io::Result<Self> {
+        let poll = Poll(Epoll::new()?);
+        let wake = EventFd::new(EFD_NONBLOCK)?;
+        poll.watch(&wake, WAKE, EventSet::IN);
+        let (ctl, rx) = mpsc::channel();
+        let woken = wake.try_clone()?;
+        let thread = thread::Builder::new()
+            .name(name)
+            .spawn(move || run(&mut handler, &poll, &woken, &rx))?;
+        Ok(Self {
+            ctl,
+            wake,
+            thread: Some(thread),
+        })
+    }
+
+    /// Waits until the handler is idle.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.ctl.send(Ctl::Settle(tx)).is_ok() && self.wake.write(1).is_ok() {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the worker settles");
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.ctl.send(Ctl::Stop));
+        drop(self.wake.write(1));
+        if let Some(t) = self.thread.take() {
+            drop(t.join());
+        }
+    }
+}
+
+fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<Ctl>) {
+    handler.start(poll);
+    let mut events = [EpollEvent::default(); 64];
+    let mut settled = Vec::new();
+    loop {
+        let n = match poll.0.wait(-1, &mut events) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return warn!("epoll: {e}"),
+        };
+        for e in &events[..n] {
+            if e.data() != WAKE {
+                handler.event(e.data(), e.event_set(), poll);
+            }
+        }
+        if events[..n].iter().any(|e| e.data() == WAKE) {
+            drop(wake.read());
+            for c in ctl.try_iter() {
+                match c {
+                    Ctl::Stop => return,
+                    Ctl::Settle(done) => settled.push(done),
+                }
+            }
+        }
+        if !settled.is_empty() && handler.idle() {
+            for done in std::mem::take(&mut settled) {
+                _ = done.send(());
+            }
+        }
+    }
+}
+
+/// Whether a read of `fd` would not block.
+pub(crate) fn readable(fd: &impl AsRawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll reads and writes the one pollfd given.
+    unsafe { libc::poll(&raw mut p, 1, 0) > 0 }
+}

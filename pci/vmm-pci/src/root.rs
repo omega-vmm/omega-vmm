@@ -1,6 +1,6 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
-use super::{Access, Bdf, Bus, Cfg, Device, HOST_BRIDGE};
+use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
 use crate::config;
 use crate::config::Status;
 use crate::layout::ECAM;
@@ -82,6 +82,12 @@ impl RootComplex {
     /// Bus 0's devices, but for those the VMM adds itself.
     pub(crate) fn config(&self) -> Vec<config::Device> {
         self.bus.0.iter().filter_map(|d| d.config()).collect()
+    }
+
+    pub(crate) fn doorbells(&self) -> Vec<Doorbell> {
+        let mut out = Vec::new();
+        self.bus.doorbells(&mut out);
+        out
     }
 
     pub(crate) fn ports(&self) -> Vec<Status> {

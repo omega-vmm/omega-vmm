@@ -7,7 +7,8 @@ use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// Boot Linux on KVM with a PCI Express hierarchy of vfio-user devices.
+/// Boot Linux on KVM with a PCI Express hierarchy of vfio-user devices
+/// and the VMM's own virtio-net and virtio-blk.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// vmm-remote can plug a device into or unplug one from.
@@ -16,6 +17,7 @@ use std::process::ExitCode;
 ///       --root-port id=rp0 --root-port id=rp1 \
 ///       --switch id=sw0,bus=rp0,ports=2 \
 ///       --vfio-user socket=pf.sock,bus=sw0.0,vfs=vf0.sock:vf1.sock \
+///       --net tap=tap0,bus=sw0.1 --disk path=disk.img \
 ///       --api-socket vmm.sock
 ///
 ///   vmm-remote --api-socket vmm.sock plug sw0.1 --vfio-user socket=hot.sock

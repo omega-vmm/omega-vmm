@@ -1,6 +1,6 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
-use super::{Access, Bdf, Cfg, Device, Irq, ROOT_PORT};
+use super::{Access, Bdf, Cfg, Device, Doorbell, Irq, ROOT_PORT};
 use crate::config::{self, State, Status};
 use log::info;
 use pcie_spec::pcie;
@@ -228,6 +228,14 @@ impl Device for Port {
         }))
     }
 
+    fn doorbells(&self, out: &mut Vec<Doorbell>) {
+        if let Some(dev) = self.link.as_ref().filter(|_| self.link_up()) {
+            let from = out.len();
+            dev.doorbells(out);
+            forwarded(&self.bridge, out, from);
+        }
+    }
+
     fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {
         out.push(self.status(at));
         if let Some(dev) = &self.link {
@@ -235,4 +243,11 @@ impl Device for Port {
             dev.ports(below, out);
         }
     }
+}
+
+/// Drops the doorbells from `from` on that `bridge` would not forward.
+pub(super) fn forwarded(bridge: &Bridge, out: &mut Vec<Doorbell>, from: usize) {
+    let mut below = out.split_off(from);
+    below.retain(|d| bridge.forwards(d.addr));
+    out.append(&mut below);
 }
