@@ -1,0 +1,11 @@
+[package]
+name = "virtio-pci"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pcie-bridge = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

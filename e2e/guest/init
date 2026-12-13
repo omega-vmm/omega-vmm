@@ -1,0 +1,29 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+
+echo
+echo "=== PCI devices: address class vendor:device ==="
+for d in /sys/bus/pci/devices/*; do
+    echo "${d##*/} $(cat "$d/class") $(cat "$d/vendor"):$(cat "$d/device")"
+done
+
+for ko in /lib/modules/*.ko; do
+    [ -e "$ko" ] || continue
+    echo "=== insmod ${ko##*/} ==="
+    insmod "$ko"
+done
+
+if [ -f /exec ]; then
+    sh /exec
+    echo "EXIT: $?"
+    poweroff -f
+fi
+
+echo
+echo "Tests: /usr/share/e2e/*.sh; 'poweroff -f' to exit."
+exec setsid cttyhack sh
