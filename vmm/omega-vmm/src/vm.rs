@@ -16,7 +16,7 @@ const TSS: usize = 0xfffb_d000;
 const SLP_EN: u8 = 1 << 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit {
+pub(crate) enum Exit {
     PowerOff,
     Reset,
     /// The guest wrote a status to the exit register.
@@ -25,25 +25,25 @@ pub enum Exit {
 
 impl Exit {
     /// What vmm exits with: a reset is a failure, since vmm does not reboot.
-    pub fn status(self) -> u8 {
+    pub(crate) const fn status(self) -> u8 {
         match self {
-            Exit::PowerOff => 0,
-            Exit::Reset => 1,
-            Exit::Status(n) => n,
+            Self::PowerOff => 0,
+            Self::Reset => 1,
+            Self::Status(n) => n,
         }
     }
 }
 
 #[derive(Debug)]
-pub struct Vm {
+pub(crate) struct Vm {
     kvm: Kvm,
-    vm: Arc<VmFd>,
+    fd: Arc<VmFd>,
     /// Backed by one memfd, so vfio-user devices can map it for DMA.
     pub mem: GuestMemoryMmap,
 }
 
 impl Vm {
-    pub fn new(size: u64) -> Result<Self> {
+    pub(crate) fn new(size: u64) -> Result<Self> {
         let kvm = Kvm::new().map_err(|e| match e.errno() {
             libc::ENOENT => anyhow!("no /dev/kvm: is KVM enabled?"),
             libc::EACCES => anyhow!("no access to /dev/kvm: add yourself to the kvm group"),
@@ -70,7 +70,7 @@ impl Vm {
         let mut ranges = Vec::new();
         for r in layout::ram(size) {
             let len = r.end - r.start;
-            let at = FileOffset::from_arc(file.clone(), offset);
+            let at = FileOffset::from_arc(Arc::clone(&file), offset);
             ranges.push((GuestAddress(r.start), len as usize, Some(at)));
             offset += len;
         }
@@ -86,15 +86,15 @@ impl Vm {
             // SAFETY: the mapping lives in `mem`, which outlives the VM.
             unsafe { vm.set_user_memory_region(region)? };
         }
-        Ok(Vm {
+        Ok(Self {
             kvm,
-            vm: Arc::new(vm),
+            fd: Arc::new(vm),
             mem,
         })
     }
 
-    pub fn irq(&self) -> Irq {
-        let vm = self.vm.clone();
+    pub(crate) fn irq(&self) -> Irq {
+        let vm = Arc::clone(&self.fd);
         Irq::new(move |addr, data| {
             let msi = kvm_msi {
                 address_lo: addr as u32,
@@ -109,20 +109,20 @@ impl Vm {
     }
 
     /// Runs `cpus` vCPUs until the guest powers off or resets.
-    pub fn run(&self, cpus: u8, entry: u64, fabric: &Arc<Fabric>) -> Result<Exit> {
+    pub(crate) fn run(&self, cpus: u8, entry: u64, fabric: &Arc<Fabric>) -> Result<Exit> {
         let (tx, rx) = mpsc::channel();
         for id in 0..cpus {
-            let vcpu = self.vm.create_vcpu(u64::from(id))?;
+            let vcpu = self.fd.create_vcpu(u64::from(id))?;
             boot::setup_cpuid(&self.kvm, &vcpu, id)?;
             if id == 0 {
                 boot::setup_boot_cpu(&vcpu, entry)?;
             }
-            let (tx, fabric) = (tx.clone(), fabric.clone());
+            let (tx, fabric) = (tx.clone(), Arc::clone(fabric));
             thread::Builder::new()
                 .name(format!("vcpu{id}"))
                 .spawn(move || {
                     let exit = run_vcpu(vcpu, &fabric);
-                    let _ = tx.send(exit);
+                    drop(tx.send(exit));
                 })?;
         }
         rx.recv()?
@@ -142,7 +142,9 @@ fn run_vcpu(mut vcpu: VcpuFd, fabric: &Fabric) -> Result<Exit> {
             Ok(VcpuExit::IoOut(SLEEP_CONTROL, &[v])) if v & SLP_EN != 0 && v >> 2 & 7 == S5 => {
                 return Ok(Exit::PowerOff);
             }
-            Ok(VcpuExit::IoOut(RESET, &[RESET_VALUE])) => return Ok(Exit::Reset),
+            Ok(VcpuExit::IoOut(RESET, &[RESET_VALUE]) | VcpuExit::Shutdown) => {
+                return Ok(Exit::Reset);
+            }
             Ok(VcpuExit::IoOut(EXIT, &[status])) => return Ok(Exit::Status(status)),
             Ok(VcpuExit::IoOut(port, data)) => debug!("unhandled out {port:#x} {data:x?}"),
             Ok(VcpuExit::MmioRead(addr, data)) => {
@@ -151,7 +153,6 @@ fn run_vcpu(mut vcpu: VcpuFd, fabric: &Fabric) -> Result<Exit> {
             Ok(VcpuExit::MmioWrite(addr, data)) => {
                 fabric.mmio(addr, Access::Write(data));
             }
-            Ok(VcpuExit::Shutdown) => return Ok(Exit::Reset),
             Ok(exit) => warn!("unhandled vCPU exit {exit:?}"),
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
             Err(e) => return Err(e).context("KVM_RUN"),

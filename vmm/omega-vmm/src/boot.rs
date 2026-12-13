@@ -25,7 +25,7 @@ const E820_RESERVED: u32 = 2;
 const STARTUP_64: u64 = 0x200;
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
-pub fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     let (kernel, cmdline) = (&vm.kernel, vm.cmdline.as_str());
     let ram: Vec<Range<u64>> = mem
         .iter()
@@ -103,10 +103,10 @@ fn initramfs(paths: &[PathBuf]) -> Result<Vec<u8>> {
 /// Identity-maps the first 4 GiB with 2 MiB pages.
 fn write_page_tables(mem: &GuestMemoryMmap) -> Result<()> {
     mem.write_obj(PDPT | 0x3, GuestAddress(PML4))?;
-    for i in 0..4u64 {
+    for i in 0..4_u64 {
         let pd = PD + i * 0x1000;
         mem.write_obj(pd | 0x3, GuestAddress(PDPT + i * 8))?;
-        for j in 0..512u64 {
+        for j in 0..512_u64 {
             let page = (i << 30 | j << 21) | 0x83;
             mem.write_obj(page, GuestAddress(pd + j * 8))?;
         }
@@ -114,7 +114,7 @@ fn write_page_tables(mem: &GuestMemoryMmap) -> Result<()> {
     Ok(())
 }
 
-fn gdt() -> [u64; 4] {
+const fn gdt() -> [u64; 4] {
     [
         0,
         0x00af_9b00_0000_ffff,
@@ -143,7 +143,7 @@ fn segment(selector: u16) -> kvm_segment {
 }
 
 /// Puts the boot CPU in long mode at `entry`, with the zero page in RSI.
-pub fn setup_boot_cpu(vcpu: &VcpuFd, entry: u64) -> Result<()> {
+pub(crate) fn setup_boot_cpu(vcpu: &VcpuFd, entry: u64) -> Result<()> {
     let mut sregs = vcpu.get_sregs()?;
     sregs.gdt.base = GDT;
     sregs.gdt.limit = (gdt().len() * 8 - 1) as u16;
@@ -181,7 +181,7 @@ pub fn setup_boot_cpu(vcpu: &VcpuFd, entry: u64) -> Result<()> {
 }
 
 /// The host's CPUID, with this CPU's APIC ID and the hypervisor bit.
-pub fn setup_cpuid(kvm: &Kvm, vcpu: &VcpuFd, id: u8) -> Result<()> {
+pub(crate) fn setup_cpuid(kvm: &Kvm, vcpu: &VcpuFd, id: u8) -> Result<()> {
     let mut cpuid: CpuId = kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
     for e in cpuid.as_mut_slice() {
         match e.function {

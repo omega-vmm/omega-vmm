@@ -24,7 +24,7 @@ const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 
 /// Writes the tables; returns the RSDP's address.
-pub fn write(mem: &GuestMemoryMmap, cpus: u8) -> Result<u64> {
+pub(crate) fn write(mem: &GuestMemoryMmap, cpus: u8) -> Result<u64> {
     let mut tables = Tables {
         mem,
         next: ACPI.start,
@@ -74,7 +74,7 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
-    fn reserve(&mut self, len: usize) -> u64 {
+    const fn reserve(&mut self, len: usize) -> u64 {
         let at = self.next;
         self.next = (at + len as u64).next_multiple_of(16);
         at
@@ -113,7 +113,7 @@ fn dsdt() -> Sdt {
         MMIO64.end - 1,
         None,
     );
-    let buses = AddressSpace::new_bus_number(0u16, 255u16);
+    let buses = AddressSpace::new_bus_number(0_u16, 255_u16);
     let cf8 = aml::IO::new(0xcf8, 0xcf8, 1, 8);
     let ecam = aml::Memory32Fixed::new(false, ECAM.start as u32, (ECAM.end - ECAM.start) as u32);
     let s5 = S5;

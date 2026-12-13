@@ -51,7 +51,7 @@ impl<C: Chip> Driver<C> {
         let mut rc = testing::master();
         testing::enable_msix(&mut rc);
 
-        let mut d = Driver {
+        let mut d = Self {
             rc,
             vqs: Vec::new(),
             features,
@@ -75,7 +75,7 @@ impl<C: Chip> Driver<C> {
     }
 
     pub fn ready(features: u64) -> Self {
-        let mut d = Driver::new(features);
+        let mut d = Self::new(features);
         d.start();
         d
     }
@@ -161,7 +161,7 @@ impl<C: Chip> Driver<C> {
             return self.set_bar(offset + 4, 4, value >> 32);
         }
         let lane = offset & 3;
-        let be = ((1u8 << size) - 1) << lane;
+        let be = ((1_u8 << size) - 1) << lane;
         self.rc
             .mem_write(BAR0 + (offset & !3), be, (value as u32) << (8 * lane));
     }
@@ -212,7 +212,7 @@ impl<C: Chip> Driver<C> {
         features
     }
 
-    /// Whether the device keeps VIRTIO_CONFIG_S_FEATURES_OK.
+    /// Whether the device keeps `VIRTIO_CONFIG_S_FEATURES_OK`.
     pub fn negotiate(&mut self, features: u64) -> bool {
         for sel in 0..2 {
             self.set_common(common::DRIVER_FEATURE_SELECT, sel);

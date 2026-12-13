@@ -17,7 +17,7 @@ const CONFIG: u32 = VFIO_PCI_CONFIG_REGION_INDEX;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A vfio-user device, as a function needs it.
-pub trait Vfio: Send + fmt::Debug {
+pub(crate) trait Vfio: Send + fmt::Debug {
     /// Size of region `index`; 0 if the device has none.
     fn region_size(&self, index: u32) -> u64;
     fn read(&mut self, index: u32, off: u64, data: &mut [u8]) -> io::Result<()>;
@@ -45,10 +45,10 @@ pub trait Vfio: Send + fmt::Debug {
     }
 }
 
-pub struct Client(vfio_user::Client);
+pub(crate) struct Client(vfio_user::Client);
 
 impl fmt::Debug for Client {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("vfio_user::Client")
     }
 }
@@ -56,9 +56,11 @@ impl fmt::Debug for Client {
 impl Client {
     /// Connects, waiting a while for a server that is still starting, and
     /// lets the device reach all of guest RAM by DMA.
-    pub fn connect(socket: &Path, mem: &GuestMemoryMmap) -> Result<Self> {
+    pub(crate) fn connect(socket: &Path, mem: &GuestMemoryMmap) -> Result<Self> {
         let failed = |e: vfio_user::Error| {
-            let why = e.source().map_or(e.to_string(), ToString::to_string);
+            let why = e
+                .source()
+                .map_or_else(|| e.to_string(), ToString::to_string);
             anyhow!("{}: {why}", socket.display())
         };
         let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -79,7 +81,7 @@ impl Client {
             c.dma_map(file.start(), addr, r.len(), file.file().as_raw_fd())
                 .map_err(failed)?;
         }
-        Ok(Client(c))
+        Ok(Self(c))
     }
 }
 

@@ -12,7 +12,7 @@ const SLOT_BUSES: u16 = 16;
 
 /// A root port or switch downstream port: a bridge with a hot-plug slot.
 #[derive(Debug)]
-pub struct Port {
+pub(crate) struct Port {
     pub id: String,
     bridge: Bridge,
     msi: u16,
@@ -23,11 +23,11 @@ pub struct Port {
 }
 
 impl Port {
-    pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
+    pub(crate) fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
         let mut bridge = Bridge::new(pci, kind, port, Some(slot));
         let msi = bridge.cfg.msi_cap();
-        Port {
-            id: id.to_string(),
+        Self {
+            id: id.to_owned(),
             bridge,
             msi,
             irq,
@@ -37,8 +37,8 @@ impl Port {
         }
     }
 
-    pub fn root(id: &str, slot: u16, irq: Irq) -> Self {
-        Port::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq)
+    pub(crate) fn root(id: &str, slot: u16, irq: Irq) -> Self {
+        Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq)
     }
 
     fn powered(&self) -> bool {
@@ -54,7 +54,7 @@ impl Port {
     }
 
     /// Plugs `dev` in before the guest boots: powered, link up.
-    pub fn insert(&mut self, dev: Box<dyn Device>) {
+    pub(crate) fn insert(&mut self, dev: Box<dyn Device>) {
         self.link = Some(dev);
         self.slot_event(pcie::SLOT_PDS, true);
         self.bridge
@@ -65,7 +65,7 @@ impl Port {
     /// Hot-adds `dev` and presses the attention button, which is how an
     /// OS hears of a new card in a slot that has one; it powers the slot
     /// on. Gives `dev` back if the slot is occupied.
-    pub fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
+    pub(crate) fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
         if self.link.is_some() {
             return Err(dev);
         }
@@ -80,7 +80,7 @@ impl Port {
     /// Presses the attention button, after which the guest powers the
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.
-    pub fn unplug(&mut self) -> bool {
+    pub(crate) fn unplug(&mut self) -> bool {
         if self.link.is_none() {
             return false;
         }
@@ -120,7 +120,7 @@ impl Port {
         }
     }
 
-    /// MSI on each rise of any enabled slot event (PCIe 6.7.3.4).
+    /// MSI on each rise of any enabled slot event (`PCIe` 6.7.3.4).
     fn update_irq(&mut self) {
         let slot = self.bridge.reg(pcie::SLOTCTL);
         let (ctl, status) = (slot & 0xffff, slot >> 16);
@@ -136,11 +136,11 @@ impl Port {
     }
 
     /// What is in the slot.
-    pub fn device(&self) -> Option<config::Device> {
+    pub(crate) fn device(&self) -> Option<config::Device> {
         self.link.as_ref()?.config()
     }
 
-    pub fn status(&self, at: Option<Bdf>) -> Status {
+    pub(crate) fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.link {
             None => State::Empty,
             Some(_) if self.ejecting => State::Ejecting,
@@ -159,7 +159,7 @@ impl Port {
 }
 
 impl Device for Port {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         match to {
             Cfg::Type0 { function: 0 } => {
                 let write = access.is_write();
@@ -185,7 +185,7 @@ impl Device for Port {
         }
     }
 
-    fn mem(&mut self, addr: u64, access: Access) -> bool {
+    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
         let forwards = self.bridge.forwards(addr) && self.link_up();
         forwards && self.link.as_mut().is_some_and(|d| d.mem(addr, access))
     }

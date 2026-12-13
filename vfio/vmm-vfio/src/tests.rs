@@ -28,7 +28,7 @@ fn fake(device: u16) -> (Box<dyn Vfio>, Arc<Mutex<State>>) {
     let id = PciId {
         vendor: 0x1234,
         device,
-        class: 0x120000,
+        class: 0x0012_0000,
         revision: 1,
     };
     let mut cfg = ConfigSpace::endpoint(id, 0x1234, device);
@@ -39,7 +39,7 @@ fn fake(device: u16) -> (Box<dyn Vfio>, Arc<Mutex<State>>) {
     (
         Box::new(Fake {
             cfg,
-            state: state.clone(),
+            state: Arc::clone(&state),
         }),
         state,
     )
@@ -48,8 +48,7 @@ fn fake(device: u16) -> (Box<dyn Vfio>, Arc<Mutex<State>>) {
 impl Vfio for Fake {
     fn region_size(&self, index: u32) -> u64 {
         match index {
-            0 => 0x1000,
-            CONFIG => 0x1000,
+            0 | CONFIG => 0x1000,
             _ => 0,
         }
     }
@@ -147,24 +146,24 @@ fn bars_and_msix_are_the_vmms() {
     assert!(mem_write(&mut d, 0xc000_0010, &[1, 2]));
     assert_eq!(state.lock().unwrap().writes, [(0x10, vec![1, 2])]);
 
-    let msix = spec::find_cap(|reg| d.pf.dev.config_u32(reg), spec::CAP_MSIX).unwrap();
-    write(&mut d, msix, spec::msix::ENABLE);
+    let msix_cap = spec::find_cap(|reg| d.pf.dev.config_u32(reg), spec::CAP_MSIX).unwrap();
+    write(&mut d, msix_cap, spec::msix::ENABLE);
     assert_eq!(state.lock().unwrap().msix.len(), 2);
     let entry = 0xc000_0800 + 16;
-    mem_write(&mut d, entry, &0xfee0_1000u32.to_le_bytes());
-    mem_write(&mut d, entry + 8, &0x45u32.to_le_bytes());
-    mem_write(&mut d, entry + 12, &0u32.to_le_bytes());
+    mem_write(&mut d, entry, &0xfee0_1000_u32.to_le_bytes());
+    mem_write(&mut d, entry + 8, &0x45_u32.to_le_bytes());
+    mem_write(&mut d, entry + 12, &0_u32.to_le_bytes());
     assert_eq!(
         state.lock().unwrap().writes.len(),
         1,
         "the table stays in the VMM"
     );
     state.lock().unwrap().msix[1]
-        .write_all(&1u64.to_ne_bytes())
+        .write_all(&1_u64.to_ne_bytes())
         .unwrap();
     assert_eq!(wait_for(&msis, 1), [(0xfee0_1000, 0x45)]);
 
-    write(&mut d, msix, 0);
+    write(&mut d, msix_cap, 0);
     assert!(state.lock().unwrap().msix.is_empty());
 }
 

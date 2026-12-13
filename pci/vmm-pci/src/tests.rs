@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 const EP: PciId = PciId {
     vendor: 0x1234,
     device: 0xbeef,
-    class: 0x120000,
+    class: 0x0012_0000,
     revision: 1,
 };
 
@@ -27,17 +27,17 @@ impl Endpoint {
         cfg.pcie_cap(PortType::Integrated, 0, None);
         cfg.bar(spec::BAR0, 0x1000, 0);
         let resets = Arc::new(Mutex::new(0));
-        let ep = Endpoint {
+        let ep = Self {
             cfg,
             ram: vec![0; 0x1000],
-            resets: resets.clone(),
+            resets: Arc::clone(&resets),
         };
         (Box::new(ep), resets)
     }
 }
 
 impl Device for Endpoint {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         let ours = to == Cfg::Type0 { function: 0 };
         if ours {
             self.cfg.access(off, access);
@@ -45,7 +45,7 @@ impl Device for Endpoint {
         ours
     }
 
-    fn mem(&mut self, addr: u64, access: Access) -> bool {
+    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
         let Some(at) = self.cfg.decode(spec::BAR0, 0x1000, addr, access.size()) else {
             return false;
         };
@@ -97,7 +97,7 @@ fn routes_through_a_switch() {
     let mut sw = Switch::new("sw0", 2, 1, &irq);
     let (ep, _) = Endpoint::boxed();
     sw.port("sw0.1").unwrap().insert(ep);
-    let mut rp = Port::root("rp0", 3, irq.clone());
+    let mut rp = Port::root("rp0", 3, irq);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::default();
     rc.add(Box::new(rp)).unwrap();
@@ -206,11 +206,11 @@ fn ari_forwarding_reaches_other_device_numbers() {
 #[test]
 fn configuration_mechanism_1() {
     let mut rc = RootComplex::default();
-    rc.pio(0xcf8, Access::Write(&(1u32 << 31).to_le_bytes()));
+    rc.pio(0xcf8, Access::Write(&(1_u32 << 31).to_le_bytes()));
     let mut b = [0; 2];
     rc.pio(0xcfe, Access::Read(&mut b));
     assert_eq!(u16::from_le_bytes(b), 0x0e00);
-    rc.pio(0xcf8, Access::Write(&(1u32 << 31 | 1 << 11).to_le_bytes()));
+    rc.pio(0xcf8, Access::Write(&(1_u32 << 31 | 1 << 11).to_le_bytes()));
     let mut b = [0; 4];
     rc.pio(0xcfc, Access::Read(&mut b));
     assert_eq!(b, [0xff; 4]);

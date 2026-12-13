@@ -98,13 +98,13 @@ pub mod sriov {
 /// The virtio PCI transport (virtio 1.2, 4.1): vendor capabilities that
 /// point into a BAR, and the common configuration they point to.
 pub mod virtio {
-    /// The cfg_type byte of each capability.
+    /// The `cfg_type` byte of each capability.
     pub const COMMON_CFG: u8 = 1;
     pub const NOTIFY_CFG: u8 = 2;
     pub const ISR_CFG: u8 = 3;
     pub const DEVICE_CFG: u8 = 4;
-    /// Offsets in a capability: cfg_type, then the structure's BAR,
-    /// offset and length, then for NOTIFY_CFG the multiplier.
+    /// Offsets in a capability: `cfg_type`, then the structure's BAR,
+    /// offset and length, then for `NOTIFY_CFG` the multiplier.
     pub const CAP_CFG_TYPE: u16 = 3;
     pub const CAP_BAR: u16 = 4;
     pub const CAP_OFFSET: u16 = 8;
@@ -117,7 +117,7 @@ pub mod virtio {
     pub const ISR_QUEUE: u32 = 1;
     pub const ISR_CONFIG: u32 = 2;
 
-    /// struct virtio_pci_common_cfg: each field's offset.
+    /// struct `virtio_pci_common_cfg`: each field's offset.
     pub mod common {
         pub const DEVICE_FEATURE_SELECT: u64 = 0x00;
         pub const DEVICE_FEATURE: u64 = 0x04;
@@ -138,7 +138,7 @@ pub mod virtio {
         pub const LEN: u64 = 0x38;
 
         /// The size of the field at `offset`.
-        pub fn size(field: u64) -> usize {
+        pub const fn size(field: u64) -> usize {
             match field {
                 DEVICE_STATUS | CONFIG_GENERATION => 1,
                 CONFIG_MSIX_VECTOR | NUM_QUEUES | QUEUE_SELECT..QUEUE_DESC => 2,
@@ -151,7 +151,7 @@ pub mod virtio {
 
 /// The capabilities of a function, as (id, offset), whose configuration
 /// space `read` gives a DW at a time.
-pub fn caps(mut read: impl FnMut(u16) -> u32) -> impl Iterator<Item = (u8, u16)> {
+pub fn caps<F: FnMut(u16) -> u32>(mut read: F) -> impl Iterator<Item = (u8, u16)> {
     let mut ptr = if read(COMMAND) & STATUS_CAP_LIST != 0 {
         read(CAP_PTR) as u16 & 0xfc
     } else {
@@ -170,7 +170,7 @@ pub fn caps(mut read: impl FnMut(u16) -> u32) -> impl Iterator<Item = (u8, u16)>
     .take(48)
 }
 
-pub fn find_cap(read: impl FnMut(u16) -> u32, id: u8) -> Option<u16> {
+pub fn find_cap<F: FnMut(u16) -> u32>(read: F, id: u8) -> Option<u16> {
     caps(read).find(|&(cap, _)| cap == id).map(|(_, at)| at)
 }
 
@@ -184,17 +184,17 @@ pub struct Bdf {
 
 impl Bdf {
     pub const fn new(bus: u8, dev: u8, func: u8) -> Self {
-        Bdf {
+        Self {
             bus,
             devfn: dev << 3 | func & 7,
         }
     }
 
-    pub fn dev(self) -> u8 {
+    pub const fn dev(self) -> u8 {
         self.devfn >> 3
     }
 
-    pub fn func(self) -> u8 {
+    pub const fn func(self) -> u8 {
         self.devfn & 7
     }
 
@@ -203,8 +203,8 @@ impl Bdf {
         u16::from(self.bus) << 8 | u16::from(self.devfn)
     }
 
-    pub fn from_id(id: u16) -> Self {
-        Bdf {
+    pub const fn from_id(id: u16) -> Self {
+        Self {
             bus: (id >> 8) as u8,
             devfn: id as u8,
         }
@@ -212,7 +212,7 @@ impl Bdf {
 }
 
 impl fmt::Display for Bdf {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:02x}:{:02x}.{}", self.bus, self.dev(), self.func())
     }
 }
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn walks_capabilities() {
-        let mut cfg = [0u32; 64];
+        let mut cfg = [0_u32; 64];
         cfg[1] = STATUS_CAP_LIST;
         cfg[13] = 0x40;
         cfg[16] = 0x50_00 | u32::from(CAP_PCIE);

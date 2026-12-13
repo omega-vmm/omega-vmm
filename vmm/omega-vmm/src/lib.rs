@@ -43,7 +43,7 @@ pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Resul
     };
     fabric.boot(&config.pci)?;
     if let Some(path) = api_socket {
-        api::serve(path, fabric.clone(), config.clone())?;
+        api::serve(path, Arc::clone(&fabric), config.clone())?;
     }
 
     let cpus = config.cpus.get();
@@ -53,12 +53,12 @@ pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Resul
     let exit = vm.run(cpus, entry, &fabric);
     drop(stdin);
     if let Some(path) = api_socket {
-        let _ = std::fs::remove_file(path);
+        drop(std::fs::remove_file(path));
     }
     let exit = exit?;
     match exit {
         vm::Exit::Reset => warn!("the guest reset; vmm does not reboot"),
-        _ => info!("guest stopped: {exit:?}"),
+        vm::Exit::PowerOff | vm::Exit::Status(_) => info!("guest stopped: {exit:?}"),
     }
     Ok(exit.status())
 }

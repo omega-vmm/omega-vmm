@@ -25,7 +25,7 @@ use std::thread;
 use tiny_http::{Header, Response, Server};
 
 pub(crate) fn serve(path: &Path, fabric: Arc<Fabric>, vm: Vm) -> Result<()> {
-    let _ = std::fs::remove_file(path);
+    drop(std::fs::remove_file(path));
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
     let json = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -75,7 +75,7 @@ fn handle(fabric: &Fabric, vm: &Vm, method: &str, url: &str, body: &str) -> (u16
             .and_then(|dev| fabric.plug(id, &dev))
             .map(|p| (201, json(p))),
         ("DELETE", ["v1", "ports", id, "device"]) => fabric.unplug(id).map(|p| (202, json(p))),
-        (_, ["v1", "vm"] | ["v1", "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device"]) => {
+        (_, ["v1", "vm" | "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device"]) => {
             return error(405, format!("{method} {url} is not allowed"));
         }
         _ => return error(404, format!("no resource {url}")),
@@ -209,6 +209,6 @@ mod tests {
         let dev = json!({"type": "switch", "id": "sw0", "ports": []});
         let err = request(&socket, "PUT", "/v1/ports/rp0/device", Some(&dev)).unwrap_err();
         assert_eq!(err.to_string(), "switch sw0 needs 1 to 32 ports");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

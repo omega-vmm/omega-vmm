@@ -105,9 +105,9 @@ fn print_ports(ports: &[Status]) {
         .chain(ports.iter().map(|p| {
             [
                 p.id.clone(),
-                p.address.clone().unwrap_or("-".into()),
+                p.address.clone().unwrap_or_else(|| "-".into()),
                 p.buses
-                    .map_or("-".into(), |[a, b]| format!("{a:02x}-{b:02x}")),
+                    .map_or_else(|| "-".into(), |[a, b]| format!("{a:02x}-{b:02x}")),
                 p.state.to_string(),
                 p.device.as_ref().map_or(String::new(), ToString::to_string),
             ]

@@ -3,7 +3,7 @@ use crate::pci::port::Port;
 use crate::pci::root::RootComplex;
 use crate::pci::switch::Switch;
 use crate::pci::{self, Access, Irq};
-use crate::vfio::{Client, VfioDevice};
+use crate::vfio::{Client, Vfio, VfioDevice};
 use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -13,7 +13,7 @@ use vm_memory::GuestMemoryMmap;
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
-pub enum Error {
+pub(crate) enum Error {
     NoPort(String),
     Occupied(String),
     Empty(String),
@@ -21,25 +21,25 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NoPort(id) => write!(f, "no port {id}"),
-            Error::Occupied(id) => write!(f, "{id} is occupied"),
-            Error::Empty(id) => write!(f, "{id} is empty"),
-            Error::Invalid(e) => write!(f, "{e:#}"),
+            Self::NoPort(id) => write!(f, "no port {id}"),
+            Self::Occupied(id) => write!(f, "{id} is occupied"),
+            Self::Empty(id) => write!(f, "{id} is empty"),
+            Self::Invalid(e) => write!(f, "{e:#}"),
         }
     }
 }
 
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        Error::Invalid(e)
+        Self::Invalid(e)
     }
 }
 
 /// The PCI Express hierarchy, and what it takes to add devices to it.
 #[derive(Debug)]
-pub struct Fabric {
+pub(crate) struct Fabric {
     root: Mutex<RootComplex>,
     irq: Irq,
     mem: GuestMemoryMmap,
@@ -47,8 +47,8 @@ pub struct Fabric {
 }
 
 impl Fabric {
-    pub fn new(irq: Irq, mem: GuestMemoryMmap) -> Self {
-        Fabric {
+    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap) -> Self {
+        Self {
             root: Mutex::default(),
             irq,
             mem,
@@ -57,12 +57,12 @@ impl Fabric {
     }
 
     /// Puts a device the VMM makes itself in the next slot of bus 0.
-    pub fn add(&self, dev: Box<dyn pci::Device>) -> anyhow::Result<()> {
+    pub(crate) fn add(&self, dev: Box<dyn pci::Device>) -> anyhow::Result<()> {
         self.root.lock().unwrap().add(dev)
     }
 
     /// Adds bus 0's devices, then numbers the buses as firmware would.
-    pub fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
+    pub(crate) fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
         self.check_ids(pci)?;
         let built = pci
             .iter()
@@ -76,16 +76,16 @@ impl Fabric {
         Ok(())
     }
 
-    pub fn mmio(&self, addr: u64, access: Access) {
+    pub(crate) fn mmio(&self, addr: u64, access: Access<'_>) {
         self.root.lock().unwrap().mmio(addr, access);
     }
 
-    pub fn pio(&self, port: u16, access: Access) {
+    pub(crate) fn pio(&self, port: u16, access: Access<'_>) {
         self.root.lock().unwrap().pio(port, access);
     }
 
     /// Hot-adds `dev`, with everything below it, to an empty slot.
-    pub fn plug(&self, id: &str, dev: &Device) -> Result<Status, Error> {
+    pub(crate) fn plug(&self, id: &str, dev: &Device) -> Result<Status, Error> {
         if self.port(id)?.device.is_some() {
             return Err(Error::Occupied(id.into()));
         }
@@ -99,7 +99,7 @@ impl Fabric {
     }
 
     /// Presses the slot's attention button; the guest then powers it off.
-    pub fn unplug(&self, id: &str) -> Result<Status, Error> {
+    pub(crate) fn unplug(&self, id: &str) -> Result<Status, Error> {
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
         if !port.unplug() {
@@ -109,20 +109,20 @@ impl Fabric {
         self.port(id)
     }
 
-    pub fn config(&self) -> Vec<Device> {
+    pub(crate) fn config(&self) -> Vec<Device> {
         self.root.lock().unwrap().config()
     }
 
-    pub fn ports(&self) -> Vec<Status> {
+    pub(crate) fn ports(&self) -> Vec<Status> {
         self.root.lock().unwrap().ports()
     }
 
-    pub fn port(&self, id: &str) -> Result<Status, Error> {
+    pub(crate) fn port(&self, id: &str) -> Result<Status, Error> {
         let port = self.ports().into_iter().find(|p| p.id == id);
         port.ok_or_else(|| Error::NoPort(id.into()))
     }
 
-    pub fn device(&self, id: &str) -> Result<Device, Error> {
+    pub(crate) fn device(&self, id: &str) -> Result<Device, Error> {
         let device = self.port(id)?.device;
         device.ok_or_else(|| Error::Empty(id.into()))
     }
@@ -131,7 +131,9 @@ impl Fabric {
     fn check_ids(&self, devices: &[Device]) -> anyhow::Result<()> {
         let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
         let mut new = Vec::new();
-        devices.iter().for_each(|d| port_ids(d, &mut new));
+        for d in devices {
+            port_ids(d, &mut new);
+        }
         for id in new {
             ensure!(ids.insert(id.clone()), "two ports are {id}");
         }
@@ -168,7 +170,9 @@ impl Fabric {
                 let vfs = v
                     .vfs
                     .iter()
-                    .map(|s| Ok(Box::new(Client::connect(s, &self.mem)?) as _))
+                    .map(|s| -> anyhow::Result<Box<dyn Vfio>> {
+                        Ok(Box::new(Client::connect(s, &self.mem)?))
+                    })
                     .collect::<anyhow::Result<_>>()?;
                 Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq))
             }
@@ -192,5 +196,7 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
         }
         Device::VfioUser(_) => Vec::new(),
     };
-    below.into_iter().for_each(|d| port_ids(d, out));
+    for d in below {
+        port_ids(d, out);
+    }
 }

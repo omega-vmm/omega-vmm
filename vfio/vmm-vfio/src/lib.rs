@@ -8,7 +8,7 @@ mod client;
 mod function;
 mod irqs;
 
-pub use client::{Client, Vfio};
+pub(crate) use client::{Client, Vfio};
 
 use crate::config::{self, VfioUser};
 use crate::pci::{Access, Cfg, Device, Irq};
@@ -22,7 +22,7 @@ const VF_STRIDE: u64 = 4096;
 
 /// A vfio-user PF and the VFs it can enable: VF n is routing ID n + 1.
 #[derive(Debug)]
-pub struct VfioDevice {
+pub(crate) struct VfioDevice {
     config: VfioUser,
     pf: Function,
     vfs: Vec<Function>,
@@ -31,7 +31,12 @@ pub struct VfioDevice {
 }
 
 impl VfioDevice {
-    pub fn new(config: VfioUser, pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> Self {
+    pub(crate) fn new(
+        config: VfioUser,
+        pf: Box<dyn Vfio>,
+        vfs: Vec<Box<dyn Vfio>>,
+        irq: &Irq,
+    ) -> Self {
         let mut pf = Function::new(pf, false, irq);
         let vfs: Vec<_> = vfs
             .into_iter()
@@ -59,7 +64,7 @@ impl VfioDevice {
             }
             cap
         });
-        VfioDevice {
+        Self {
             config,
             pf,
             vfs,
@@ -106,7 +111,7 @@ impl VfioDevice {
 }
 
 impl Device for VfioDevice {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         let Cfg::Type0 { function: n } = to else {
             return false;
         };
@@ -125,7 +130,7 @@ impl Device for VfioDevice {
         true
     }
 
-    fn mem(&mut self, addr: u64, mut access: Access) -> bool {
+    fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
         let vfs = &mut self.vfs[..self.active];
         self.pf.mem(addr, access.reborrow())
             || vfs.iter_mut().any(|f| f.mem(addr, access.reborrow()))

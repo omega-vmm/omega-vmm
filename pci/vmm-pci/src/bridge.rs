@@ -7,39 +7,39 @@ use std::ops::RangeInclusive;
 /// The type 1 header and PCI Express Capability every switch port and root
 /// port has, and the routing they imply.
 #[derive(Debug)]
-pub struct Bridge {
+pub(super) struct Bridge {
     pub cfg: ConfigSpace,
     pcie: u16,
 }
 
 impl Bridge {
-    pub fn new(id: PciId, kind: PortType, port: u8, slot: Option<u16>) -> Self {
+    pub(super) fn new(id: PciId, kind: PortType, port: u8, slot: Option<u16>) -> Self {
         let mut cfg = ConfigSpace::bridge(id);
         let pcie = cfg.pcie_cap(kind, port, slot);
-        Bridge { cfg, pcie }
+        Self { cfg, pcie }
     }
 
     /// Accesses the bridge's own registers; true if a write starts a
     /// secondary bus reset.
-    pub fn access(&mut self, off: u16, access: Access) -> bool {
+    pub(super) fn access(&mut self, off: u16, access: Access<'_>) -> bool {
         let before = self.secondary_bus_reset();
         self.cfg.access(off, access);
         !before && self.secondary_bus_reset()
     }
 
-    pub fn buses(&self) -> Option<RangeInclusive<u8>> {
+    pub(super) fn buses(&self) -> Option<RangeInclusive<u8>> {
         let n = self.cfg.u32(spec::BUS_NUMBERS);
         let (secondary, subordinate) = ((n >> 8) as u8, (n >> 16) as u8);
         (secondary != 0).then_some(secondary..=subordinate)
     }
 
-    pub fn secondary(&self) -> Option<u8> {
+    pub(super) fn secondary(&self) -> Option<u8> {
         self.buses().map(|b| *b.start())
     }
 
     /// Sets the bus numbers as firmware would: they read back as written,
     /// within u8, or stay unassigned past bus 255.
-    pub fn number(&mut self, bus: u8, next: u16, last: u16) -> u16 {
+    pub(super) fn number(&mut self, bus: u8, next: u16, last: u16) -> u16 {
         if next > 255 {
             warn!("out of bus numbers");
             return next - 1;
@@ -50,7 +50,7 @@ impl Bridge {
         last
     }
 
-    pub fn forwards(&self, addr: u64) -> bool {
+    pub(super) fn forwards(&self, addr: u64) -> bool {
         if !self.cfg.mem_enabled() {
             return false;
         }
@@ -69,11 +69,11 @@ impl Bridge {
     }
 
     /// A register of the PCI Express Capability.
-    pub fn reg(&self, off: u16) -> u32 {
+    pub(super) fn reg(&self, off: u16) -> u32 {
         self.cfg.u32(self.pcie + off)
     }
 
-    pub fn update(&mut self, off: u16, mask: u32, on: bool) {
+    pub(super) fn update(&mut self, off: u16, mask: u32, on: bool) {
         self.cfg.update(self.pcie + off, mask, on);
     }
 
@@ -83,7 +83,7 @@ impl Bridge {
 
     /// How `bdf` crosses the link below: the device on it is device 0
     /// unless ARI makes its device number part of the function number.
-    pub fn route(&self, bdf: Bdf) -> Option<Cfg> {
+    pub(super) fn route(&self, bdf: Bdf) -> Option<Cfg> {
         let buses = self.buses()?;
         if bdf.bus == *buses.start() {
             let ari = self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0;

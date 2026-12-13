@@ -32,23 +32,23 @@ const TYPE_CFG0: u32 = 0b00100;
 const TYPE_CPL: u32 = 0b01010;
 
 /// Payload DWs carry byte 0 (lowest address) first, i.e. in bits 31:24.
-fn payload(data: u32) -> u32 {
+const fn payload(data: u32) -> u32 {
     data.swap_bytes()
 }
 
 impl Request {
-    pub fn is_posted(&self) -> bool {
-        matches!(self, Request::MemWr { .. })
+    pub const fn is_posted(&self) -> bool {
+        matches!(self, Self::MemWr { .. })
     }
 
     pub fn encode(&self, requester: Bdf, tag: u8) -> Vec<u32> {
         let (ty, be, data) = match *self {
-            Request::CfgRd { be, .. } => (TYPE_CFG0, be, None),
-            Request::CfgWr { be, data, .. } => (TYPE_CFG0, be, Some(data)),
-            Request::MemRd { be, .. } => (TYPE_MEM, be, None),
-            Request::MemWr { be, data, .. } => (TYPE_MEM, be, Some(data)),
+            Self::CfgRd { be, .. } => (TYPE_CFG0, be, None),
+            Self::CfgWr { be, data, .. } => (TYPE_CFG0, be, Some(data)),
+            Self::MemRd { be, .. } => (TYPE_MEM, be, None),
+            Self::MemWr { be, data, .. } => (TYPE_MEM, be, Some(data)),
         };
-        let addr64 = matches!(*self, Request::MemRd { addr, .. } | Request::MemWr { addr, .. }
+        let addr64 = matches!(*self, Self::MemRd { addr, .. } | Self::MemWr { addr, .. }
             if addr >> 32 != 0);
         let fmt = if addr64 { FMT_4DW } else { 0 } | if data.is_some() { FMT_DATA } else { 0 };
 
@@ -57,10 +57,10 @@ impl Request {
             u32::from(requester.id()) << 16 | u32::from(tag) << 8 | u32::from(be & 0xf),
         ];
         match *self {
-            Request::CfgRd { bdf, reg, .. } | Request::CfgWr { bdf, reg, .. } => {
+            Self::CfgRd { bdf, reg, .. } | Self::CfgWr { bdf, reg, .. } => {
                 tlp.push(u32::from(bdf.id()) << 16 | u32::from(reg & 0xffc));
             }
-            Request::MemRd { addr, .. } | Request::MemWr { addr, .. } => {
+            Self::MemRd { addr, .. } | Self::MemWr { addr, .. } => {
                 if addr64 {
                     tlp.push((addr >> 32) as u32);
                 }
@@ -73,19 +73,19 @@ impl Request {
 }
 
 impl fmt::Display for Request {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Request::CfgRd { bdf, reg, be } => {
+            Self::CfgRd { bdf, reg, be } => {
                 write!(f, "CfgRd0 {bdf} reg {reg:#05x} be {be:04b}")
             }
-            Request::CfgWr { bdf, reg, be, data } => {
+            Self::CfgWr { bdf, reg, be, data } => {
                 write!(
                     f,
                     "CfgWr0 {bdf} reg {reg:#05x} be {be:04b} data {data:#010x}"
                 )
             }
-            Request::MemRd { addr, be } => write!(f, "MRd {addr:#x} be {be:04b}"),
-            Request::MemWr { addr, be, data } => {
+            Self::MemRd { addr, be } => write!(f, "MRd {addr:#x} be {be:04b}"),
+            Self::MemWr { addr, be, data } => {
                 write!(f, "MWr {addr:#x} be {be:04b} data {data:#010x}")
             }
         }
@@ -110,7 +110,7 @@ pub enum DeviceRequest {
 }
 
 impl DeviceRequest {
-    pub fn decode(dws: &[u32]) -> Result<DeviceRequest, String> {
+    pub fn decode(dws: &[u32]) -> Result<Self, String> {
         let malformed = || format!("malformed request: {dws:08x?}");
         let &[dw0, dw1, ..] = dws else {
             return Err(malformed());
@@ -138,7 +138,7 @@ impl DeviceRequest {
             if !payload.is_empty() || first_be != 0xf || len > 1 && last_be != 0xf {
                 return Err(malformed());
             }
-            return Ok(DeviceRequest::Read {
+            return Ok(Self::Read {
                 requester: Bdf::from_id((dw1 >> 16) as u16),
                 tag: (dw1 >> 8) as u8,
                 addr,
@@ -165,7 +165,7 @@ impl DeviceRequest {
             return Err(malformed());
         }
         let data: Vec<u8> = payload.iter().flat_map(|d| d.to_be_bytes()).collect();
-        Ok(DeviceRequest::Write {
+        Ok(Self::Write {
             addr: addr + start as u64,
             data: data[start..start + bytes.len()].to_vec(),
         })
@@ -173,22 +173,22 @@ impl DeviceRequest {
 }
 
 impl fmt::Display for DeviceRequest {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DeviceRequest::Read {
+            Self::Read {
                 requester,
                 tag,
                 addr,
                 len,
             } => write!(f, "MRd {addr:#x} {len} bytes from {requester} tag {tag}"),
-            DeviceRequest::Write { addr, data } => {
+            Self::Write { addr, data } => {
                 write!(f, "MWr {addr:#x} {} bytes", data.len())
             }
         }
     }
 }
 
-/// A completion the root complex sends: CplD with `data`, or Cpl if empty.
+/// A completion the root complex sends: `CplD` with `data`, or Cpl if empty.
 pub fn completion(
     completer: Bdf,
     requester: Bdf,
@@ -224,11 +224,11 @@ pub enum CplStatus {
 impl CplStatus {
     fn bits(self) -> u32 {
         match self {
-            CplStatus::Success => 0b000,
-            CplStatus::UnsupportedRequest => 0b001,
-            CplStatus::ConfigRetry => 0b010,
-            CplStatus::CompleterAbort => 0b100,
-            CplStatus::Reserved(v) => u32::from(v),
+            Self::Success => 0b000,
+            Self::UnsupportedRequest => 0b001,
+            Self::ConfigRetry => 0b010,
+            Self::CompleterAbort => 0b100,
+            Self::Reserved(v) => u32::from(v),
         }
     }
 }
@@ -236,11 +236,11 @@ impl CplStatus {
 impl From<u32> for CplStatus {
     fn from(v: u32) -> Self {
         match v {
-            0b000 => CplStatus::Success,
-            0b001 => CplStatus::UnsupportedRequest,
-            0b010 => CplStatus::ConfigRetry,
-            0b100 => CplStatus::CompleterAbort,
-            v => CplStatus::Reserved(v as u8),
+            0b000 => Self::Success,
+            0b001 => Self::UnsupportedRequest,
+            0b010 => Self::ConfigRetry,
+            0b100 => Self::CompleterAbort,
+            v => Self::Reserved(v as u8),
         }
     }
 }
@@ -257,7 +257,7 @@ pub struct Completion {
 }
 
 impl Completion {
-    pub fn decode(dws: &[u32]) -> Result<Completion, String> {
+    pub fn decode(dws: &[u32]) -> Result<Self, String> {
         if dws.len() < 3 {
             return Err(format!("completion too short: {dws:08x?}"));
         }
@@ -272,7 +272,7 @@ impl Completion {
             (FMT_DATA, 1) if dws.len() == 4 => Some(payload(dws[3])),
             _ => return Err(format!("malformed completion: {dws:08x?}")),
         };
-        Ok(Completion {
+        Ok(Self {
             completer: Bdf::from_id((dws[1] >> 16) as u16),
             status: CplStatus::from(dws[1] >> 13 & 0x7),
             byte_count: (dws[1] & 0xfff) as u16,
@@ -285,7 +285,7 @@ impl Completion {
 }
 
 impl fmt::Display for Completion {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = if self.data.is_some() { "CplD" } else { "Cpl" };
         write!(
             f,

@@ -8,7 +8,7 @@ use crate::config::Status;
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.
 #[derive(Debug)]
-pub struct Switch {
+pub(crate) struct Switch {
     id: String,
     upstream: Bridge,
     ports: Bus<Port>,
@@ -16,7 +16,7 @@ pub struct Switch {
 
 impl Switch {
     /// Slot numbers are `first_slot` on.
-    pub fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
+    pub(crate) fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
             let name = format!("{id}.{n}");
@@ -29,8 +29,8 @@ impl Switch {
                 irq.clone(),
             ))
         };
-        Switch {
-            id: id.to_string(),
+        Self {
+            id: id.to_owned(),
             upstream: Bridge::new(UPSTREAM_PORT, PortType::Upstream, 0, None),
             ports: Bus((0..ports).map(port).collect()),
         }
@@ -38,7 +38,7 @@ impl Switch {
 }
 
 impl Device for Switch {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         match to {
             Cfg::Type0 { function: 0 } => {
                 if self.upstream.access(off, access) {
@@ -54,7 +54,7 @@ impl Device for Switch {
         }
     }
 
-    fn mem(&mut self, addr: u64, access: Access) -> bool {
+    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
         self.upstream.forwards(addr) && self.ports.mem(addr, access)
     }
 

@@ -4,15 +4,15 @@ use std::ops::Range;
 
 /// Where a structure lives: an offset into a BAR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Location {
+pub(crate) struct Location {
     pub bar: usize,
     pub offset: u64,
 }
 
 impl Location {
     /// From an MSI-X Table or PBA Offset/BIR register.
-    pub fn from_register(r: u32) -> Self {
-        Location {
+    pub(crate) fn from_register(r: u32) -> Self {
+        Self {
             bar: (r & 7) as usize,
             offset: u64::from(r & !7),
         }
@@ -26,7 +26,7 @@ impl Location {
 
 /// An MSI-X table and Pending Bit Array, kept by the VMM.
 #[derive(Debug)]
-pub struct Msix {
+pub(crate) struct Msix {
     table: Vec<u8>,
     pending: Vec<bool>,
     at: (Location, Location),
@@ -36,9 +36,9 @@ pub struct Msix {
 }
 
 impl Msix {
-    pub fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
+    pub(crate) fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
         let n = usize::from(vectors);
-        let mut m = Msix {
+        let mut m = Self {
             table: vec![0; n * ENTRY],
             pending: vec![false; n],
             at: (table, pba),
@@ -50,7 +50,7 @@ impl Msix {
         m
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.table.fill(0);
         for entry in self.table.chunks_mut(ENTRY) {
             entry[ENTRY_CONTROL] = ENTRY_MASKED as u8;
@@ -60,12 +60,12 @@ impl Msix {
         self.masked = false;
     }
 
-    pub fn vectors(&self) -> usize {
+    pub(crate) const fn vectors(&self) -> usize {
         self.pending.len()
     }
 
     /// Takes an access at `off` in BAR `bar` if it is to the table or PBA.
-    pub fn bar_access(&mut self, bar: usize, off: u64, access: Access) -> bool {
+    pub(crate) fn bar_access(&mut self, bar: usize, off: u64, access: Access<'_>) -> bool {
         let (table, pba) = self.at;
         if let Some(at) = table.within(bar, off, self.table.len()) {
             match access {
@@ -93,7 +93,7 @@ impl Msix {
     }
 
     fn pba(&self) -> Vec<u8> {
-        let mut pba = vec![0u8; self.pending.len().div_ceil(64) * 8];
+        let mut pba = vec![0_u8; self.pending.len().div_ceil(64) * 8];
         for (v, _) in self.pending.iter().enumerate().filter(|(_, p)| **p) {
             pba[v / 8] |= 1 << (v % 8);
         }
@@ -101,13 +101,13 @@ impl Msix {
     }
 
     /// From the first DW of the MSI-X Capability.
-    pub fn set_control(&mut self, ctl: u32) {
+    pub(crate) fn set_control(&mut self, ctl: u32) {
         self.enabled = ctl & ENABLE != 0;
         self.masked = ctl & FUNCTION_MASK != 0;
         (0..self.vectors()).for_each(|v| self.flush(v));
     }
 
-    pub fn trigger(&mut self, vector: usize) {
+    pub(crate) fn trigger(&mut self, vector: usize) {
         if vector < self.pending.len() {
             self.pending[vector] = true;
             self.flush(vector);
@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn pba(m: &mut Msix) -> u8 {
-        let mut b = [0u8; 8];
+        let mut b = [0_u8; 8];
         assert!(m.bar_access(2, 0xc00, Access::Read(&mut b)));
         b[0]
     }
@@ -175,12 +175,12 @@ mod tests {
     fn masked_vectors_pend_until_unmasked() {
         let (mut m, sent) = msix();
         m.set_control(ENABLE);
-        write(&mut m, 0x810, &0xfee0_0000u64.to_le_bytes());
-        write(&mut m, 0x818, &0x41u32.to_le_bytes());
+        write(&mut m, 0x810, &0xfee0_0000_u64.to_le_bytes());
+        write(&mut m, 0x818, &0x41_u32.to_le_bytes());
         m.trigger(1);
         assert!(sent.lock().unwrap().is_empty());
         assert_eq!(pba(&mut m), 0b10);
-        write(&mut m, 0x81c, &0u32.to_le_bytes());
+        write(&mut m, 0x81c, &0_u32.to_le_bytes());
         assert_eq!(*sent.lock().unwrap(), [(0xfee0_0000, 0x41)]);
         assert_eq!(pba(&mut m), 0);
     }
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn function_mask_holds_messages() {
         let (mut m, sent) = msix();
-        write(&mut m, 0x80c, &0u32.to_le_bytes());
+        write(&mut m, 0x80c, &0_u32.to_le_bytes());
         m.set_control(ENABLE | FUNCTION_MASK);
         m.trigger(0);
         m.trigger(0);

@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 /// Bus 0, the configuration mechanisms that reach every bus, and the
 /// memory routing down from the CPU.
 #[derive(Debug)]
-pub struct RootComplex {
+pub(crate) struct RootComplex {
     bus: Bus,
     cf8: u32,
 }
@@ -17,7 +17,7 @@ pub struct RootComplex {
 impl Default for RootComplex {
     fn default() -> Self {
         let host = ConfigSpace::endpoint(HOST_BRIDGE, 0, 0);
-        RootComplex {
+        Self {
             bus: Bus(vec![Box::new(HostBridge(host))]),
             cf8: 0,
         }
@@ -26,18 +26,18 @@ impl Default for RootComplex {
 
 impl RootComplex {
     /// Puts `dev` in the next device number on bus 0.
-    pub fn add(&mut self, dev: Box<dyn Device>) -> Result<()> {
+    pub(crate) fn add(&mut self, dev: Box<dyn Device>) -> Result<()> {
         ensure!(self.bus.0.len() < 32, "bus 0 is full");
         self.bus.0.push(dev);
         Ok(())
     }
 
     /// Numbers every bus, as firmware does before the OS boots.
-    pub fn number_buses(&mut self) {
+    pub(crate) fn number_buses(&mut self) {
         self.bus.number_buses(0, 0);
     }
 
-    fn cfg(&mut self, bdf: Bdf, reg: u16, access: Access) {
+    fn cfg(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
         let mut access = access.truncate(4 - usize::from(reg & 3));
         if !self.bus.cfg(0, bdf, reg, access.reborrow()) {
             access.unclaimed();
@@ -45,7 +45,7 @@ impl RootComplex {
     }
 
     /// A CPU memory access: ECAM, or memory below a root port.
-    pub fn mmio(&mut self, addr: u64, mut access: Access) {
+    pub(crate) fn mmio(&mut self, addr: u64, mut access: Access<'_>) {
         if ECAM.contains(&addr) {
             let off = addr - ECAM.start;
             let bdf = Bdf::from_id((off >> 12) as u16);
@@ -55,9 +55,9 @@ impl RootComplex {
         }
     }
 
-    /// Configuration Mechanism #1: CONFIG_ADDRESS at 0xcf8, CONFIG_DATA at
+    /// Configuration Mechanism #1: `CONFIG_ADDRESS` at 0xcf8, `CONFIG_DATA` at
     /// 0xcfc.
-    pub fn pio(&mut self, port: u16, access: Access) {
+    pub(crate) fn pio(&mut self, port: u16, access: Access<'_>) {
         let enabled = self.cf8 & 1 << 31 != 0;
         match (port, access) {
             (0xcf8, Access::Read(data)) if data.len() == 4 => {
@@ -75,16 +75,16 @@ impl RootComplex {
         }
     }
 
-    pub fn port(&mut self, id: &str) -> Option<&mut Port> {
+    pub(crate) fn port(&mut self, id: &str) -> Option<&mut Port> {
         self.bus.port(id)
     }
 
     /// Bus 0's devices, but for those the VMM adds itself.
-    pub fn config(&self) -> Vec<config::Device> {
+    pub(crate) fn config(&self) -> Vec<config::Device> {
         self.bus.0.iter().filter_map(|d| d.config()).collect()
     }
 
-    pub fn ports(&self) -> Vec<Status> {
+    pub(crate) fn ports(&self) -> Vec<Status> {
         let mut out = Vec::new();
         self.bus.ports(Some(0), &mut out);
         out
@@ -95,7 +95,7 @@ impl RootComplex {
 struct HostBridge(ConfigSpace);
 
 impl Device for HostBridge {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         let ours = to == Cfg::Type0 { function: 0 };
         if ours {
             self.0.access(off, access);
@@ -103,7 +103,7 @@ impl Device for HostBridge {
         ours
     }
 
-    fn mem(&mut self, _: u64, _: Access) -> bool {
+    fn mem(&mut self, _: u64, _: Access<'_>) -> bool {
         false
     }
 }

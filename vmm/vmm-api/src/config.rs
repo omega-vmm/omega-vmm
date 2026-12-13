@@ -35,11 +35,11 @@ fn default_cmdline() -> String {
     DEFAULT_CMDLINE.into()
 }
 
-fn default_memory() -> Size {
+const fn default_memory() -> Size {
     DEFAULT_MEMORY
 }
 
-fn default_cpus() -> NonZeroU8 {
+const fn default_cpus() -> NonZeroU8 {
     DEFAULT_CPUS
 }
 
@@ -86,11 +86,11 @@ pub struct VfioUser {
 }
 
 impl fmt::Display for Device {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Device::RootPort(rp) => write!(f, "root port {}", rp.id),
-            Device::Switch(s) => write!(f, "switch {}", s.id),
-            Device::VfioUser(v) => {
+            Self::RootPort(rp) => write!(f, "root port {}", rp.id),
+            Self::Switch(s) => write!(f, "switch {}", s.id),
+            Self::VfioUser(v) => {
                 write!(f, "vfio-user {}", v.socket.display())?;
                 match v.vfs.len() {
                     0 => Ok(()),
@@ -126,12 +126,12 @@ pub enum State {
 }
 
 impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            State::Empty => "empty",
-            State::On => "on",
-            State::Off => "off",
-            State::Ejecting => "ejecting",
+            Self::Empty => "empty",
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Ejecting => "ejecting",
         })
     }
 }
@@ -150,10 +150,10 @@ impl FromStr for ConsoleTo {
 
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
-            "tty" => Ok(ConsoleTo::Tty),
-            "off" => Ok(ConsoleTo::Off),
+            "tty" => Ok(Self::Tty),
+            "off" => Ok(Self::Off),
             _ => match s.strip_prefix("file=") {
-                Some(path) if !path.is_empty() => Ok(ConsoleTo::File(path.into())),
+                Some(path) if !path.is_empty() => Ok(Self::File(path.into())),
                 _ => Err("expected tty, file=PATH or off".into()),
             },
         }
@@ -165,28 +165,28 @@ impl FromStr for ConsoleTo {
 #[serde(try_from = "String", into = "String")]
 pub struct Size(pub u64);
 
+const UNITS: [(u32, char); 3] = [(30, 'G'), (20, 'M'), (10, 'K')];
+
 impl FromStr for Size {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        let (n, shift) = match s.char_indices().last() {
-            Some((i, 'K' | 'k')) => (&s[..i], 10),
-            Some((i, 'M' | 'm')) => (&s[..i], 20),
-            Some((i, 'G' | 'g')) => (&s[..i], 30),
-            _ => (s, 0),
-        };
+        let (n, shift) = UNITS
+            .into_iter()
+            .find_map(|(shift, u)| Some((s.strip_suffix([u, u.to_ascii_lowercase()])?, shift)))
+            .unwrap_or((s, 0));
         let n: u64 = n.parse().with_context(|| format!("size {s:?}"))?;
         let bytes = n.checked_shl(shift).filter(|b| b >> shift == n);
-        Ok(Size(
+        Ok(Self(
             bytes.with_context(|| format!("size {s:?} overflows"))?,
         ))
     }
 }
 
 impl fmt::Display for Size {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.0;
-        match [(30, 'G'), (20, 'M'), (10, 'K')]
+        match UNITS
             .into_iter()
             .find(|(shift, _)| n != 0 && n.trailing_zeros() >= *shift)
         {
@@ -205,7 +205,7 @@ impl TryFrom<String> for Size {
 }
 
 impl From<Size> for String {
-    fn from(s: Size) -> String {
+    fn from(s: Size) -> Self {
         s.to_string()
     }
 }
@@ -283,7 +283,7 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
             }
             Device::Switch(s)
         }
-        d => d,
+        d @ Device::VfioUser(_) => d,
     }
 }
 

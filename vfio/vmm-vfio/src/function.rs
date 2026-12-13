@@ -8,7 +8,7 @@ use pcie_spec as spec;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Bar {
+pub(super) struct Bar {
     pub size: u64,
     pub flags: u32,
     pub base: Option<u64>,
@@ -23,7 +23,7 @@ struct MsixCap {
 
 /// One PCI function: a PF, or one VF of it.
 #[derive(Debug)]
-pub struct Function {
+pub(super) struct Function {
     pub(super) dev: Box<dyn Vfio>,
     vf: bool,
     pub(super) bars: [Bar; 6],
@@ -37,7 +37,7 @@ pub struct Function {
 }
 
 impl Function {
-    pub fn new(mut dev: Box<dyn Vfio>, vf: bool, irq: &Irq) -> Self {
+    pub(super) fn new(mut dev: Box<dyn Vfio>, vf: bool, irq: &Irq) -> Self {
         let d = dev.as_mut();
         let (id, class) = (d.config_u32(spec::ID), d.config_u32(spec::CLASS));
         let pci = PciId {
@@ -74,7 +74,7 @@ impl Function {
                 irqs: None,
             }
         });
-        Function {
+        Self {
             dev,
             vf,
             bars,
@@ -85,7 +85,7 @@ impl Function {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         if let Err(e) = self.dev.reset() {
             warn!("reset: {e}");
         }
@@ -99,7 +99,7 @@ impl Function {
         self.place_bars();
     }
 
-    pub fn cfg(&mut self, off: u16, access: Access) {
+    pub(super) fn cfg(&mut self, off: u16, access: Access<'_>) {
         match access {
             Access::Read(data) => copy_lanes(self.cfg_u32(off & !3), off, data),
             Access::Write(data) => self.cfg_write(off, data),
@@ -160,7 +160,7 @@ impl Function {
 
     /// Places a VF's BARs at `bases` as its PF's SR-IOV capability says:
     /// `enabled` puts it in the hierarchy, `decode` turns its memory on.
-    pub fn place_vf(&mut self, enabled: bool, decode: bool, bases: [u64; 6]) {
+    pub(super) fn place_vf(&mut self, enabled: bool, decode: bool, bases: [u64; 6]) {
         for (bar, base) in self.bars.iter_mut().zip(bases) {
             bar.base = (enabled && decode && bar.size != 0 && base != 0).then_some(base);
         }
@@ -180,14 +180,14 @@ impl Function {
     }
 
     fn sync_msix(&mut self) {
-        let Function { dev, msix, .. } = self;
+        let Self { dev, msix, .. } = self;
         let Some(m) = msix else { return };
         let ctl = dev.config_u32(m.cap);
         let enable = ctl & spec::msix::ENABLE != 0;
         if enable != m.irqs.is_some() {
             m.irqs = None;
             let result = if enable {
-                Irqs::start(dev.as_mut(), m.state.clone()).map(|i| m.irqs = Some(i))
+                Irqs::start(dev.as_mut(), Arc::clone(&m.state)).map(|i| m.irqs = Some(i))
             } else {
                 dev.set_msix(&[])
             };
@@ -205,7 +205,7 @@ impl Function {
         })
     }
 
-    pub fn mem(&mut self, addr: u64, mut access: Access) -> bool {
+    pub(super) fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
         let Some((bar, off)) = self.decode(addr, access.size()) else {
             return false;
         };
