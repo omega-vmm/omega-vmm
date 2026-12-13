@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 pcie-bridge = { workspace = true, features = ["testing"] }
+pcie-spec.workspace = true
+virtio-bindings.workspace = true
 
 [lints]
 workspace = true

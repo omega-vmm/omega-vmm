@@ -1,0 +1,15 @@
+{
+  "kernel": "build/vmlinuz",
+  "initramfs": ["build/guest.cpio"],
+  "cmdline": "console=hvc0",
+  "memory": "1G",
+  "cpus": 2,
+  "pci": [
+    {
+      "type": "root_port",
+      "id": "rp0",
+      "device": { "type": "vfio_user", "socket": "/tmp/pcie-accel0.sock" }
+    },
+    { "type": "root_port", "id": "rp1" }
+  ]
+}

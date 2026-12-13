@@ -3,54 +3,16 @@
 
 pub mod conformance;
 
-use pcie_bridge::cfg;
 use pcie_bridge::chip::Chip;
 use pcie_bridge::rc::RootComplex;
 use pcie_bridge::testing::{self, BAR0, HOST, HOST_SIZE, PAGE};
-
-pub const ACKNOWLEDGE: u8 = 1;
-pub const DRIVER: u8 = 2;
-pub const DRIVER_OK: u8 = 4;
-pub const FEATURES_OK: u8 = 8;
-pub const NEEDS_RESET: u8 = 0x40;
-
-pub const VERSION_1: u64 = 1 << 32;
-pub const NO_VECTOR: u32 = 0xffff;
-
-pub const DESC_F_NEXT: u16 = 1;
-pub const DESC_F_WRITE: u16 = 2;
-pub const DESC_F_INDIRECT: u16 = 4;
-pub const AVAIL_F_NO_INTERRUPT: u16 = 1;
-
-pub const ISR_QUEUE: u32 = 1;
-pub const ISR_CONFIG: u32 = 2;
-
-/// struct virtio_pci_common_cfg: each field's offset and size.
-pub mod common {
-    pub type Field = (u64, u32);
-    pub const DEVICE_FEATURE_SELECT: Field = (0x00, 4);
-    pub const DEVICE_FEATURE: Field = (0x04, 4);
-    pub const DRIVER_FEATURE_SELECT: Field = (0x08, 4);
-    pub const DRIVER_FEATURE: Field = (0x0c, 4);
-    pub const CONFIG_MSIX_VECTOR: Field = (0x10, 2);
-    pub const NUM_QUEUES: Field = (0x12, 2);
-    pub const DEVICE_STATUS: Field = (0x14, 1);
-    pub const CONFIG_GENERATION: Field = (0x15, 1);
-    pub const QUEUE_SELECT: Field = (0x16, 2);
-    pub const QUEUE_SIZE: Field = (0x18, 2);
-    pub const QUEUE_MSIX_VECTOR: Field = (0x1a, 2);
-    pub const QUEUE_ENABLE: Field = (0x1c, 2);
-    pub const QUEUE_NOTIFY_OFF: Field = (0x1e, 2);
-    pub const QUEUE_DESC: Field = (0x20, 8);
-    pub const QUEUE_DRIVER: Field = (0x28, 8);
-    pub const QUEUE_DEVICE: Field = (0x30, 8);
-}
-
-const CAP_ID_VENDOR: u32 = 0x09;
-const COMMON_CFG: u32 = 1;
-const NOTIFY_CFG: u32 = 2;
-const ISR_CFG: u32 = 3;
-const DEVICE_CFG: u32 = 4;
+use pcie_spec::virtio::{self, common};
+use pcie_spec::{CAP_VENDOR, caps};
+use virtio_bindings::virtio_config::{
+    VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
+    VIRTIO_CONFIG_S_FEATURES_OK,
+};
+use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Buf {
@@ -119,37 +81,45 @@ impl<C: Chip> Driver<C> {
     }
 
     fn find_structures(&mut self) {
-        let mut ptr = self.rc.cfg_read(cfg::CAP_PTR) & 0xfc;
-        while ptr != 0 {
-            let dw = ptr as u16 / 4;
-            let head = self.rc.cfg_read(dw);
-            if head & 0xff == CAP_ID_VENDOR {
-                assert_eq!(self.rc.cfg_read(dw + 1) & 0xff, 0, "in BAR0");
-                let offset = u64::from(self.rc.cfg_read(dw + 2));
-                match head >> 24 {
-                    COMMON_CFG => self.common = offset,
-                    NOTIFY_CFG => {
-                        self.notify = offset;
-                        self.notify_multiplier = u64::from(self.rc.cfg_read(dw + 4));
-                    }
-                    ISR_CFG => self.isr = offset,
-                    DEVICE_CFG => self.device = offset,
-                    t => panic!("virtio structure of type {t}"),
+        let structures: Vec<u16> = caps(|reg| self.rc.cfg_read(reg))
+            .filter(|&(id, _)| id == CAP_VENDOR)
+            .map(|(_, at)| at)
+            .collect();
+        for at in structures {
+            let field = |rc: &mut RootComplex<C>, off: u16| {
+                let reg = at + off;
+                rc.cfg_read(reg & !3) >> (8 * (reg & 3))
+            };
+            assert_eq!(field(&mut self.rc, virtio::CAP_BAR) as u8, 0, "in BAR0");
+            let offset = u64::from(field(&mut self.rc, virtio::CAP_OFFSET));
+            match field(&mut self.rc, virtio::CAP_CFG_TYPE) as u8 {
+                virtio::COMMON_CFG => self.common = offset,
+                virtio::NOTIFY_CFG => {
+                    self.notify = offset;
+                    let multiplier = field(&mut self.rc, virtio::CAP_NOTIFY_MULTIPLIER);
+                    self.notify_multiplier = u64::from(multiplier);
                 }
+                virtio::ISR_CFG => self.isr = offset,
+                virtio::DEVICE_CFG => self.device = offset,
+                t => panic!("virtio structure of type {t}"),
             }
-            ptr = head >> 8 & 0xfc;
         }
     }
 
     /// Configuration changes on vector 0, queue q on vector q + 1, as Linux.
     pub fn start(&mut self) {
-        self.set_status(ACKNOWLEDGE | DRIVER);
+        self.set_status(VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER);
         assert!(self.negotiate(self.features));
         self.set_common(common::CONFIG_MSIX_VECTOR, 0);
         for q in 0..self.vqs.len() as u16 {
             self.set_queue(q, u32::from(q) + 1);
         }
-        self.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+        self.set_status(
+            VIRTIO_CONFIG_S_ACKNOWLEDGE
+                | VIRTIO_CONFIG_S_DRIVER
+                | VIRTIO_CONFIG_S_FEATURES_OK
+                | VIRTIO_CONFIG_S_DRIVER_OK,
+        );
         self.rc.take_msis();
     }
 
@@ -172,7 +142,7 @@ impl<C: Chip> Driver<C> {
         }
     }
 
-    fn bar(&mut self, offset: u64, size: u32) -> u64 {
+    fn bar(&mut self, offset: u64, size: usize) -> u64 {
         if size == 8 {
             return self.bar(offset, 4) | self.bar(offset + 4, 4) << 32;
         }
@@ -185,7 +155,7 @@ impl<C: Chip> Driver<C> {
         })
     }
 
-    fn set_bar(&mut self, offset: u64, size: u32, value: u64) {
+    fn set_bar(&mut self, offset: u64, size: usize, value: u64) {
         if size == 8 {
             self.set_bar(offset, 4, value & 0xffff_ffff);
             return self.set_bar(offset + 4, 4, value >> 32);
@@ -196,15 +166,15 @@ impl<C: Chip> Driver<C> {
             .mem_write(BAR0 + (offset & !3), be, (value as u32) << (8 * lane));
     }
 
-    pub fn common(&mut self, (offset, size): common::Field) -> u64 {
-        self.bar(self.common + offset, size)
+    pub fn common(&mut self, field: u64) -> u64 {
+        self.bar(self.common + field, common::size(field))
     }
 
-    pub fn set_common(&mut self, (offset, size): common::Field, value: u64) {
-        self.set_bar(self.common + offset, size, value);
+    pub fn set_common(&mut self, field: u64, value: u64) {
+        self.set_bar(self.common + field, common::size(field), value);
     }
 
-    pub fn device_cfg(&mut self, offset: u64, size: u32) -> u64 {
+    pub fn device_cfg(&mut self, offset: u64, size: usize) -> u64 {
         self.bar(self.device + offset, size)
     }
 
@@ -212,11 +182,11 @@ impl<C: Chip> Driver<C> {
         self.bar(self.isr, 4) as u32
     }
 
-    pub fn status(&mut self) -> u8 {
-        self.common(common::DEVICE_STATUS) as u8
+    pub fn status(&mut self) -> u32 {
+        self.common(common::DEVICE_STATUS) as u32
     }
 
-    pub fn set_status(&mut self, status: u8) {
+    pub fn set_status(&mut self, status: u32) {
         self.set_common(common::DEVICE_STATUS, u64::from(status));
     }
 
@@ -242,15 +212,15 @@ impl<C: Chip> Driver<C> {
         features
     }
 
-    /// Whether the device keeps FEATURES_OK.
+    /// Whether the device keeps VIRTIO_CONFIG_S_FEATURES_OK.
     pub fn negotiate(&mut self, features: u64) -> bool {
         for sel in 0..2 {
             self.set_common(common::DRIVER_FEATURE_SELECT, sel);
             self.set_common(common::DRIVER_FEATURE, features >> (32 * sel) & 0xffff_ffff);
         }
         let status = self.status();
-        self.set_status(status | FEATURES_OK);
-        self.status() & FEATURES_OK != 0
+        self.set_status(status | VIRTIO_CONFIG_S_FEATURES_OK);
+        self.status() & VIRTIO_CONFIG_S_FEATURES_OK != 0
     }
 
     pub fn set_queue(&mut self, q: u16, vector: u32) {
@@ -297,12 +267,12 @@ impl<C: Chip> Driver<C> {
         }
     }
 
-    pub fn set_desc(&mut self, q: u16, i: u16, buf: Buf, flags: u16, next: u16) {
+    pub fn set_desc(&mut self, q: u16, i: u16, buf: Buf, flags: u32, next: u16) {
         let mut d = Vec::with_capacity(16);
         d.extend(buf.addr.to_le_bytes());
         d.extend(buf.len.to_le_bytes());
-        let write = if buf.write { DESC_F_WRITE } else { 0 };
-        d.extend((flags | write).to_le_bytes());
+        let write = if buf.write { VRING_DESC_F_WRITE } else { 0 };
+        d.extend(((flags | write) as u16).to_le_bytes());
         d.extend(next.to_le_bytes());
         let at = self.vqs[usize::from(q)].desc + 16 * u64::from(i);
         self.set_mem(at, &d);
@@ -318,9 +288,9 @@ impl<C: Chip> Driver<C> {
         self.set_mem(vq.avail + 2, &idx.to_le_bytes());
     }
 
-    pub fn set_avail_flags(&mut self, q: u16, flags: u16) {
+    pub fn set_avail_flags(&mut self, q: u16, flags: u32) {
         let avail = self.vqs[usize::from(q)].avail;
-        self.set_mem(avail, &flags.to_le_bytes());
+        self.set_mem(avail, &(flags as u16).to_le_bytes());
     }
 
     pub fn add(&mut self, q: u16, bufs: &[Buf]) -> u16 {
@@ -328,7 +298,11 @@ impl<C: Chip> Driver<C> {
         let head = vq.next_desc;
         for (i, &buf) in bufs.iter().enumerate() {
             let at = (head + i as u16) % vq.size;
-            let flags = if i + 1 == bufs.len() { 0 } else { DESC_F_NEXT };
+            let flags = if i + 1 == bufs.len() {
+                0
+            } else {
+                VRING_DESC_F_NEXT
+            };
             self.set_desc(q, at, buf, flags, (at + 1) % vq.size);
         }
         self.vqs[usize::from(q)].next_desc = (head + bufs.len() as u16) % vq.size;

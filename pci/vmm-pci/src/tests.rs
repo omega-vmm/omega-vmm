@@ -1,0 +1,358 @@
+use super::config_space::{ConfigSpace, PciId, PortType};
+use super::port::Port;
+use super::root::RootComplex;
+use super::switch::Switch;
+use super::{Access, Bdf, Cfg, DOWNSTREAM_PORT, Device, ROOT_PORT, UPSTREAM_PORT, recording_irq};
+use crate::config::State;
+use pcie_spec::{self as spec, pcie};
+use std::sync::{Arc, Mutex};
+
+const EP: PciId = PciId {
+    vendor: 0x1234,
+    device: 0xbeef,
+    class: 0x120000,
+    revision: 1,
+};
+
+#[derive(Debug)]
+struct Endpoint {
+    cfg: ConfigSpace,
+    ram: Vec<u8>,
+    resets: Arc<Mutex<u32>>,
+}
+
+impl Endpoint {
+    fn boxed() -> (Box<Self>, Arc<Mutex<u32>>) {
+        let mut cfg = ConfigSpace::endpoint(EP, 0x1234, 0xbeef);
+        cfg.pcie_cap(PortType::Integrated, 0, None);
+        cfg.bar(spec::BAR0, 0x1000, 0);
+        let resets = Arc::new(Mutex::new(0));
+        let ep = Endpoint {
+            cfg,
+            ram: vec![0; 0x1000],
+            resets: resets.clone(),
+        };
+        (Box::new(ep), resets)
+    }
+}
+
+impl Device for Endpoint {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+        let ours = to == Cfg::Type0 { function: 0 };
+        if ours {
+            self.cfg.access(off, access);
+        }
+        ours
+    }
+
+    fn mem(&mut self, addr: u64, access: Access) -> bool {
+        let Some(at) = self.cfg.decode(spec::BAR0, 0x1000, addr, access.size()) else {
+            return false;
+        };
+        let ram = &mut self.ram[at as usize..][..access.size()];
+        match access {
+            Access::Read(data) => data.copy_from_slice(ram),
+            Access::Write(data) => ram.copy_from_slice(data),
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        *self.resets.lock().unwrap() += 1;
+    }
+}
+
+fn ecam(bdf: Bdf, reg: u16) -> u64 {
+    crate::layout::ECAM.start
+        | u64::from(bdf.bus) << 20
+        | u64::from(bdf.devfn) << 12
+        | u64::from(reg)
+}
+
+fn read(rc: &mut RootComplex, bdf: Bdf, reg: u16) -> u32 {
+    let mut b = [0; 4];
+    rc.mmio(ecam(bdf, reg), Access::Read(&mut b));
+    u32::from_le_bytes(b)
+}
+
+fn write(rc: &mut RootComplex, bdf: Bdf, reg: u16, value: u32) {
+    rc.mmio(ecam(bdf, reg), Access::Write(&value.to_le_bytes()));
+}
+
+/// Gives a bridge its buses and a 1 MiB memory window at `window`.
+fn open_bridge(rc: &mut RootComplex, bdf: Bdf, secondary: u8, subordinate: u8, window: u32) {
+    let buses = u32::from(subordinate) << 16 | u32::from(secondary) << 8 | u32::from(bdf.bus);
+    write(rc, bdf, spec::BUS_NUMBERS, buses);
+    write(rc, bdf, spec::MEM_WINDOW, window | window >> 16);
+    write(rc, bdf, spec::COMMAND, spec::CMD_MEM);
+}
+
+fn ids(id: PciId) -> u32 {
+    u32::from(id.device) << 16 | u32::from(id.vendor)
+}
+
+#[test]
+fn routes_through_a_switch() {
+    let (irq, _) = recording_irq();
+    let mut sw = Switch::new("sw0", 2, 1, &irq);
+    let (ep, _) = Endpoint::boxed();
+    sw.port("sw0.1").unwrap().insert(ep);
+    let mut rp = Port::root("rp0", 3, irq.clone());
+    rp.insert(Box::new(sw));
+    let mut rc = RootComplex::default();
+    rc.add(Box::new(rp)).unwrap();
+
+    let root = Bdf::new(0, 1, 0);
+    assert_eq!(read(&mut rc, root, 0), ids(ROOT_PORT));
+    assert_eq!(
+        read(&mut rc, Bdf::new(1, 0, 0), 0),
+        !0,
+        "no buses assigned yet"
+    );
+
+    open_bridge(&mut rc, root, 1, 4, 0xc000_0000);
+    let up = Bdf::new(1, 0, 0);
+    assert_eq!(read(&mut rc, up, 0), ids(UPSTREAM_PORT));
+    assert_eq!(
+        read(&mut rc, Bdf::new(1, 1, 0), 0),
+        !0,
+        "only device 0 is on a link"
+    );
+    open_bridge(&mut rc, up, 2, 4, 0xc000_0000);
+    assert_eq!(read(&mut rc, Bdf::new(2, 0, 0), 0), ids(DOWNSTREAM_PORT));
+    let down = Bdf::new(2, 1, 0);
+    assert_eq!(read(&mut rc, down, 0), ids(DOWNSTREAM_PORT));
+    assert_eq!(read(&mut rc, Bdf::new(2, 2, 0), 0), !0);
+    open_bridge(&mut rc, down, 3, 3, 0xc000_0000);
+
+    let ep = Bdf::new(3, 0, 0);
+    assert_eq!(read(&mut rc, ep, 0), ids(EP));
+    write(&mut rc, ep, spec::BAR0, 0xc000_0000);
+    write(&mut rc, ep, spec::COMMAND, spec::CMD_MEM);
+    rc.mmio(0xc000_0010, Access::Write(&[1, 2, 3, 4]));
+    let mut b = [0; 4];
+    rc.mmio(0xc000_0010, Access::Read(&mut b));
+    assert_eq!(b, [1, 2, 3, 4]);
+
+    write(&mut rc, Bdf::new(2, 1, 0), spec::COMMAND, 0);
+    rc.mmio(0xc000_0010, Access::Read(&mut b));
+    assert_eq!(b, [0xff; 4], "the port no longer forwards memory");
+}
+
+#[test]
+fn firmware_numbers_buses_with_room_for_hot_plug() {
+    let (irq, _) = recording_irq();
+    let mut sw = Switch::new("sw0", 2, 1, &irq);
+    let (ep, _) = Endpoint::boxed();
+    sw.port("sw0.0").unwrap().insert(ep);
+    let mut rp0 = Port::root("rp0", 3, irq.clone());
+    rp0.insert(Box::new(sw));
+    let mut rc = RootComplex::default();
+    rc.add(Box::new(rp0)).unwrap();
+    rc.add(Box::new(Port::root("rp1", 4, irq))).unwrap();
+    rc.number_buses();
+
+    let buses = |rc: &mut RootComplex, b: Bdf| read(rc, b, spec::BUS_NUMBERS) & 0xff_ffff;
+    assert_eq!(
+        buses(&mut rc, Bdf::new(0, 1, 0)),
+        0x22_01_00,
+        "rp0: 1 to 34"
+    );
+    assert_eq!(
+        buses(&mut rc, Bdf::new(1, 0, 0)),
+        0x22_02_01,
+        "sw0: 2 to 34"
+    );
+    assert_eq!(
+        buses(&mut rc, Bdf::new(2, 0, 0)),
+        0x12_03_02,
+        "sw0.0: 3 to 18"
+    );
+    assert_eq!(
+        buses(&mut rc, Bdf::new(2, 1, 0)),
+        0x22_13_02,
+        "sw0.1: 19 to 34"
+    );
+    assert_eq!(
+        buses(&mut rc, Bdf::new(0, 2, 0)),
+        0x32_23_00,
+        "rp1: 35 to 50"
+    );
+    assert_eq!(read(&mut rc, Bdf::new(3, 0, 0), 0), ids(EP));
+}
+
+#[test]
+fn ari_forwarding_reaches_other_device_numbers() {
+    let (irq, _) = recording_irq();
+    let mut rc = RootComplex::default();
+    let mut rp = Port::root("rp0", 1, irq);
+    let (ep, _) = Endpoint::boxed();
+    rp.insert(ep);
+    rc.add(Box::new(rp)).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
+    let cap = read(&mut rc, root, spec::CAP_PTR) as u16;
+    assert_ne!(
+        read(&mut rc, root, cap + pcie::DEVCAP2) & pcie::ARI_FORWARDING,
+        0
+    );
+    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    assert_eq!(read(&mut rc, Bdf::new(1, 1, 0), 0), !0);
+    write(&mut rc, root, cap + pcie::DEVCTL2, pcie::ARI_FORWARDING);
+    // Forwarded now; the endpoint itself has no such function.
+    assert_eq!(read(&mut rc, Bdf::new(1, 1, 0), 0), !0);
+}
+
+#[test]
+fn configuration_mechanism_1() {
+    let mut rc = RootComplex::default();
+    rc.pio(0xcf8, Access::Write(&(1u32 << 31).to_le_bytes()));
+    let mut b = [0; 2];
+    rc.pio(0xcfe, Access::Read(&mut b));
+    assert_eq!(u16::from_le_bytes(b), 0x0e00);
+    rc.pio(0xcf8, Access::Write(&(1u32 << 31 | 1 << 11).to_le_bytes()));
+    let mut b = [0; 4];
+    rc.pio(0xcfc, Access::Read(&mut b));
+    assert_eq!(b, [0xff; 4]);
+}
+
+const SLOT_EVENTS: u32 = 0x1 | 0x8 | 0x20 | 0x1000; // ABP, PDC, HPI, DLLSC enables
+const POWER_OFF: u32 = 1 << 10;
+
+#[test]
+fn hot_plug_and_attention_button_eject() {
+    let (irq, msis) = recording_irq();
+    let mut rc = RootComplex::default();
+    rc.add(Box::new(Port::root("rp0", 7, irq))).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
+    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
+    let slot = pcie + pcie::SLOTCTL;
+    assert_eq!(read(&mut rc, root, pcie + pcie::SLOTCAP) >> 19, 7);
+    assert_eq!(read(&mut rc, root, slot), POWER_OFF, "empty and off");
+
+    write(&mut rc, root, msi + 4, 0xfee0_0000);
+    write(&mut rc, root, msi + 12, 0x31);
+    write(&mut rc, root, msi, 1 << 16);
+    write(&mut rc, root, slot, POWER_OFF | SLOT_EVENTS);
+
+    let (ep, resets) = Endpoint::boxed();
+    rc.port("rp0").unwrap().plug(ep).unwrap();
+    assert_eq!(*msis.lock().unwrap(), [(0xfee0_0000, 0x31)]);
+    let status = read(&mut rc, root, slot) >> 16;
+    assert_eq!(
+        status, 0x49,
+        "presence detected and changed, button pressed"
+    );
+    assert_eq!(
+        read(&mut rc, Bdf::new(1, 0, 0), 0),
+        !0,
+        "link down until powered"
+    );
+
+    write(&mut rc, root, slot, 0x49 << 16 | POWER_OFF | SLOT_EVENTS);
+    assert_eq!(read(&mut rc, root, slot) >> 16, 0x40);
+    assert_eq!(*resets.lock().unwrap(), 0);
+    write(&mut rc, root, slot, SLOT_EVENTS);
+    assert_eq!(read(&mut rc, root, slot) >> 16, 0x140, "link state changed");
+    assert_ne!(
+        read(&mut rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE,
+        0
+    );
+    assert_eq!(*resets.lock().unwrap(), 1);
+    assert_eq!(msis.lock().unwrap().len(), 2);
+    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    write(&mut rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
+
+    assert!(rc.port("rp0").unwrap().unplug());
+    assert_eq!(read(&mut rc, root, slot) >> 16, 0x41, "attention button");
+    assert_eq!(msis.lock().unwrap().len(), 3);
+    assert!(rc.port("rp0").unwrap().unplug(), "pressed once only");
+    assert_eq!(msis.lock().unwrap().len(), 3);
+    write(&mut rc, root, slot, 0x1 << 16 | SLOT_EVENTS);
+    let state = |rc: &mut RootComplex| rc.port("rp0").unwrap().status(None).state;
+    assert_eq!(state(&mut rc), State::Ejecting);
+    write(&mut rc, root, slot, POWER_OFF | SLOT_EVENTS);
+    assert_eq!(state(&mut rc), State::Empty);
+    assert_eq!(
+        read(&mut rc, root, slot) >> 16 & 0x48,
+        0x08,
+        "absent, changed"
+    );
+    assert!(
+        rc.port("rp0").unwrap().plug(Endpoint::boxed().0).is_ok(),
+        "slot empty"
+    );
+}
+
+#[test]
+fn secondary_bus_reset_resets_the_link() {
+    let (irq, _) = recording_irq();
+    let mut rc = RootComplex::default();
+    let mut rp = Port::root("rp0", 1, irq);
+    let (ep, resets) = Endpoint::boxed();
+    rp.insert(ep);
+    rc.add(Box::new(rp)).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    write(&mut rc, root, spec::BRIDGE_CONTROL, spec::BRIDGE_SBR);
+    write(&mut rc, root, spec::BRIDGE_CONTROL, 0);
+    assert_eq!(*resets.lock().unwrap(), 1);
+}
+
+#[test]
+fn unplugging_a_powered_off_slot_empties_it() {
+    let (irq, msis) = recording_irq();
+    let mut rp = Port::root("rp0", 1, irq);
+    rp.insert(Endpoint::boxed().0);
+    let mut rc = RootComplex::default();
+    rc.add(Box::new(rp)).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    let slot = read(&mut rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
+    write(&mut rc, root, slot, POWER_OFF);
+    let port = rc.port("rp0").unwrap();
+    assert_eq!(port.status(None).state, State::Off);
+    assert!(port.unplug());
+    assert_eq!(port.status(None).state, State::Empty);
+    assert!(!port.unplug());
+    assert!(msis.lock().unwrap().is_empty(), "no button press");
+}
+
+#[test]
+fn ports_report_where_they_are() {
+    let (irq, _) = recording_irq();
+    let mut sw = Switch::new("sw0", 2, 2, &irq);
+    sw.port("sw0.0").unwrap().insert(Endpoint::boxed().0);
+    let mut rp = Port::root("rp0", 1, irq);
+    rp.insert(Box::new(sw));
+    let mut rc = RootComplex::default();
+    rc.add(Box::new(rp)).unwrap();
+    rc.number_buses();
+    let ports = rc.ports();
+    let summary: Vec<_> = ports
+        .iter()
+        .map(|p| {
+            (
+                p.id.as_str(),
+                p.address.as_deref(),
+                p.slot,
+                p.buses,
+                p.state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("rp0", Some("0000:00:01.0"), 1, Some([1, 34]), State::On),
+            ("sw0.0", Some("0000:02:00.0"), 2, Some([3, 18]), State::On),
+            (
+                "sw0.1",
+                Some("0000:02:01.0"),
+                3,
+                Some([19, 34]),
+                State::Empty
+            ),
+        ]
+    );
+}

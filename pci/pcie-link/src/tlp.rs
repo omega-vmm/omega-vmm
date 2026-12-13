@@ -1,42 +1,16 @@
+use pcie_spec::Bdf;
 use std::fmt;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bdf {
-    pub bus: u8,
-    pub dev: u8,
-    pub func: u8,
-}
-
-impl Bdf {
-    pub fn id(self) -> u16 {
-        (self.bus as u16) << 8 | (self.dev as u16 & 0x1f) << 3 | (self.func as u16 & 0x7)
-    }
-
-    pub fn from_id(id: u16) -> Bdf {
-        Bdf {
-            bus: (id >> 8) as u8,
-            dev: (id >> 3 & 0x1f) as u8,
-            func: (id & 0x7) as u8,
-        }
-    }
-}
-
-impl fmt::Display for Bdf {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:02x}:{:02x}.{}", self.bus, self.dev, self.func)
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Request {
     CfgRd {
         bdf: Bdf,
-        dw: u16,
+        reg: u16,
         be: u8,
     },
     CfgWr {
         bdf: Bdf,
-        dw: u16,
+        reg: u16,
         be: u8,
         data: u32,
     },
@@ -83,8 +57,8 @@ impl Request {
             u32::from(requester.id()) << 16 | u32::from(tag) << 8 | u32::from(be & 0xf),
         ];
         match *self {
-            Request::CfgRd { bdf, dw, .. } | Request::CfgWr { bdf, dw, .. } => {
-                tlp.push(u32::from(bdf.id()) << 16 | u32::from(dw & 0x3ff) << 2);
+            Request::CfgRd { bdf, reg, .. } | Request::CfgWr { bdf, reg, .. } => {
+                tlp.push(u32::from(bdf.id()) << 16 | u32::from(reg & 0xffc));
             }
             Request::MemRd { addr, .. } | Request::MemWr { addr, .. } => {
                 if addr64 {
@@ -101,14 +75,13 @@ impl Request {
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Request::CfgRd { bdf, dw, be } => {
-                write!(f, "CfgRd0 {bdf} reg {:#05x} be {be:04b}", dw * 4)
+            Request::CfgRd { bdf, reg, be } => {
+                write!(f, "CfgRd0 {bdf} reg {reg:#05x} be {be:04b}")
             }
-            Request::CfgWr { bdf, dw, be, data } => {
+            Request::CfgWr { bdf, reg, be, data } => {
                 write!(
                     f,
-                    "CfgWr0 {bdf} reg {:#05x} be {be:04b} data {data:#010x}",
-                    dw * 4
+                    "CfgWr0 {bdf} reg {reg:#05x} be {be:04b} data {data:#010x}"
                 )
             }
             Request::MemRd { addr, be } => write!(f, "MRd {addr:#x} be {be:04b}"),

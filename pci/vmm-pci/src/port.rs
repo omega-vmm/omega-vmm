@@ -1,0 +1,238 @@
+use super::bridge::Bridge;
+use super::config_space::{PciId, PortType};
+use super::{Access, Bdf, Cfg, Device, Irq, ROOT_PORT};
+use crate::config::{self, State, Status};
+use log::info;
+use pcie_spec::pcie;
+use std::ops::RangeInclusive;
+
+/// Buses firmware leaves for each hot-plug slot, so the OS can number a
+/// switch it finds there.
+const SLOT_BUSES: u16 = 16;
+
+/// A root port or switch downstream port: a bridge with a hot-plug slot.
+#[derive(Debug)]
+pub struct Port {
+    pub id: String,
+    bridge: Bridge,
+    msi: u16,
+    irq: Irq,
+    link: Option<Box<dyn Device>>,
+    ejecting: bool,
+    asserted: bool,
+}
+
+impl Port {
+    pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
+        let mut bridge = Bridge::new(pci, kind, port, Some(slot));
+        let msi = bridge.cfg.msi_cap();
+        Port {
+            id: id.to_string(),
+            bridge,
+            msi,
+            irq,
+            link: None,
+            ejecting: false,
+            asserted: false,
+        }
+    }
+
+    pub fn root(id: &str, slot: u16, irq: Irq) -> Self {
+        Port::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq)
+    }
+
+    fn powered(&self) -> bool {
+        self.bridge.reg(pcie::SLOTCTL) & pcie::SLOT_POWER_OFF == 0
+    }
+
+    fn link_up(&self) -> bool {
+        self.bridge.reg(pcie::LINKCTL) & pcie::LINK_ACTIVE != 0
+    }
+
+    fn slot_event(&mut self, events: u32, on: bool) {
+        self.bridge.update(pcie::SLOTCTL, events << 16, on);
+    }
+
+    /// Plugs `dev` in before the guest boots: powered, link up.
+    pub fn insert(&mut self, dev: Box<dyn Device>) {
+        self.link = Some(dev);
+        self.slot_event(pcie::SLOT_PDS, true);
+        self.bridge
+            .update(pcie::SLOTCTL, pcie::SLOT_POWER_OFF, false);
+        self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, true);
+    }
+
+    /// Hot-adds `dev` and presses the attention button, which is how an
+    /// OS hears of a new card in a slot that has one; it powers the slot
+    /// on. Gives `dev` back if the slot is occupied.
+    pub fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
+        if self.link.is_some() {
+            return Err(dev);
+        }
+        info!("{}: device present, attention button pressed", self.id);
+        self.link = Some(dev);
+        self.slot_event(pcie::SLOT_PDS | pcie::SLOT_PDC | pcie::SLOT_ABP, true);
+        self.sync_link();
+        self.update_irq();
+        Ok(())
+    }
+
+    /// Presses the attention button, after which the guest powers the
+    /// slot off and the device is gone; a slot already off is emptied at
+    /// once. False if the slot is empty.
+    pub fn unplug(&mut self) -> bool {
+        if self.link.is_none() {
+            return false;
+        }
+        if !self.powered() {
+            self.remove();
+        } else if !self.ejecting {
+            // A second press within 5 s would cancel the first.
+            info!("{}: attention button pressed", self.id);
+            self.ejecting = true;
+            self.slot_event(pcie::SLOT_ABP, true);
+        }
+        self.update_irq();
+        true
+    }
+
+    fn remove(&mut self) {
+        info!("{}: device removed", self.id);
+        self.link = None;
+        self.ejecting = false;
+        self.slot_event(pcie::SLOT_PDS, false);
+        self.slot_event(pcie::SLOT_PDC, true);
+    }
+
+    fn sync_link(&mut self) {
+        let up = self.link.is_some() && self.powered();
+        if up == self.link_up() {
+            return;
+        }
+        if up && let Some(dev) = &mut self.link {
+            dev.reset();
+        }
+        info!("{}: link {}", self.id, if up { "up" } else { "down" });
+        self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
+        self.slot_event(pcie::SLOT_DLLSC, true);
+        if self.ejecting && !self.powered() {
+            self.remove();
+        }
+    }
+
+    /// MSI on each rise of any enabled slot event (PCIe 6.7.3.4).
+    fn update_irq(&mut self) {
+        let slot = self.bridge.reg(pcie::SLOTCTL);
+        let (ctl, status) = (slot & 0xffff, slot >> 16);
+        let enabled = ctl & 0x1f | (ctl >> 12 & 1) << 8;
+        let on = ctl & pcie::SLOT_HPIE != 0 && status & enabled != 0;
+        if on
+            && !self.asserted
+            && let Some((addr, data)) = self.bridge.cfg.msi_message(self.msi)
+        {
+            self.irq.msi(addr, data);
+        }
+        self.asserted = on;
+    }
+
+    /// What is in the slot.
+    pub fn device(&self) -> Option<config::Device> {
+        self.link.as_ref()?.config()
+    }
+
+    pub fn status(&self, at: Option<Bdf>) -> Status {
+        let state = match &self.link {
+            None => State::Empty,
+            Some(_) if self.ejecting => State::Ejecting,
+            Some(_) if self.link_up() => State::On,
+            Some(_) => State::Off,
+        };
+        Status {
+            id: self.id.clone(),
+            address: at.map(|a| format!("0000:{a}")),
+            slot: (self.bridge.reg(pcie::SLOTCAP) >> 19) as u16,
+            buses: self.bridge.buses().map(|b| [*b.start(), *b.end()]),
+            state,
+            device: self.device(),
+        }
+    }
+}
+
+impl Device for Port {
+    fn cfg(&mut self, to: Cfg, off: u16, access: Access) -> bool {
+        match to {
+            Cfg::Type0 { function: 0 } => {
+                let write = access.is_write();
+                if self.bridge.access(off, access)
+                    && let Some(dev) = &mut self.link
+                {
+                    dev.reset();
+                }
+                if write {
+                    self.sync_link();
+                    self.update_irq();
+                }
+                true
+            }
+            Cfg::Type0 { .. } => false,
+            Cfg::Type1(bdf) => {
+                let to = self.bridge.route(bdf).filter(|_| self.link_up());
+                match (to, &mut self.link) {
+                    (Some(to), Some(dev)) => dev.cfg(to, off, access),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn mem(&mut self, addr: u64, access: Access) -> bool {
+        let forwards = self.bridge.forwards(addr) && self.link_up();
+        forwards && self.link.as_mut().is_some_and(|d| d.mem(addr, access))
+    }
+
+    fn buses(&self) -> Option<RangeInclusive<u8>> {
+        self.bridge.buses()
+    }
+
+    fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
+        let below = match &mut self.link {
+            Some(dev) if next <= 255 => dev.number_buses(next as u8, next + 1),
+            _ => next,
+        };
+        self.bridge
+            .number(bus, next, below.max(next + SLOT_BUSES - 1))
+    }
+
+    fn reset(&mut self) {
+        self.bridge.cfg.reset();
+        self.asserted = false;
+        self.ejecting = false;
+        if let Some(mut dev) = self.link.take() {
+            dev.reset();
+            self.insert(dev);
+        }
+    }
+
+    fn port(&mut self, id: &str) -> Option<&mut Port> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.link.as_mut()?.port(id)
+    }
+
+    /// Only a root port is a device of its own; a switch gives its ports'.
+    fn config(&self) -> Option<config::Device> {
+        Some(config::Device::RootPort(config::RootPort {
+            id: self.id.clone(),
+            device: self.device().map(Box::new),
+        }))
+    }
+
+    fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {
+        out.push(self.status(at));
+        if let Some(dev) = &self.link {
+            let below = self.bridge.secondary().map(|bus| Bdf::new(bus, 0, 0));
+            dev.ports(below, out);
+        }
+    }
+}

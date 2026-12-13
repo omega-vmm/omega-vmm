@@ -1,0 +1,196 @@
+use crate::config::{Device, Status};
+use crate::pci::port::Port;
+use crate::pci::root::RootComplex;
+use crate::pci::switch::Switch;
+use crate::pci::{self, Access, Irq};
+use crate::vfio::{Client, VfioDevice};
+use anyhow::{anyhow, ensure};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use vm_memory::GuestMemoryMmap;
+
+/// Why a port cannot be changed as asked.
+#[derive(Debug)]
+pub enum Error {
+    NoPort(String),
+    Occupied(String),
+    Empty(String),
+    Invalid(anyhow::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::NoPort(id) => write!(f, "no port {id}"),
+            Error::Occupied(id) => write!(f, "{id} is occupied"),
+            Error::Empty(id) => write!(f, "{id} is empty"),
+            Error::Invalid(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Error::Invalid(e)
+    }
+}
+
+/// The PCI Express hierarchy, and what it takes to add devices to it.
+#[derive(Debug)]
+pub struct Fabric {
+    root: Mutex<RootComplex>,
+    irq: Irq,
+    mem: GuestMemoryMmap,
+    slots: AtomicU16,
+}
+
+impl Fabric {
+    pub fn new(irq: Irq, mem: GuestMemoryMmap) -> Self {
+        Fabric {
+            root: Mutex::default(),
+            irq,
+            mem,
+            slots: AtomicU16::new(1),
+        }
+    }
+
+    /// Puts a device the VMM makes itself in the next slot of bus 0.
+    pub fn add(&self, dev: Box<dyn pci::Device>) -> anyhow::Result<()> {
+        self.root.lock().unwrap().add(dev)
+    }
+
+    /// Adds bus 0's devices, then numbers the buses as firmware would.
+    pub fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
+        self.check_ids(pci)?;
+        let built = pci
+            .iter()
+            .map(|dev| self.build(dev, true))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut root = self.root.lock().unwrap();
+        for dev in built {
+            root.add(dev)?;
+        }
+        root.number_buses();
+        Ok(())
+    }
+
+    pub fn mmio(&self, addr: u64, access: Access) {
+        self.root.lock().unwrap().mmio(addr, access);
+    }
+
+    pub fn pio(&self, port: u16, access: Access) {
+        self.root.lock().unwrap().pio(port, access);
+    }
+
+    /// Hot-adds `dev`, with everything below it, to an empty slot.
+    pub fn plug(&self, id: &str, dev: &Device) -> Result<Status, Error> {
+        if self.port(id)?.device.is_some() {
+            return Err(Error::Occupied(id.into()));
+        }
+        self.check_ids(std::slice::from_ref(dev))?;
+        let built = self.build(dev, false)?;
+        let mut root = self.root.lock().unwrap();
+        let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
+        port.plug(built).map_err(|_| Error::Occupied(id.into()))?;
+        drop(root);
+        self.port(id)
+    }
+
+    /// Presses the slot's attention button; the guest then powers it off.
+    pub fn unplug(&self, id: &str) -> Result<Status, Error> {
+        let mut root = self.root.lock().unwrap();
+        let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
+        if !port.unplug() {
+            return Err(Error::Empty(id.into()));
+        }
+        drop(root);
+        self.port(id)
+    }
+
+    pub fn config(&self) -> Vec<Device> {
+        self.root.lock().unwrap().config()
+    }
+
+    pub fn ports(&self) -> Vec<Status> {
+        self.root.lock().unwrap().ports()
+    }
+
+    pub fn port(&self, id: &str) -> Result<Status, Error> {
+        let port = self.ports().into_iter().find(|p| p.id == id);
+        port.ok_or_else(|| Error::NoPort(id.into()))
+    }
+
+    pub fn device(&self, id: &str) -> Result<Device, Error> {
+        let device = self.port(id)?.device;
+        device.ok_or_else(|| Error::Empty(id.into()))
+    }
+
+    /// Fails if any port `devices` would add has the ID of another.
+    fn check_ids(&self, devices: &[Device]) -> anyhow::Result<()> {
+        let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
+        let mut new = Vec::new();
+        devices.iter().for_each(|d| port_ids(d, &mut new));
+        for id in new {
+            ensure!(ids.insert(id.clone()), "two ports are {id}");
+        }
+        Ok(())
+    }
+
+    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn pci::Device>> {
+        Ok(match dev {
+            Device::RootPort(rp) => {
+                ensure!(on_bus0, "root port {}: root ports are on bus 0", rp.id);
+                let mut port = Port::root(&rp.id, self.slots(1), self.irq.clone());
+                if let Some(dev) = &rp.device {
+                    port.insert(self.build(dev, false)?);
+                }
+                Box::new(port)
+            }
+            Device::Switch(s) => {
+                ensure!(!on_bus0, "switch {}: a switch goes in a port", s.id);
+                let n = u8::try_from(s.ports.len())
+                    .ok()
+                    .filter(|n| (1..=32).contains(n))
+                    .ok_or_else(|| anyhow!("switch {} needs 1 to 32 ports", s.id))?;
+                let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.irq);
+                for (i, dev) in s.ports.iter().enumerate() {
+                    if let Some(dev) = dev {
+                        let port = pci::Device::port(&mut sw, &format!("{}.{i}", s.id));
+                        port.unwrap().insert(self.build(dev, false)?);
+                    }
+                }
+                Box::new(sw)
+            }
+            Device::VfioUser(v) => {
+                let pf = Box::new(Client::connect(&v.socket, &self.mem)?);
+                let vfs = v
+                    .vfs
+                    .iter()
+                    .map(|s| Ok(Box::new(Client::connect(s, &self.mem)?) as _))
+                    .collect::<anyhow::Result<_>>()?;
+                Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq))
+            }
+        })
+    }
+
+    fn slots(&self, n: u16) -> u16 {
+        self.slots.fetch_add(n, Ordering::Relaxed)
+    }
+}
+
+fn port_ids(dev: &Device, out: &mut Vec<String>) {
+    let below = match dev {
+        Device::RootPort(rp) => {
+            out.push(rp.id.clone());
+            rp.device.as_deref().into_iter().collect()
+        }
+        Device::Switch(s) => {
+            out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
+            s.ports.iter().flatten().collect()
+        }
+        Device::VfioUser(_) => Vec::new(),
+    };
+    below.into_iter().for_each(|d| port_ids(d, out));
+}
