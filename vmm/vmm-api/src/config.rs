@@ -60,6 +60,7 @@ pub enum Device {
     Switch(Switch),
     Tlp(Tlp),
     VfioUser(VfioUser),
+    Vfio(Vfio),
     Net(Net),
     Disk(Disk),
 }
@@ -98,6 +99,14 @@ pub struct VfioUser {
     /// One socket per SR-IOV VF.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vfs: Vec<PathBuf>,
+}
+
+/// A function on this host, bound to vfio-pci.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vfio {
+    /// DOMAIN:BUS:DEVICE.FUNCTION.
+    pub device: String,
 }
 
 /// virtio-net on a tap, one tap queue per queue pair.
@@ -144,6 +153,7 @@ impl fmt::Display for Device {
                     n => write!(f, " ({n} VFs)"),
                 }
             }
+            Self::Vfio(v) => write!(f, "VFIO {}", v.device),
             Self::Net(n) => write!(f, "net on tap {}", n.tap),
             Self::Disk(d) => write!(f, "disk {}", d.path.display()),
         }
@@ -340,6 +350,9 @@ pub struct Devices {
         value_parser = vfio_user
     )]
     vfio_user: Vec<Placed>,
+    /// A function on this host, bound to vfio-pci, without its VFs.
+    #[arg(long = "vfio", value_name = "device=BDF[,bus=PORT]", value_parser = vfio)]
+    vfio: Vec<Placed>,
     /// virtio-net on a tap; more than one queue pair needs a multi-queue tap.
     #[arg(
         long = "net",
@@ -363,7 +376,7 @@ impl Devices {
         let mut below = BTreeMap::new();
         let mut roots = Vec::new();
         let all = self.root_ports.into_iter().chain(self.switches);
-        let endpoints = (self.tlp.into_iter().chain(self.vfio_user))
+        let endpoints = (self.tlp.into_iter().chain(self.vfio_user).chain(self.vfio))
             .chain(self.net)
             .chain(self.disk);
         for Placed { bus, device } in all.chain(endpoints) {
@@ -407,7 +420,11 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
             }
             Device::Switch(s)
         }
-        d @ (Device::Tlp(_) | Device::VfioUser(_) | Device::Net(_) | Device::Disk(_)) => d,
+        d @ (Device::Tlp(_)
+        | Device::VfioUser(_)
+        | Device::Vfio(_)
+        | Device::Net(_)
+        | Device::Disk(_)) => d,
     }
 }
 
@@ -482,6 +499,15 @@ fn vfio_user(s: &str) -> Result<Placed> {
     let device = Device::VfioUser(VfioUser {
         socket: required(&mut o, "socket")?.into(),
         vfs,
+    });
+    let bus = o.remove("bus").map(String::from);
+    Ok(Placed { bus, device })
+}
+
+fn vfio(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["device", "bus"])?;
+    let device = Device::Vfio(Vfio {
+        device: required(&mut o, "device")?,
     });
     let bus = o.remove("bus").map(String::from);
     Ok(Placed { bus, device })
@@ -590,6 +616,20 @@ mod tests {
         assert!(err("--switch id=s,ports=2,port=1").contains("unknown option \"port\""));
         assert!(err("--switch id=s").contains("ports= is required"));
         assert!(err("--vfio-user bus=x").contains("socket= is required"));
+    }
+
+    #[test]
+    fn vfio_flags() {
+        let pci = assemble("--root-port id=rp0 --vfio device=0000:01:00.0,bus=rp0").unwrap();
+        let host = Device::Vfio(Vfio {
+            device: "0000:01:00.0".into(),
+        });
+        let json = serde_json::to_string(&host).unwrap();
+        assert_eq!(json, r#"{"type":"vfio","device":"0000:01:00.0"}"#);
+        let Device::RootPort(rp) = &pci[0] else {
+            panic!("{pci:?}");
+        };
+        assert_eq!(rp.device.as_deref(), Some(&host));
     }
 
     #[test]

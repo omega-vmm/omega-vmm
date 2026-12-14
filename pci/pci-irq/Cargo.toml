@@ -1,0 +1,13 @@
+[package]
+name = "pci-irq"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+pci-spec.workspace = true
+vmm-sys-util.workspace = true
+
+[lints]
+workspace = true

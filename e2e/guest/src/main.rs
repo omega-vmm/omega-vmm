@@ -9,10 +9,10 @@ mod check;
 mod disk;
 mod fabric;
 mod mem;
+mod nvidia;
 mod nvme;
 mod pci;
 mod sys;
-mod vfio;
 mod virtio_blk;
 mod virtio_net;
 
@@ -43,6 +43,14 @@ enum Test {
         #[command(flatten)]
         disk: Disk,
     },
+    /// A GPU through NVIDIA's driver and nvidia-smi.
+    Nvidia {
+        /// Its PCI vendor and device IDs, as sysfs gives them.
+        #[arg(long)]
+        vendor: String,
+        #[arg(long)]
+        device: String,
+    },
     /// virtio-blk, also through VFIO and the IOMMU.
     VirtioBlk {
         #[command(flatten)]
@@ -63,6 +71,7 @@ fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Accel => accel::run(),
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
+        Test::Nvidia { vendor, device } => nvidia::run(&vendor, &device),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Fabric => fabric::run(),

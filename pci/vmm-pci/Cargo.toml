@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 log.workspace = true
+pci-irq.workspace = true
 pci-spec.workspace = true
 vmm-api.workspace = true
 vm-memory.workspace = true

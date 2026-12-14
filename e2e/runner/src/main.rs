@@ -36,6 +36,10 @@ enum Test {
     /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
     /// and TLP links on Unix sockets and TCP.
     Fabric,
+    /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
+    /// and build/nvidia.cpio, behind an IOMMU: the VMM's own, then served by
+    /// omega-vfio over vfio-user, then on a TLP link.
+    Vfio { device: String },
     /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
     /// multi-queue tap omega-mq0. With 4 queue pairs and 2 vCPUs the guest
     /// uses 2, and only their tap queues may be attached.
@@ -46,6 +50,7 @@ fn main() -> ExitCode {
     let status = match Args::parse().test {
         Test::Chip { chip, server_args } => self::chip(&chip, &server_args),
         Test::Fabric => fabric(),
+        Test::Vfio { device } => vfio(&device),
         Test::Virtio => virtio(),
     };
     match status {
@@ -153,6 +158,68 @@ fn fabric() -> Result<u8> {
         }
     }
     vm.wait()
+}
+
+fn vfio(device: &str) -> Result<u8> {
+    let sysfs = Path::new("/sys/bus/pci/devices").join(device);
+    let id = |name| -> Result<String> {
+        let path = sysfs.join(name);
+        let id = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+        Ok(id.trim().to_owned())
+    };
+    let test = format!(
+        "e2e-guest nvidia --vendor {} --device {}",
+        id("vendor")?,
+        id("device")?
+    );
+    let nvidia = Path::new(TOP).join("build/nvidia.cpio");
+    let nvidia = nvidia.to_str().context("a UTF-8 path")?;
+    for name in ["vfio", "vfio-user", "vfio-tlp"] {
+        let mut run = Run::new(name)?;
+        let sock = run.socket("device")?;
+        let server = ["--device", device].map(String::from);
+        let attach = match name {
+            "vfio" => format!("--vfio=device={device},bus=rp0"),
+            "vfio-user" => {
+                run.server(
+                    &release("omega-vfio"),
+                    "omega-vfio",
+                    "--vfio-user",
+                    &sock,
+                    &server,
+                )?;
+                format!("--vfio-user=socket={sock},bus=rp0")
+            }
+            _ => {
+                let addr = format!("unix:{sock}");
+                run.server(
+                    &release("omega-vfio"),
+                    "omega-vfio",
+                    "--tlp",
+                    &addr,
+                    &server,
+                )?;
+                format!("--tlp=addr={addr},bus=rp0")
+            }
+        };
+        let mut vm = run.boot(
+            &test,
+            &[
+                "--initramfs",
+                nvidia,
+                "--memory",
+                "4G",
+                "--root-port",
+                "id=rp0,iommu=on",
+                &attach,
+            ],
+        )?;
+        let status = vm.wait()?;
+        if status != 0 {
+            return Ok(status);
+        }
+    }
+    Ok(0)
 }
 
 fn virtio() -> Result<u8> {

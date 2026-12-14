@@ -7,15 +7,14 @@ use crate::disk::{self, Disk};
 use crate::mem::Pages;
 use crate::pci;
 use crate::sys::{attr, set_attr};
-use crate::vfio::{Ioas, Vfio};
 use anyhow::{Context, Result, ensure};
-use iommufd_ioctls::IommuFd;
 use pci_spec::{CMD_BUS_MASTER, CMD_MEM, COMMAND};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::thread::sleep;
 use std::time::Duration;
+use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
+use vfio_cdev::{Device, Ioas, Iommufd};
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_T_GET_ID};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
@@ -70,13 +69,13 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     pci::rebind(dev, Some("vfio-pci"))?;
     expect("driver", &pci::driver(dev), "vfio-pci")?;
 
-    let iommufd = Arc::new(IommuFd::new()?);
+    let iommufd = Iommufd::open()?;
     let (a, b) = (Ioas::new(&iommufd)?, Ioas::new(&iommufd)?);
     let (ring, data) = (Pages::new(1)?, Pages::new(1)?);
-    a.map(RING, &ring)?;
-    b.map(RING, &ring)?;
-    a.map(DATA, &data)?;
-    let vfio = Vfio::open(dev, &iommufd)?;
+    ring.map(&a, RING)?;
+    ring.map(&b, RING)?;
+    data.map(&a, DATA)?;
+    let vfio = Device::open(dev, &iommufd)?;
     vfio.attach(&a)?;
     let blk = Blk::new(&vfio, &ring)?;
 
@@ -96,7 +95,7 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     ensure!(data.is_zero(), "the device reached an unmapped buffer");
     ok("unmapped, the buffer is out of reach");
 
-    b.map(DATA, &data)?;
+    data.map(&b, DATA)?;
     blk.get_id(DATA)?;
     ensure!(
         data.is_zero(),
@@ -125,7 +124,7 @@ const STATUS: usize = 0x500;
 
 /// virtio-blk driven from here, one request at a time.
 struct Blk<'a> {
-    vfio: &'a Vfio,
+    vfio: &'a Device,
     ring: &'a Pages,
     /// BAR and offset of the common configuration.
     common: (u8, u64),
@@ -134,8 +133,9 @@ struct Blk<'a> {
 }
 
 impl<'a> Blk<'a> {
-    fn new(vfio: &'a Vfio, ring: &'a Pages) -> Result<Self> {
-        let cfg = vfio.config()?;
+    fn new(vfio: &'a Device, ring: &'a Pages) -> Result<Self> {
+        let mut cfg = [0; 256];
+        vfio.read(CONFIG, 0, &mut cfg)?;
         let dw = |reg: u16| {
             let at = usize::from(reg);
             u32::from_le_bytes([cfg[at], cfg[at + 1], cfg[at + 2], cfg[at + 3]])
@@ -144,7 +144,7 @@ impl<'a> Blk<'a> {
         let common = transport::first(&caps, COMMON_CFG).context("no common configuration")?;
         let notify = transport::first(&caps, NOTIFY_CFG).context("no notification structure")?;
         let command = dw(COMMAND) as u16 | (CMD_MEM | CMD_BUS_MASTER) as u16;
-        vfio.set_config(COMMAND, &command.to_le_bytes())?;
+        vfio.write(CONFIG, COMMAND.into(), &command.to_le_bytes())?;
         Ok(Self {
             vfio,
             ring,
@@ -156,7 +156,8 @@ impl<'a> Blk<'a> {
     fn common(&self, field: u64) -> Result<u64> {
         let mut b = [0; 8];
         let (bar, at) = self.common;
-        self.vfio.read(bar, at + field, &mut b[..size(field)])?;
+        self.vfio
+            .read(bar.into(), at + field, &mut b[..size(field)])?;
         Ok(u64::from_le_bytes(b))
     }
 
@@ -166,7 +167,7 @@ impl<'a> Blk<'a> {
         let b = value.to_le_bytes();
         let size = size(field);
         for (i, half) in (0..).zip(b[..size].chunks(4)) {
-            self.vfio.write(bar, at + field + 4 * i, half)?;
+            self.vfio.write(bar.into(), at + field + 4 * i, half)?;
         }
         Ok(())
     }
@@ -227,7 +228,7 @@ impl<'a> Blk<'a> {
         let (bar, at, multiplier) = self.notify;
         let off = self.common(QUEUE_NOTIFY_OFF)?;
         self.vfio
-            .write(bar, at + off * multiplier, &0_u16.to_le_bytes())?;
+            .write(bar.into(), at + off * multiplier, &0_u16.to_le_bytes())?;
 
         let mut done = false;
         for _ in 0..100 {

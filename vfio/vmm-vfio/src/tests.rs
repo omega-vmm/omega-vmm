@@ -1,12 +1,16 @@
 use super::*;
 use pci_spec::BAR0;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
+use vfio_bindings::bindings::vfio::{
+    VFIO_PCI_CONFIG_REGION_INDEX as CONFIG, VFIO_PCI_MSI_IRQ_INDEX as MSI,
+    VFIO_PCI_MSIX_IRQ_INDEX as MSIX,
+};
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{Mapper, Mapping};
 use vmm_pci::{Msis, recording_irq};
@@ -14,13 +18,15 @@ use vmm_pci::{Msis, recording_irq};
 #[derive(Debug, Default)]
 struct State {
     writes: Vec<(u64, Vec<u8>)>,
-    msix: Vec<File>,
+    /// The eventfds of each kind of interrupt.
+    irqs: BTreeMap<u32, Vec<File>>,
     resets: u32,
     /// Each mapping's IOVA and length.
     dma: Vec<(u64, u64)>,
 }
 
-/// A device with a 4 KiB BAR0 holding a 2-vector MSI-X table at 0x800.
+/// A device with a 4 KiB BAR0 holding a 2-vector MSI-X table at 0x800, a
+/// 4-vector MSI capability, and an I/O BAR the VMM hides.
 #[derive(Debug)]
 struct Fake {
     cfg: ConfigSpace,
@@ -37,7 +43,12 @@ fn fake(device: u16) -> (Box<dyn Vfio>, Arc<Mutex<State>>) {
     let mut cfg = ConfigSpace::endpoint(id, 0x1234, device);
     cfg.pcie_cap(PortType::Integrated, 0, None);
     cfg.bar(BAR0, 0x1000, 0);
-    cfg.msix_cap(2, 0, 0x800, 0xc00);
+    cfg.bar(BAR0 + 4, 0x80, spec::BAR_IO);
+    let msix = cfg.msix_cap(2, 0, 0x800, 0xc00);
+    let msi = cfg.msi_cap();
+    // As under VFIO, software's Enable bits do not stick.
+    cfg.reg(msix, cfg.u32(msix), 0);
+    cfg.reg(msi, cfg.u32(msi) | 0x0004_0000, 0x0070 << 16);
     let state = Arc::new(Mutex::new(State::default()));
     (
         Box::new(Fake {
@@ -52,6 +63,7 @@ impl Vfio for Fake {
     fn region_size(&self, index: u32) -> u64 {
         match index {
             0 | CONFIG => 0x1000,
+            1 => 0x80,
             _ => 0,
         }
     }
@@ -74,16 +86,12 @@ impl Vfio for Fake {
         Ok(())
     }
 
-    fn set_msix(&mut self, fds: &[RawFd]) -> io::Result<()> {
+    fn set_irqs(&mut self, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let files = fds
             .iter()
-            .map(|&fd| {
-                // SAFETY: the caller keeps `fds` open for this call.
-                let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-                fd.try_clone_to_owned().map(File::from)
-            })
+            .map(|fd| fd.try_clone_to_owned().map(File::from))
             .collect::<io::Result<_>>()?;
-        self.state.lock().unwrap().msix = files;
+        self.state.lock().unwrap().irqs.insert(index, files);
         Ok(())
     }
 
@@ -128,11 +136,11 @@ const fn function(n: u8) -> Cfg {
 const PF: Cfg = function(0);
 const VF1: Cfg = function(2);
 
-fn vfio_user() -> VfioUser {
-    VfioUser {
+fn vfio_user() -> config::Device {
+    config::Device::VfioUser(config::VfioUser {
         socket: "pf.sock".into(),
         vfs: Vec::new(),
-    }
+    })
 }
 
 /// A DW, or None for an Unsupported Request.
@@ -182,7 +190,8 @@ fn bars_and_msix_are_the_vmms() {
 
     let msix_cap = spec::find_cap(|reg| d.pf.dev.config_u32(reg), spec::CAP_MSIX).unwrap();
     write(&mut d, msix_cap, spec::msix::ENABLE);
-    assert_eq!(state.lock().unwrap().msix.len(), 2);
+    assert_eq!(state.lock().unwrap().irqs[&MSIX].len(), 2);
+    assert_ne!(read(&mut d, PF, msix_cap).unwrap() & spec::msix::ENABLE, 0);
     let entry = 0xc000_0800 + 16;
     mem_write(&mut d, entry, &0xfee0_1000_u32.to_le_bytes());
     mem_write(&mut d, entry + 8, &0x45_u32.to_le_bytes());
@@ -192,13 +201,33 @@ fn bars_and_msix_are_the_vmms() {
         1,
         "the table stays in the VMM"
     );
-    state.lock().unwrap().msix[1]
+    state.lock().unwrap().irqs.get_mut(&MSIX).unwrap()[1]
         .write_all(&1_u64.to_ne_bytes())
         .unwrap();
     assert_eq!(wait_for(&msis, 1), [(0xfee0_1000, 0x45)]);
 
     write(&mut d, msix_cap, 0);
-    assert!(state.lock().unwrap().msix.is_empty());
+    assert!(state.lock().unwrap().irqs[&MSIX].is_empty());
+    assert_eq!(read(&mut d, PF, BAR0 + 4), Some(0), "no I/O space");
+}
+
+#[test]
+fn msi_vectors_follow_the_capability() {
+    let (irq, msis) = recording_irq();
+    let (pf, state) = fake(0xbeef);
+    let mut d = device(pf, Vec::new(), &irq);
+    let cap = spec::find_cap(|reg| d.pf.dev.config_u32(reg), spec::CAP_MSI).unwrap();
+    write(&mut d, cap + 4, 0xfee0_2000);
+    write(&mut d, cap + 12, 0x60);
+    write(&mut d, cap, spec::msi::ENABLE | 1 << spec::msi::MME_SHIFT);
+    assert_eq!(state.lock().unwrap().irqs[&MSI].len(), 2);
+    assert_ne!(read(&mut d, PF, cap).unwrap() & spec::msi::ENABLE, 0);
+    state.lock().unwrap().irqs.get_mut(&MSI).unwrap()[1]
+        .write_all(&1_u64.to_ne_bytes())
+        .unwrap();
+    assert_eq!(wait_for(&msis, 1), [(0xfee0_2000, 0x61)]);
+    write(&mut d, cap, 0);
+    assert!(state.lock().unwrap().irqs[&MSI].is_empty());
 }
 
 #[test]

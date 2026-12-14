@@ -1,32 +1,72 @@
-//! Endpoints served over vfio-user. The device keeps its own configuration
-//! space; the VMM keeps the BARs, which the client must place, and the
-//! MSI-X table, since vfio-user signals interrupts as eventfds. A PF given
-//! VF sockets gets SR-IOV and ARI capabilities, and each VF socket serves
-//! one VF.
+//! Endpoints with VFIO's interface: served over vfio-user, or on this host
+//! and bound to vfio-pci. The device keeps its own configuration space;
+//! the VMM keeps the BARs, which the client must place, and sends the
+//! device's MSI and MSI-X messages, since VFIO signals interrupts as
+//! eventfds, so it keeps the MSI-X table too. There is no I/O space. A
+//! vfio-user PF given VF sockets gets SR-IOV and ARI capabilities, and each
+//! VF socket serves one VF.
 
-mod client;
 mod function;
-mod irqs;
+mod host;
+mod user;
 
-pub use client::{Client, Vfio};
+pub use host::Host;
+pub use user::Client;
 
 use function::Function;
-use log::debug;
+use log::{debug, warn};
 use pci_spec as spec;
 use pci_spec::sriov;
+use std::fmt;
+use std::io;
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::{self, VfioUser};
+use vmm_api::config;
+use vmm_pci::dma::Mapper;
 use vmm_pci::dma::Requester;
 use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
 
 /// VF BARs are at least a page apart.
 const VF_STRIDE: u64 = 4096;
 
-/// A vfio-user PF and the VFs it can enable: VF n is routing ID n + 1.
+/// A VFIO device, over vfio-user or on this host, as a function needs it.
+pub trait Vfio: Send + fmt::Debug {
+    /// Size of region `index`; 0 if the device has none.
+    fn region_size(&self, index: u32) -> u64;
+    fn read(&mut self, index: u32, off: u64, data: &mut [u8]) -> io::Result<()>;
+    fn write(&mut self, index: u32, off: u64, data: &[u8]) -> io::Result<()>;
+    /// Signals interrupt `n` of `index`, MSI or MSI-X, on `fds[n]`; none
+    /// to stop.
+    fn set_irqs(&mut self, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<()>;
+    fn reset(&mut self) -> io::Result<()>;
+    /// Tells the device of each mapping its DMA may use.
+    fn mapper(&self) -> Box<dyn Mapper>;
+
+    /// The DW of configuration space at `reg`; all ones if it cannot be read.
+    fn config_u32(&mut self, reg: u16) -> u32 {
+        let mut b = [0; 4];
+        match self.read(CONFIG, u64::from(reg), &mut b) {
+            Ok(()) => u32::from_le_bytes(b),
+            Err(e) => {
+                warn!("config read at {reg:#x}: {e}");
+                !0
+            }
+        }
+    }
+
+    fn config_write(&mut self, off: u16, data: &[u8]) {
+        if let Err(e) = self.write(CONFIG, u64::from(off), data) {
+            warn!("config write at {off:#x}: {e}");
+        }
+    }
+}
+
+/// A PF and the VFs it can enable: VF n is routing ID n + 1.
 #[derive(Debug)]
 pub struct VfioDevice {
-    config: VfioUser,
+    config: config::Device,
     pf: Function,
     vfs: Vec<Function>,
     sriov: Option<u16>,
@@ -35,7 +75,7 @@ pub struct VfioDevice {
 
 impl VfioDevice {
     pub fn new(
-        config: VfioUser,
+        config: config::Device,
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
         irq: &Irq,
@@ -93,7 +133,7 @@ impl VfioDevice {
             std::array::from_fn(|i| s.bar_address(cap + sriov::VF_BAR0 + 4 * i as u16));
         for (n, vf) in self.vfs.iter_mut().enumerate() {
             if n >= active && n < self.active {
-                debug!("{}: VF {n} off", self.config.socket.display());
+                debug!("{}: VF {n} off", self.config);
                 vf.reset();
             }
             let at = std::array::from_fn(|i| {
@@ -147,7 +187,7 @@ impl Device for VfioDevice {
     }
 
     fn config(&self) -> Option<config::Device> {
-        Some(config::Device::VfioUser(self.config.clone()))
+        Some(self.config.clone())
     }
 
     /// VF n is at the PF's Routing ID plus the SR-IOV capability's First

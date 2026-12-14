@@ -20,6 +20,7 @@ pub(crate) use worker::readable;
 pub use worker::{Handler, Poll, Worker};
 
 use log::{debug, warn};
+use pci_irq::msix::{Location, Msix};
 use pci_spec as spec;
 use std::fmt;
 use std::io;
@@ -41,7 +42,6 @@ use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
-use vmm_pci::msix::{Location, Msix};
 use vmm_pci::{Access, Bdf, Cfg, Device, Doorbell, Irq};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 

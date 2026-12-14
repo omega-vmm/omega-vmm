@@ -28,6 +28,7 @@ pub const CMD_BUS_MASTER: u32 = 1 << 2;
 pub const STATUS_CAP_LIST: u32 = 1 << 20;
 pub const HEADER_TYPE: u32 = 0x7f << 16;
 pub const BRIDGE_SBR: u32 = 1 << 22;
+pub const BAR_IO: u32 = 0b1;
 pub const BAR_64: u32 = 0b100;
 
 pub const CAP_MSI: u8 = 0x05;
@@ -37,6 +38,7 @@ pub const CAP_MSIX: u8 = 0x11;
 pub const EXT_CAP_ACS: u16 = 0x0d;
 pub const EXT_CAP_ARI: u16 = 0x0e;
 pub const EXT_CAP_SRIOV: u16 = 0x10;
+pub const EXT_CAP_VF_REBAR: u16 = 0x24;
 
 /// The PCI Express Capability.
 pub mod pcie {
@@ -63,6 +65,15 @@ pub mod pcie {
     pub const SLOT_PDS: u32 = 1 << 6;
     pub const SLOT_DLLSC: u32 = 1 << 8;
     pub const SLOT_POWER_OFF: u32 = 1 << 10;
+}
+
+/// The MSI Capability: its Message Control bits, in its first DW.
+pub mod msi {
+    pub const ENABLE: u32 = 1 << 16;
+    /// Multiple Message Enable: log2 of the vectors software allocated.
+    pub const MME_SHIFT: u32 = 20;
+    pub const ADDR_64: u32 = 1 << 23;
+    pub const MASKABLE: u32 = 1 << 24;
 }
 
 /// The MSI-X Capability, and the table it points to.

@@ -1,11 +1,16 @@
-use super::{Access, Irq};
+//! The MSI-X capability's state: its table and Pending Bit Array, and the
+//! messages it sends.
+
+use crate::{Access, Irq};
 use pci_spec::msix::{ENABLE, ENTRY, ENTRY_CONTROL, ENTRY_MASKED, FUNCTION_MASK};
 use std::ops::Range;
 
 /// Where a structure lives: an offset into a BAR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
+    /// The BAR, by its index.
     pub bar: usize,
+    /// The offset into it.
     pub offset: u64,
 }
 
@@ -24,7 +29,8 @@ impl Location {
     }
 }
 
-/// An MSI-X table and Pending Bit Array, kept by the VMM.
+/// An MSI-X table and Pending Bit Array, kept by whoever sends the
+/// function's messages.
 #[derive(Debug)]
 pub struct Msix {
     table: Vec<u8>,
@@ -36,6 +42,8 @@ pub struct Msix {
 }
 
 impl Msix {
+    /// `vectors` entries, the table and PBA where the capability puts
+    /// them, sending messages to `irq`.
     pub fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
         let n = usize::from(vectors);
         let mut m = Self {
@@ -50,6 +58,8 @@ impl Msix {
         m
     }
 
+    /// As a reset of the function leaves it: each entry masked, nothing
+    /// pending, disabled.
     pub fn reset(&mut self) {
         self.table.fill(0);
         for entry in self.table.chunks_mut(ENTRY) {
@@ -60,6 +70,7 @@ impl Msix {
         self.masked = false;
     }
 
+    /// The table's entries.
     pub const fn vectors(&self) -> usize {
         self.pending.len()
     }
@@ -100,6 +111,14 @@ impl Msix {
         pba
     }
 
+    /// The first DW of the MSI-X Capability, `dw` as the function has it,
+    /// with Enable and Function Mask as `set_control` last set them.
+    pub const fn control(&self, dw: u32) -> u32 {
+        let enabled = if self.enabled { ENABLE } else { 0 };
+        let masked = if self.masked { FUNCTION_MASK } else { 0 };
+        dw & !(ENABLE | FUNCTION_MASK) | enabled | masked
+    }
+
     /// From the first DW of the MSI-X Capability.
     pub fn set_control(&mut self, ctl: u32) {
         self.enabled = ctl & ENABLE != 0;
@@ -107,6 +126,7 @@ impl Msix {
         (0..self.vectors()).for_each(|v| self.flush(v));
     }
 
+    /// Sends `vector`'s message, or holds it pending while masked.
     pub fn trigger(&mut self, vector: usize) {
         if vector < self.pending.len() {
             self.pending[vector] = true;
@@ -190,6 +210,7 @@ mod tests {
         let (mut m, sent) = msix();
         write(&mut m, 0x80c, &0_u32.to_le_bytes());
         m.set_control(ENABLE | FUNCTION_MASK);
+        assert_eq!(m.control(0x0003_0011), ENABLE | FUNCTION_MASK | 0x0003_0011);
         m.trigger(0);
         m.trigger(0);
         assert!(sent.lock().unwrap().is_empty());

@@ -24,6 +24,17 @@ pub fn memory(ram: &GuestMemoryMmap) -> Memory {
     IommuMemory::new(ram.clone(), Requester::new(ram.clone(), None), true, ())
 }
 
+/// For a device whose DMA the VMM does, and which also reaches each mapping
+/// `mapper` hears of directly.
+pub fn mapped_memory(ram: &GuestMemoryMmap, mapper: Box<dyn Mapper>) -> Memory {
+    IommuMemory::new(
+        ram.clone(),
+        Requester::new(ram.clone(), Some(mapper)),
+        true,
+        (),
+    )
+}
+
 /// Device addresses `iova..iova + len` at guest physical `gpa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {

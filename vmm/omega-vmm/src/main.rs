@@ -7,8 +7,9 @@ use vmm_api::config::{
     self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
 };
 
-/// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links
-/// or vfio-user, and the VMM's own virtio-net and virtio-blk.
+/// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links,
+/// over vfio-user or bound to vfio-pci on this host, and the VMM's own
+/// virtio-net and virtio-blk.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.
@@ -34,7 +35,7 @@ struct Args {
         long,
         value_name = "FILE",
         conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "root_ports",
-                              "switches", "tlp", "vfio_user"]
+                              "switches", "tlp", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.

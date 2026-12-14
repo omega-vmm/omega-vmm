@@ -1,12 +1,14 @@
 use super::Vfio;
-use super::irqs::Irqs;
 use log::warn;
+use pci_irq::eventfd_irqs::{self, EventfdIrqs, Kind};
 use pci_spec as spec;
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::sync::Arc;
+use vfio_bindings::bindings::vfio::{VFIO_PCI_MSI_IRQ_INDEX, VFIO_PCI_MSIX_IRQ_INDEX};
 use vm_memory::GuestMemoryMmap;
 use vmm_pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
 use vmm_pci::dma::Requester;
-use vmm_pci::msix::{Location, Msix};
 use vmm_pci::{Access, Irq};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -14,13 +16,6 @@ pub(super) struct Bar {
     pub size: u64,
     pub flags: u32,
     pub base: Option<u64>,
-}
-
-#[derive(Debug)]
-struct MsixCap {
-    cap: u16,
-    state: Arc<Mutex<Msix>>,
-    irqs: Option<Irqs>,
 }
 
 /// One PCI function: a PF, or one VF of it.
@@ -36,7 +31,7 @@ pub(super) struct Function {
     command: u32,
     /// A VF's Memory Space Enable, which its PF's SR-IOV control sets.
     vf_mem: bool,
-    msix: Option<MsixCap>,
+    irqs: EventfdIrqs,
 }
 
 impl Function {
@@ -55,11 +50,11 @@ impl Function {
         for i in 0..bars.len() {
             let upper_half = i > 0 && bars[i - 1].flags & spec::BAR_64 != 0;
             let size = d.region_size(i as u32);
-            if upper_half || size == 0 {
-                continue;
-            }
             let reg = spec::BAR0 + 4 * i as u16;
             let flags = d.config_u32(reg) & 0xf;
+            if upper_half || size == 0 || flags & spec::BAR_IO != 0 {
+                continue;
+            }
             let size = size.next_power_of_two().max(16);
             bars[i] = Bar {
                 size,
@@ -68,16 +63,7 @@ impl Function {
             };
             shadow.bar(reg, size, flags);
         }
-        let msix = spec::find_cap(|reg| d.config_u32(reg), spec::CAP_MSIX).map(|cap| {
-            let vectors = (d.config_u32(cap) >> 16 & 0x7ff) as u16 + 1;
-            let table = Location::from_register(d.config_u32(cap + 4));
-            let pba = Location::from_register(d.config_u32(cap + 8));
-            MsixCap {
-                cap,
-                state: Arc::new(Mutex::new(Msix::new(vectors, table, pba, irq.clone()))),
-                irqs: None,
-            }
-        });
+        let irqs = EventfdIrqs::new(d, irq);
         Self {
             dev,
             dma,
@@ -86,21 +72,18 @@ impl Function {
             shadow,
             command: 0,
             vf_mem: false,
-            msix,
+            irqs,
         }
     }
 
     pub(super) fn reset(&mut self) {
+        self.irqs.reset(self.dev.as_mut());
         if let Err(e) = self.dev.reset() {
             warn!("reset: {e}");
         }
         self.shadow.reset();
         self.command = 0;
         self.vf_mem = false;
-        if let Some(m) = &mut self.msix {
-            m.irqs = None;
-            m.state.lock().unwrap().reset();
-        }
         self.place_bars();
     }
 
@@ -119,7 +102,7 @@ impl Function {
             spec::ROM => 0,
             spec::EXT_CAPS.. if self.shadow.has_ext_caps() => self.shadow.u32(reg),
             spec::COMMAND if self.vf => self.dev.config_u32(reg) & !spec::CMD_MEM,
-            _ => self.dev.config_u32(reg),
+            _ => self.irqs.config_u32(reg, self.dev.config_u32(reg)),
         }
     }
 
@@ -149,9 +132,8 @@ impl Function {
             _ => {}
         }
         self.dev.config_write(off, data);
-        if self.msix.as_ref().is_some_and(|m| m.cap == reg) {
-            self.sync_msix();
-        }
+        let (value, mask) = lanes(off, data);
+        self.irqs.config_write(self.dev.as_mut(), reg, value, mask);
     }
 
     /// PF BAR addresses as the shadow holds them, while memory decode is on.
@@ -184,25 +166,6 @@ impl Function {
         self.cfg_write(spec::COMMAND, &command.to_le_bytes()[..2]);
     }
 
-    fn sync_msix(&mut self) {
-        let Self { dev, msix, .. } = self;
-        let Some(m) = msix else { return };
-        let ctl = dev.config_u32(m.cap);
-        let enable = ctl & spec::msix::ENABLE != 0;
-        if enable != m.irqs.is_some() {
-            m.irqs = None;
-            let result = if enable {
-                Irqs::start(dev.as_mut(), Arc::clone(&m.state)).map(|i| m.irqs = Some(i))
-            } else {
-                dev.set_msix(&[])
-            };
-            if let Err(e) = result {
-                warn!("MSI-X: {e}");
-            }
-        }
-        m.state.lock().unwrap().set_control(ctl);
-    }
-
     fn decode(&self, addr: u64, len: usize) -> Option<(usize, u64)> {
         self.bars.iter().enumerate().find_map(|(i, b)| {
             let off = addr.checked_sub(b.base?)?;
@@ -214,12 +177,7 @@ impl Function {
         let Some((bar, off)) = self.decode(addr, access.size()) else {
             return false;
         };
-        if let Some(m) = &self.msix
-            && m.state
-                .lock()
-                .unwrap()
-                .bar_access(bar, off, access.reborrow())
-        {
+        if self.irqs.bar_access(bar, off, access.reborrow()) {
             return true;
         }
         let index = bar as u32;
@@ -237,5 +195,19 @@ impl Function {
             }
         }
         true
+    }
+}
+
+impl eventfd_irqs::Function for dyn Vfio {
+    fn config_u32(&mut self, reg: u16) -> u32 {
+        Vfio::config_u32(self, reg)
+    }
+
+    fn set_irqs(&mut self, kind: Kind, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let index = match kind {
+            Kind::Msi => VFIO_PCI_MSI_IRQ_INDEX,
+            Kind::Msix => VFIO_PCI_MSIX_IRQ_INDEX,
+        };
+        Vfio::set_irqs(self, index, fds)
     }
 }

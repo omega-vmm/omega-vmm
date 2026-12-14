@@ -264,7 +264,7 @@ impl ConfigSpace {
     }
 
     /// MSI, one 64-bit message, no per-vector masking.
-    pub(crate) fn msi_cap(&mut self) -> u16 {
+    pub fn msi_cap(&mut self) -> u16 {
         let off = self.cap(CAP_MSI, 16);
         self.set_bits(off, 0x0080 << 16);
         self.rw[usize::from(off / 4)] = 0x0071 << 16;

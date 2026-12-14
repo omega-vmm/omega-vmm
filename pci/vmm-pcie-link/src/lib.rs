@@ -2,20 +2,24 @@
 //! requests go down it as a root port sends them, a DW at a time; the
 //! device keeps its own BARs, MSI-X tables and SR-IOV capability, and its
 //! DMA and MSIs come back up it. Each function's DMA is translated by its
-//! Requester ID: the PF's, and those of the VFs the PF has enabled.
+//! Requester ID: the PF's, and those of the VFs the PF has enabled. Over a
+//! Unix socket each function's IOMMU mappings also go down the link, for a
+//! device that reaches guest memory directly.
 
 use anyhow::Context;
 use log::warn;
 use pci_spec::{self as spec, sriov};
 use pcie_link::tlp::{self, Completion, CplStatus, Request};
-use pcie_link::{DownstreamPort, Host};
+use pcie_link::{DownstreamPort, Host, Map, Unmap};
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
 use vmm_api::config::{self, Tlp};
-use vmm_pci::dma::{self, Requester};
+use vmm_pci::dma::{self, Mapper, Mapping, Requester};
 use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
 
 /// How long a device that is still starting has to listen.
@@ -24,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct TlpDevice {
     config: Tlp,
-    link: DownstreamPort,
+    link: Arc<DownstreamPort>,
     ram: GuestMemoryMmap,
     functions: Arc<Functions>,
 }
@@ -76,6 +80,43 @@ impl Host for Upward {
     }
 }
 
+/// Tells the device each mapping one of its functions reaches directly.
+#[derive(Debug)]
+struct LinkMapper {
+    link: Weak<DownstreamPort>,
+    function: u8,
+}
+
+impl LinkMapper {
+    fn link(&self) -> io::Result<Arc<DownstreamPort>> {
+        self.link
+            .upgrade()
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl Mapper for LinkMapper {
+    fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()> {
+        self.link()?.map(Map {
+            function: self.function,
+            iova: m.iova,
+            len: m.len,
+            read: matches!(m.perm, Permissions::Read | Permissions::ReadWrite),
+            write: matches!(m.perm, Permissions::Write | Permissions::ReadWrite),
+            memory: file.try_clone()?,
+            offset,
+        })
+    }
+
+    fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
+        self.link()?.unmap(Unmap {
+            function: self.function,
+            iova,
+            len,
+        })
+    }
+}
+
 impl TlpDevice {
     /// A write to `msi` is an interrupt.
     pub fn connect(
@@ -84,8 +125,7 @@ impl TlpDevice {
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
     ) -> anyhow::Result<Self> {
-        let pf = BTreeMap::from([(0, dma::memory(ram))]);
-        let functions = Arc::new(Functions(RwLock::new(pf)));
+        let functions = Arc::new(Functions(RwLock::default()));
         let up = Upward {
             functions: Arc::clone(&functions),
             irq,
@@ -93,12 +133,41 @@ impl TlpDevice {
         };
         let link = DownstreamPort::connect(&config.addr, CONNECT_TIMEOUT, up)
             .with_context(|| config.addr.to_string())?;
-        Ok(Self {
+        let dev = Self {
             config,
-            link,
+            link: Arc::new(link),
             ram: ram.clone(),
             functions,
-        })
+        };
+        let pf = dev.memory(0);
+        dev.functions.0.write().unwrap().insert(0, pf);
+        Ok(dev)
+    }
+
+    /// Guest memory as `function` reaches it.
+    fn memory(&self, function: u8) -> dma::Memory {
+        if !self.link.shares_memory() {
+            return dma::memory(&self.ram);
+        }
+        let mapper = LinkMapper {
+            link: Arc::downgrade(&self.link),
+            function,
+        };
+        dma::mapped_memory(&self.ram, Box::new(mapper))
+    }
+
+    /// Takes guest memory from the functions `keep` rejects. Their mappings
+    /// go once the lock is free: the link's reader may need it to serve a
+    /// request ahead of the device's answer.
+    fn retain(&self, keep: impl Fn(u8) -> bool) {
+        let gone: Vec<dma::Memory> = {
+            let mut functions = self.functions.0.write().unwrap();
+            let fs: Vec<u8> = functions.keys().copied().filter(|&f| !keep(f)).collect();
+            fs.iter().filter_map(|f| functions.remove(f)).collect()
+        };
+        for mem in gone {
+            mem.iommu().set([]);
+        }
     }
 
     fn cfg_read(&self, bdf: Bdf, reg: u16) -> u32 {
@@ -130,10 +199,16 @@ impl TlpDevice {
     /// each VF that is gone.
     fn sync_vfs(&self, bus: u8) {
         let vfs = self.vfs(bus);
-        let mut functions = self.functions.0.write().unwrap();
-        functions.retain(|&f, _| f == 0 || vfs.contains(&f));
-        for f in vfs {
-            functions.entry(f).or_insert_with(|| dma::memory(&self.ram));
+        self.retain(|f| f == 0 || vfs.contains(&f));
+        let new: Vec<u8> = {
+            let functions = self.functions.0.read().unwrap();
+            vfs.into_iter()
+                .filter(|f| !functions.contains_key(f))
+                .collect()
+        };
+        for f in new {
+            let mem = self.memory(f);
+            self.functions.0.write().unwrap().insert(f, mem);
         }
     }
 
@@ -214,7 +289,7 @@ impl Device for TlpDevice {
         if let Err(e) = self.link.reset() {
             warn!("{}: reset: {e}", self.config.addr);
         }
-        self.functions.0.write().unwrap().retain(|&f, _| f == 0);
+        self.retain(|f| f == 0);
     }
 
     fn config(&self) -> Option<config::Device> {

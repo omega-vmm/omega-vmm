@@ -13,7 +13,7 @@ use vmm_pci::root::RootComplex;
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
 use vmm_tlp::TlpDevice;
-use vmm_vfio_user::{Client, Vfio, VfioDevice};
+use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci};
 
 /// Why a port cannot be changed as asked.
@@ -248,7 +248,17 @@ impl Fabric {
                     .iter()
                     .map(|s| -> anyhow::Result<Box<dyn Vfio>> { Ok(Box::new(Client::connect(s)?)) })
                     .collect::<anyhow::Result<_>>()?;
-                Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq, &self.mem))
+                Box::new(VfioDevice::new(dev.clone(), pf, vfs, &self.irq, &self.mem))
+            }
+            Device::Vfio(v) => {
+                let f = Box::new(Host::open(&v.device)?);
+                Box::new(VfioDevice::new(
+                    dev.clone(),
+                    f,
+                    Vec::new(),
+                    &self.irq,
+                    &self.mem,
+                ))
             }
             Device::Net(n) => self.virtio(Box::new(Net::new(n)?), on_bus0)?,
             Device::Disk(d) => self.virtio(Box::new(Blk::new(d)?), on_bus0)?,
@@ -284,7 +294,11 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
             out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
             s.ports.iter().flatten().collect()
         }
-        Device::Tlp(_) | Device::VfioUser(_) | Device::Net(_) | Device::Disk(_) => Vec::new(),
+        Device::Tlp(_)
+        | Device::VfioUser(_)
+        | Device::Vfio(_)
+        | Device::Net(_)
+        | Device::Disk(_) => Vec::new(),
     };
     for d in below {
         port_ids(d, out);
