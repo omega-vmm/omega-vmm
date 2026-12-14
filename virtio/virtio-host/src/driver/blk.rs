@@ -1,7 +1,7 @@
 //! Requests to a block device (virtio 1.4, 5.2).
 
 use crate::{Buf, Driver};
-use pcie_host::Function;
+use omega_host::Function;
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
 
 /// The unit of `sector` in a request (5.2.6).

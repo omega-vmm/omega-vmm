@@ -3,8 +3,8 @@ use super::config_space::{PciId, PortType};
 use super::{Access, Bdf, Cfg, Device, Doorbell, Irq, ROOT_PORT};
 use crate::dma::Requester;
 use log::info;
+use omega_vmm_api::config::{self, State, Status};
 use pcie_spec::{self as spec, acs, pcie};
-use pcie_vmm_api::config::{self, State, Status};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 

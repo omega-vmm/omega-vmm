@@ -3,8 +3,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use pcie_e2e_protocol::Line;
-use pcie_e2e_protocol::step::{PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1};
+use omega_e2e_protocol::Line;
+use omega_e2e_protocol::step::{PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ enum Test {
     /// SR-IOV and hot-plug on accel0 chips behind switches.
     Fabric,
     /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
-    /// multi-queue tap pcie-mq0. With 4 queue pairs and 2 vCPUs the guest
+    /// multi-queue tap omega-mq0. With 4 queue pairs and 2 vCPUs the guest
     /// uses 2, and only their tap queues may be attached.
     Virtio,
 }
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
 fn guest_test(chip: &str) -> Result<&'static str> {
     Ok(match chip {
         "accel0" => "accel",
-        "nvme0" => "nvme --model 'pcie nvme0' --serial 0001 --sectors 2048",
+        "nvme0" => "nvme --model 'omega nvme0' --serial 0001 --sectors 2048",
         "virtio_blk0" => "virtio-blk --serial 0001 --sectors 2048",
         "virtio_net0" => "virtio-net",
         _ => bail!("no guest test for {chip}"),
@@ -147,7 +147,7 @@ fn fabric() -> Result<u8> {
 }
 
 fn virtio() -> Result<u8> {
-    const TAP: &str = "pcie-mq0";
+    const TAP: &str = "omega-mq0";
     const SERIAL: &str = "vmm0";
     const SECTORS: u64 = 4096;
     let run = Run::new("virtio")?;
@@ -202,7 +202,7 @@ impl Run {
         let out = Path::new(TOP).join("build").join(name);
         fs::create_dir_all(&out)?;
         let out = out.canonicalize()?;
-        let tmp = std::env::temp_dir().join(format!("pcie-{name}.{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("omega-{name}.{}", std::process::id()));
         fs::create_dir_all(&tmp)?;
         let servers = Vec::new();
         Ok(Self { out, tmp, servers })

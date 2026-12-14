@@ -13,7 +13,7 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
 cp "$busybox" "$root/bin/busybox"
 musl=x86_64-unknown-linux-musl
-cargo build --release --quiet -p pcie-e2e-guest --target $musl --manifest-path "$top/Cargo.toml"
+cargo build --release --quiet -p omega-e2e-guest --target $musl --manifest-path "$top/Cargo.toml"
 cp "$top/target/$musl/release/e2e-guest" "$root/bin/"
 install -m 755 "$top/e2e/guest/init" "$root/init"
 # Modules from drivers/ keep their names, so a later initramfs can replace

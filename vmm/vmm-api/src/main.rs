@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use pcie_vmm_api::config::{Devices, State, Status};
-use pcie_vmm_api::request;
+use omega_vmm_api::config::{Devices, State, Status};
+use omega_vmm_api::request;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};

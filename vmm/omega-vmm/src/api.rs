@@ -14,7 +14,7 @@
 use crate::fabric::{Error, Fabric};
 use anyhow::{Result, anyhow};
 use log::{info, warn};
-use pcie_vmm_api::config::{Device, Vm};
+use omega_vmm_api::config::{Device, Vm};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -96,8 +96,8 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcie_vmm_api::config::{RootPort, Size, State};
-    use pcie_vmm_api::request;
+    use omega_vmm_api::config::{RootPort, Size, State};
+    use omega_vmm_api::request;
     use std::num::NonZeroU8;
     use vm_memory::GuestAddress;
     use vmm_pci::{IoEvents, recording_irq};

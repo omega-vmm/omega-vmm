@@ -12,7 +12,7 @@ mod vm;
 use anyhow::{Context, Result};
 use fabric::Fabric;
 use log::{info, warn};
-use pcie_vmm_api::config::{ConsoleTo, Vm};
+use omega_vmm_api::config::{ConsoleTo, Vm};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;

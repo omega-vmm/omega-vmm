@@ -20,8 +20,8 @@ pub(crate) use worker::readable;
 pub use worker::{Handler, Poll, Worker};
 
 use log::{debug, warn};
+use omega_vmm_api::config;
 use pcie_spec as spec;
-use pcie_vmm_api::config;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};

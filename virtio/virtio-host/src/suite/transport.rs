@@ -4,7 +4,7 @@
 use super::{LIVE, NONE, Virtio};
 use crate::Driver;
 use crate::driver::ACK_DRIVER;
-use pcie_host::{BAR0, Function, PAGE, iova};
+use omega_host::{BAR0, Function, PAGE, iova};
 use pcie_spec::{EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,

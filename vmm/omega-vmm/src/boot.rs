@@ -11,7 +11,7 @@ use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::{BootConfigurator, BootParams};
 use linux_loader::loader::bootparam::boot_params;
 use linux_loader::loader::{KernelLoader, bzimage::BzImage, load_cmdline};
-use pcie_vmm_api::config::Vm;
+use omega_vmm_api::config::Vm;
 use std::fs::File;
 use std::ops::Range;
 use std::path::PathBuf;

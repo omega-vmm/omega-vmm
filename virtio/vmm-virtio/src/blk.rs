@@ -5,7 +5,7 @@
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, pieces};
 use io_uring::{IoUring, opcode, types};
 use log::warn;
-use pcie_vmm_api::config;
+use omega_vmm_api::config;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;

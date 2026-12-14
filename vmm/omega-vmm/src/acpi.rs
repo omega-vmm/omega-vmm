@@ -22,8 +22,8 @@ use pcie_spec::Bdf;
 use std::ops::RangeInclusive;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-const OEM: [u8; 6] = *b"PCIESM";
-const TABLE: [u8; 8] = *b"PCIESIM ";
+const OEM: [u8; 6] = *b"OMEGA ";
+const TABLE: [u8; 8] = *b"OMEGAVMM";
 const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 

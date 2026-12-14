@@ -1,5 +1,5 @@
 [package]
-name = "pcie-e2e-guest"
+name = "omega-e2e-guest"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -14,8 +14,8 @@ clap.workspace = true
 iommufd-bindings = "0.2.0"
 iommufd-ioctls = "0.5.0"
 libc.workspace = true
-pcie-e2e-protocol.workspace = true
-pcie-host.workspace = true
+omega-e2e-protocol.workspace = true
+omega-host.workspace = true
 pcie-spec.workspace = true
 vfio-bindings.workspace = true
 virtio-bindings.workspace = true

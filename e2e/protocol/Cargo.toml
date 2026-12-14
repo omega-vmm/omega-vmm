@@ -1,5 +1,5 @@
 [package]
-name = "pcie-e2e-protocol"
+name = "omega-e2e-protocol"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

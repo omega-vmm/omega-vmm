@@ -3,8 +3,8 @@ use super::config_space::PortType;
 use super::port::{self, Port};
 use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Doorbell, Irq, UPSTREAM_PORT};
 use crate::dma::Requester;
-use pcie_vmm_api::config;
-use pcie_vmm_api::config::Status;
+use omega_vmm_api::config;
+use omega_vmm_api::config::Status;
 use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a

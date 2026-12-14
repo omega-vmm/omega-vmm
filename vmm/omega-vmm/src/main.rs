@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use pcie_vmm_api::config::{
+use omega_vmm_api::config::{
     self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
 };
 use std::num::NonZeroU8;
@@ -89,5 +89,5 @@ fn run() -> Result<u8> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
     let (console, api_socket) = (args.console.clone(), args.api_socket.clone());
-    pcie_vmm::run(&args.vm()?, &console, api_socket.as_deref())
+    omega_vmm::run(&args.vm()?, &console, api_socket.as_deref())
 }

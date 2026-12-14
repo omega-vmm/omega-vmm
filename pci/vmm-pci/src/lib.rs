@@ -16,9 +16,9 @@ pub use bus::Bus;
 
 use crate::dma::Requester;
 use config_space::PciId;
+use omega_vmm_api::config;
+use omega_vmm_api::config::Status;
 pub use pcie_spec::Bdf;
-use pcie_vmm_api::config;
-use pcie_vmm_api::config::Status;
 use port::Port;
 use std::fmt;
 use std::ops::RangeInclusive;

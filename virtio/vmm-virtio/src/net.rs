@@ -6,8 +6,8 @@
 
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, readable};
 use log::{debug, warn};
-use pcie_tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
-use pcie_vmm_api::config::{self, Mac};
+use omega_tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
+use omega_vmm_api::config::{self, Mac};
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ pub struct Net {
 impl Net {
     pub fn new(config: &config::Net) -> io::Result<Self> {
         let pairs = usize::from(config.queues.get());
-        let taps = pcie_tap::open_virtio(&config.tap, pairs)?;
+        let taps = omega_tap::open_virtio(&config.tap, pairs)?;
         Ok(Self::with(config, taps, true))
     }
 
@@ -133,7 +133,7 @@ impl VirtioDevice for Net {
                 .iter()
                 .filter(|(f, _)| features & bit(*f) != 0)
                 .fold(0, |flags, (_, tun)| flags | tun);
-            pcie_tap::set_offload(&self.taps[0], offload)?;
+            omega_tap::set_offload(&self.taps[0], offload)?;
         }
         let gso = GUEST_OFFLOADS[1..]
             .iter()
@@ -446,7 +446,7 @@ impl Steering {
             .taps
             .iter()
             .enumerate()
-            .try_for_each(|(i, tap)| pcie_tap::set_queue(tap, i < n));
+            .try_for_each(|(i, tap)| omega_tap::set_queue(tap, i < n));
         for changed in &self.changed {
             drop(changed.write(1));
         }

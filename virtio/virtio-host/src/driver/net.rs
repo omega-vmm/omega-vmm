@@ -2,7 +2,7 @@
 //! transmit queue and in on the receive queue.
 
 use crate::{Buf, Driver};
-use pcie_host::{Function, Wire};
+use omega_host::{Function, Wire};
 use std::collections::HashMap;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4,

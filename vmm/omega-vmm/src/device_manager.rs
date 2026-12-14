@@ -1,6 +1,6 @@
 use crate::layout::{ECAM, MSI};
 use anyhow::{anyhow, ensure};
-use pcie_vmm_api::config::{Device, Status};
+use omega_vmm_api::config::{Device, Status};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;

@@ -1,16 +1,16 @@
 #!/bin/sh
 # Empty hot-plug slots, and a chip to plug into one. From another terminal:
-#   vmm-remote --api-socket /tmp/pcie-vmm.sock ports
-#   vmm-remote --api-socket /tmp/pcie-vmm.sock plug rp0 --vfio-user socket=/tmp/pcie-hot.sock
-#   vmm-remote --api-socket /tmp/pcie-vmm.sock unplug rp0
+#   vmm-remote --api-socket /tmp/omega-vmm.sock ports
+#   vmm-remote --api-socket /tmp/omega-vmm.sock plug rp0 --vfio-user socket=/tmp/omega-hot.sock
+#   vmm-remote --api-socket /tmp/omega-vmm.sock unplug rp0
 # or plug a switch with the chip in its first port:
-#   vmm-remote --api-socket /tmp/pcie-vmm.sock plug rp1 \
-#       --switch id=sw0,ports=2 --vfio-user socket=/tmp/pcie-hot.sock,bus=sw0.0
+#   vmm-remote --api-socket /tmp/omega-vmm.sock plug rp1 \
+#       --switch id=sw0,ports=2 --vfio-user socket=/tmp/omega-hot.sock,bus=sw0.0
 cd "$(dirname "$0")/.."
 PATH=$PWD/target/release:$PATH
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
-vfio-user-accel0 --socket /tmp/pcie-hot.sock 2>build/accel0-hot.log &
+vfio-user-accel0 --socket /tmp/omega-hot.sock 2>build/accel0-hot.log &
 vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
-    --api-socket /tmp/pcie-vmm.sock \
+    --api-socket /tmp/omega-vmm.sock \
     --root-port id=rp0 --root-port id=rp1

@@ -4,7 +4,7 @@
 #   echo 2 > /sys/bus/pci/devices/0000:03:00.0/sriov_numvfs
 cd "$(dirname "$0")/.."
 PATH=$PWD/target/release:$PATH
-run=$(mktemp -d /tmp/pcie.XXXXXX)
+run=$(mktemp -d /tmp/omega.XXXXXX)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$run"' EXIT
 
 for f in pf vf0 vf1; do

@@ -4,9 +4,9 @@ use super::{
     Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, blk::FEATURES as BLK,
     blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ,
 };
-use pcie_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
-use pcie_tap::VNET_HDR_LEN;
-use pcie_vmm_api::config;
+use omega_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
+use omega_tap::VNET_HDR_LEN;
+use omega_vmm_api::config;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;

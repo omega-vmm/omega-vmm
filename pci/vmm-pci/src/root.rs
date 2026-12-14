@@ -3,8 +3,8 @@ use super::port::Port;
 use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
 use crate::dma::Requester;
 use anyhow::{Result, ensure};
-use pcie_vmm_api::config;
-use pcie_vmm_api::config::Status;
+use omega_vmm_api::config;
+use omega_vmm_api::config::Status;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
