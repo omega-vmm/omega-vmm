@@ -3,7 +3,7 @@
 use crate::check::ok;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use omega_host::pattern;
+use pci_host::pattern;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;

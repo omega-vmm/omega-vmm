@@ -1,8 +1,8 @@
 use super::port::Port;
 use super::{Access, Bdf, Cfg, Device, Doorbell};
 use crate::dma::Requester;
-use omega_vmm_api::config::Status;
 use std::sync::Arc;
+use vmm_api::config::Status;
 
 /// The devices on one bus, device n at index n.
 #[derive(Debug)]

@@ -2,7 +2,7 @@
 
 use crate::Virtio;
 use crate::driver::ACK_DRIVER;
-use omega_host::Function;
+use pci_host::Function;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
 use virtio_spec::features::bit;
 use virtio_spec::platform::REQUIRED;

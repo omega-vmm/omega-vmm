@@ -2,7 +2,7 @@
 
 use crate::driver::blk::{Blk, SECTOR};
 use crate::{Buf, Driver};
-use omega_host::{Function, NOWHERE, PAGE, pattern};
+use pci_host::{Function, NOWHERE, PAGE, pattern};
 use std::collections::HashMap;
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,

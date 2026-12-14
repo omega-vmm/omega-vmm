@@ -2,7 +2,7 @@
 //! drives one through; where the host puts BAR0, its RAM and MSIs; and
 //! how it sets a function up.
 
-use pcie_spec::{BAR0 as BAR0_REG, CAP_MSIX, CMD_BUS_MASTER, CMD_MEM, COMMAND, find_cap, msix};
+use pci_spec::{BAR0 as BAR0_REG, CAP_MSIX, CMD_BUS_MASTER, CMD_MEM, COMMAND, find_cap, msix};
 use std::ops::Range;
 
 /// One PCI function as a host sees it out of reset.

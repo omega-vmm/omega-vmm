@@ -1,7 +1,7 @@
-//! What a test tells the host, in `omega_e2e_protocol` lines.
+//! What a test tells the host, in `e2e_protocol` lines.
 
 use anyhow::{Result, bail, ensure};
-use omega_e2e_protocol::Line;
+use e2e_protocol::Line;
 use std::fmt::Display;
 use std::thread::sleep;
 use std::time::Duration;

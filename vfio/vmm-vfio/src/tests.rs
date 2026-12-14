@@ -1,5 +1,5 @@
 use super::*;
-use pcie_spec::BAR0;
+use pci_spec::BAR0;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{BorrowedFd, RawFd};

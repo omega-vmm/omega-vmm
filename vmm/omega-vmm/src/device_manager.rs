@@ -1,12 +1,12 @@
 use crate::layout::{ECAM, MSI};
 use anyhow::{anyhow, ensure};
-use omega_vmm_api::config::{Device, Status};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use vm_memory::GuestMemoryMmap;
+use vmm_api::config::{Device, Status};
 use vmm_pci::config_space::PortType;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;

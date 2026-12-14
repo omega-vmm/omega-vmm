@@ -1,7 +1,7 @@
 //! The virtio PCI transport (virtio 1.4, 4.1): vendor capabilities that
 //! point into a BAR, and the common configuration they point to.
 
-use pcie_spec::CAP_VENDOR;
+use pci_spec::CAP_VENDOR;
 
 /// The `cfg_type` byte of each capability.
 pub const COMMON_CFG: u8 = 1;
@@ -79,7 +79,7 @@ pub struct Cap {
     reason = "the list walk borrows `read`, which reads each capability's fields"
 )]
 pub fn caps<R: FnMut(u16) -> u32>(mut read: R) -> Vec<Cap> {
-    let vendor: Vec<u16> = pcie_spec::caps(&mut read)
+    let vendor: Vec<u16> = pci_spec::caps(&mut read)
         .filter(|&(id, _)| id == CAP_VENDOR)
         .map(|(_, at)| at)
         .collect();

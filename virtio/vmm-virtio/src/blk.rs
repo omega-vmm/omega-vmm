@@ -5,7 +5,6 @@
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, pieces};
 use io_uring::{IoUring, opcode, types};
 use log::warn;
-use omega_vmm_api::config;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -17,6 +16,7 @@ use virtio_bindings::virtio_blk::{
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
+use vmm_api::config;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 

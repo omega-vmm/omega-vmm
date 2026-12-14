@@ -18,7 +18,7 @@ use acpi_tables::sdt::Sdt;
 use acpi_tables::viot::{PciDevice, PciRange, VIOT, VirtIoPciIommu};
 use acpi_tables::xsdt::XSDT;
 use anyhow::{Result, ensure};
-use pcie_spec::Bdf;
+use pci_spec::Bdf;
 use std::ops::RangeInclusive;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 

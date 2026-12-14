@@ -3,10 +3,10 @@ use super::port::Port;
 use super::root::RootComplex;
 use super::switch::Switch;
 use super::{Access, Bdf, Cfg, DOWNSTREAM_PORT, Device, ROOT_PORT, UPSTREAM_PORT, recording_irq};
-use omega_vmm_api::config::State;
-use pcie_spec::{self as spec, pcie};
+use pci_spec::{self as spec, pcie};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use vmm_api::config::State;
 
 const EP: PciId = PciId {
     vendor: 0x1234,

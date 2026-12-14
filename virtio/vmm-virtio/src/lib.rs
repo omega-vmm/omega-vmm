@@ -20,8 +20,7 @@ pub(crate) use worker::readable;
 pub use worker::{Handler, Poll, Worker};
 
 use log::{debug, warn};
-use omega_vmm_api::config;
-use pcie_spec as spec;
+use pci_spec as spec;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
@@ -39,6 +38,7 @@ use virtio_spec::transport::common::{
 };
 use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
 use vmm_pci::msix::{Location, Msix};

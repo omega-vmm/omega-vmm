@@ -4,8 +4,8 @@
 use super::{LIVE, NONE, Virtio};
 use crate::Driver;
 use crate::driver::ACK_DRIVER;
-use omega_host::{BAR0, Function, PAGE, iova};
-use pcie_spec::{EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
+use pci_host::{BAR0, Function, PAGE, iova};
+use pci_spec::{EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET, VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
@@ -20,7 +20,7 @@ use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, first};
 
 /// The size of the memory BAR at `bar`, 0 if none.
 fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
-    let reg = pcie_spec::BAR0 + 4 * u16::from(bar);
+    let reg = pci_spec::BAR0 + 4 * u16::from(bar);
     let old = dev.cfg_read(reg);
     if old & 1 != 0 {
         return 0;
@@ -31,7 +31,7 @@ fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
     if mask == 0 {
         return 0;
     }
-    let high = if old & pcie_spec::BAR_64 != 0 {
+    let high = if old & pci_spec::BAR_64 != 0 {
         let reg = reg + 4;
         let old = dev.cfg_read(reg);
         dev.cfg_write(reg, 0xf, !0);
@@ -52,7 +52,7 @@ pub fn pci_identity<F: Function>(dev: &Virtio<F>) {
     let id = f.cfg_read(ID);
     assert_eq!(id & 0xffff, 0x1af4, "vendor ID");
     assert_eq!(id >> 16, 0x1040 + u32::from(dev.id), "device ID");
-    assert!(f.cfg_read(pcie_spec::CLASS) & 0xff >= 1, "revision ID");
+    assert!(f.cfg_read(pci_spec::CLASS) & 0xff >= 1, "revision ID");
     assert!(f.cfg_read(SUBSYSTEM) >> 16 >= 0x40, "subsystem ID");
 }
 

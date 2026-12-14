@@ -1,5 +1,5 @@
 use super::{Access, Irq};
-use pcie_spec::msix::{ENABLE, ENTRY, ENTRY_CONTROL, ENTRY_MASKED, FUNCTION_MASK};
+use pci_spec::msix::{ENABLE, ENTRY, ENTRY_CONTROL, ENTRY_MASKED, FUNCTION_MASK};
 use std::ops::Range;
 
 /// Where a structure lives: an offset into a BAR.

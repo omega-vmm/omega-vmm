@@ -7,8 +7,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
-pcie-spec.workspace = true
-omega-vmm-api.workspace = true
+pci-spec.workspace = true
+vmm-api.workspace = true
 vfio-bindings.workspace = true
 vfio_user.workspace = true
 vm-memory.workspace = true

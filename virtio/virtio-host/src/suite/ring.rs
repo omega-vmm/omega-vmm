@@ -4,7 +4,7 @@
 use crate::Virtio;
 use crate::driver::ACK_DRIVER;
 use crate::{Buf, Driver};
-use omega_host::{Function, NOWHERE, PAGE};
+use pci_host::{Function, NOWHERE, PAGE};
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC, VRING_AVAIL_F_NO_INTERRUPT,

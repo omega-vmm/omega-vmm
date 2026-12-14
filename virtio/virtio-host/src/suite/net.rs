@@ -5,7 +5,7 @@ use crate::driver::net::{
     FLAGS, FRAME_MAX, GSO_TYPE, GUEST_OFFLOADS, HDR_LEN, Net, RX_BUF, RXQ, TXQ,
 };
 use crate::{Buf, Driver};
-use omega_host::{Function, Wire, pattern};
+use pci_host::{Function, Wire, pattern};
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_CTRL_VQ,
     VIRTIO_NET_F_GUEST_ANNOUNCE, VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_MTU,

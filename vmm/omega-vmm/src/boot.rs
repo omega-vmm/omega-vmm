@@ -11,13 +11,13 @@ use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::{BootConfigurator, BootParams};
 use linux_loader::loader::bootparam::boot_params;
 use linux_loader::loader::{KernelLoader, bzimage::BzImage, load_cmdline};
-use omega_vmm_api::config::Vm;
 use std::fs::File;
 use std::ops::Range;
 use std::path::PathBuf;
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
 };
+use vmm_api::config::Vm;
 
 const E820_RAM: u32 = 1;
 const E820_RESERVED: u32 = 2;

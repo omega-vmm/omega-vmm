@@ -8,9 +8,9 @@ publish.workspace = true
 io-uring = "0.7.17"
 libc.workspace = true
 log.workspace = true
-pcie-spec.workspace = true
-omega-tap.workspace = true
-omega-vmm-api.workspace = true
+pci-spec.workspace = true
+tap.workspace = true
+vmm-api.workspace = true
 virtio-bindings.workspace = true
 virtio-queue = "0.18.0"
 virtio-spec.workspace = true
@@ -19,7 +19,7 @@ vmm-pci.workspace = true
 vmm-sys-util.workspace = true
 
 [dev-dependencies]
-omega-host.workspace = true
+pci-host.workspace = true
 virtio-pci.workspace = true
 
 [lints]

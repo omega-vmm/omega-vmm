@@ -14,13 +14,13 @@
 use crate::fabric::{Error, Fabric};
 use anyhow::{Result, anyhow};
 use log::{info, warn};
-use omega_vmm_api::config::{Device, Vm};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use tiny_http::{Header, Response, Server};
+use vmm_api::config::{Device, Vm};
 
 pub(crate) fn serve(path: &Path, fabric: Arc<Fabric>, vm: Vm) -> Result<()> {
     drop(std::fs::remove_file(path));
@@ -96,10 +96,10 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omega_vmm_api::config::{RootPort, Size, State};
-    use omega_vmm_api::request;
     use std::num::NonZeroU8;
     use vm_memory::GuestAddress;
+    use vmm_api::config::{RootPort, Size, State};
+    use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
 
     fn setup() -> (Fabric, Vm) {

@@ -1,5 +1,5 @@
 [package]
-name = "omega-tap"
+name = "tap"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

@@ -1,11 +1,11 @@
 [package]
-name = "omega-host"
+name = "pci-host"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-pcie-spec.workspace = true
+pci-spec.workspace = true
 
 [lints]
 workspace = true

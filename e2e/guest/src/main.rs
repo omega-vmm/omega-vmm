@@ -2,7 +2,7 @@
 //! class of device, told what the device should present, which the chips
 //! and the VMM's own devices share; `fabric` for the VMM's PCI Express
 //! hierarchy; and `virtio` for its virtio devices. Each check prints a
-//! `omega_e2e_protocol` line.
+//! `e2e_protocol` line.
 
 mod accel;
 mod check;
@@ -18,7 +18,7 @@ mod virtio_net;
 
 use clap::{Parser, Subcommand};
 use disk::Disk;
-use omega_e2e_protocol::{Line, step};
+use e2e_protocol::{Line, step};
 use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::Duration;

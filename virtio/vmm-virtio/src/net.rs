@@ -6,12 +6,11 @@
 
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, readable};
 use log::{debug, warn};
-use omega_tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
-use omega_vmm_api::config::{self, Mac};
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MAC, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_CTRL_RX,
@@ -22,6 +21,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_S_LINK_UP,
 };
 use vm_memory::Permissions;
+use vmm_api::config::{self, Mac};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -79,7 +79,7 @@ pub struct Net {
 impl Net {
     pub fn new(config: &config::Net) -> io::Result<Self> {
         let pairs = usize::from(config.queues.get());
-        let taps = omega_tap::open_virtio(&config.tap, pairs)?;
+        let taps = tap::open_virtio(&config.tap, pairs)?;
         Ok(Self::with(config, taps, true))
     }
 
@@ -133,7 +133,7 @@ impl VirtioDevice for Net {
                 .iter()
                 .filter(|(f, _)| features & bit(*f) != 0)
                 .fold(0, |flags, (_, tun)| flags | tun);
-            omega_tap::set_offload(&self.taps[0], offload)?;
+            tap::set_offload(&self.taps[0], offload)?;
         }
         let gso = GUEST_OFFLOADS[1..]
             .iter()
@@ -446,7 +446,7 @@ impl Steering {
             .taps
             .iter()
             .enumerate()
-            .try_for_each(|(i, tap)| omega_tap::set_queue(tap, i < n));
+            .try_for_each(|(i, tap)| tap::set_queue(tap, i < n));
         for changed in &self.changed {
             drop(changed.write(1));
         }

@@ -12,11 +12,11 @@ mod vm;
 use anyhow::{Context, Result};
 use fabric::Fabric;
 use log::{info, warn};
-use omega_vmm_api::config::{ConsoleTo, Vm};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use vmm_api::config::{ConsoleTo, Vm};
 use vmm_virtio::{Console, Stdin};
 
 /// Boots `config` and runs it until the guest stops it; returns the exit

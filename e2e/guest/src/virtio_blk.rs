@@ -10,7 +10,7 @@ use crate::sys::{attr, set_attr};
 use crate::vfio::{Ioas, Vfio};
 use anyhow::{Context, Result, ensure};
 use iommufd_ioctls::IommuFd;
-use pcie_spec::{CMD_BUS_MASTER, CMD_MEM, COMMAND};
+use pci_spec::{CMD_BUS_MASTER, CMD_MEM, COMMAND};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};

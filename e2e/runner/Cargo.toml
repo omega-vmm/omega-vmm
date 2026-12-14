@@ -1,5 +1,5 @@
 [package]
-name = "omega-e2e"
+name = "e2e-runner"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-omega-e2e-protocol.workspace = true
+e2e-protocol.workspace = true
 
 [lints]
 workspace = true

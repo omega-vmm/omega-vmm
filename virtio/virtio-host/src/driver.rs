@@ -5,7 +5,7 @@
 pub mod blk;
 pub mod net;
 
-use omega_host::{BAR0, Function, HOST, HOST_SIZE, Msix, PAGE, enable_master, enable_msix, iova};
+use pci_host::{BAR0, Function, HOST, HOST_SIZE, Msix, PAGE, enable_master, enable_msix, iova};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK,

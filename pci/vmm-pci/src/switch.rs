@@ -3,9 +3,9 @@ use super::config_space::PortType;
 use super::port::{self, Port};
 use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Doorbell, Irq, UPSTREAM_PORT};
 use crate::dma::Requester;
-use omega_vmm_api::config;
-use omega_vmm_api::config::Status;
 use std::sync::Arc;
+use vmm_api::config;
+use vmm_api::config::Status;
 
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.

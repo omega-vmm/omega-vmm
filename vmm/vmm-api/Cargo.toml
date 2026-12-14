@@ -1,5 +1,5 @@
 [package]
-name = "omega-vmm-api"
+name = "vmm-api"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

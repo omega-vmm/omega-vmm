@@ -3,10 +3,10 @@ use super::port::Port;
 use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
 use crate::dma::Requester;
 use anyhow::{Result, ensure};
-use omega_vmm_api::config;
-use omega_vmm_api::config::Status;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
+use vmm_api::config;
+use vmm_api::config::Status;
 
 /// Bus 0, the configuration mechanisms that reach every bus, and the
 /// memory routing down from the CPU.

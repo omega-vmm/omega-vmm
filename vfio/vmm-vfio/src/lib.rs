@@ -12,11 +12,11 @@ pub use client::{Client, Vfio};
 
 use function::Function;
 use log::debug;
-use omega_vmm_api::config::{self, VfioUser};
-use pcie_spec as spec;
-use pcie_spec::sriov;
+use pci_spec as spec;
+use pci_spec::sriov;
 use std::sync::Arc;
 use vm_memory::GuestMemoryMmap;
+use vmm_api::config::{self, VfioUser};
 use vmm_pci::dma::Requester;
 use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
 

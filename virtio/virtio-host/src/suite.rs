@@ -12,7 +12,7 @@ pub mod transport;
 
 use crate::driver::ACK_DRIVER;
 use crate::{Buf, Driver};
-use omega_host::Function;
+use pci_host::Function;
 use virtio_bindings::virtio_config::{VIRTIO_CONFIG_S_DRIVER_OK, VIRTIO_CONFIG_S_FEATURES_OK};
 use virtio_spec::features::{self, bit};
 use virtio_spec::transport::common::CONFIG_MSIX_VECTOR;

@@ -1,5 +1,5 @@
 use super::Access;
-use pcie_spec::{
+use pci_spec::{
     BAR_64, BRIDGE_CONTROL, BUS_NUMBERS, CAP_MSI, CAP_MSIX, CAP_PCIE, CAP_PTR, CLASS, CMD_MEM,
     COMMAND, EXT_CAPS, HEADER, ID, INTERRUPT, MEM_WINDOW, PREF_BASE_HI, PREF_LIMIT_HI, PREF_WINDOW,
     STATUS_CAP_LIST, SUBSYSTEM, msix, pcie,
@@ -296,7 +296,7 @@ impl ConfigSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcie_spec::{BAR0, EXT_CAP_ARI, EXT_CAP_SRIOV};
+    use pci_spec::{BAR0, EXT_CAP_ARI, EXT_CAP_SRIOV};
 
     const ID: PciId = PciId {
         vendor: 0x1234,

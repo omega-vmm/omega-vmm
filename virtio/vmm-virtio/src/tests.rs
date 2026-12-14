@@ -4,13 +4,12 @@ use super::{
     Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, blk::FEATURES as BLK,
     blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ,
 };
-use omega_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
-use omega_tap::VNET_HDR_LEN;
-use omega_vmm_api::config;
+use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
+use tap::VNET_HDR_LEN;
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO};
 use virtio_bindings::virtio_ids::{
     VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET,
@@ -27,6 +26,7 @@ use virtio_pci::{Driver, Virtio};
 use virtio_spec::iommu::{T_UNMAP, UNMAP_LEN};
 use virtio_spec::platform::REQUIRED;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
+use vmm_api::config;
 use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::Mapping;

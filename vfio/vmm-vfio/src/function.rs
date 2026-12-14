@@ -1,7 +1,7 @@
 use super::Vfio;
 use super::irqs::Irqs;
 use log::warn;
-use pcie_spec as spec;
+use pci_spec as spec;
 use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 use vmm_pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};

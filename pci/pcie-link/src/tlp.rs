@@ -1,4 +1,4 @@
-use pcie_spec::Bdf;
+use pci_spec::Bdf;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug)]

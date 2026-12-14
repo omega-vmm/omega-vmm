@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use omega_vmm_api::config::{
-    self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
-};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use vmm_api::config::{
+    self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
+};
 
 /// Boot Linux on KVM with a PCI Express hierarchy of vfio-user devices
 /// and the VMM's own virtio-net and virtio-blk.

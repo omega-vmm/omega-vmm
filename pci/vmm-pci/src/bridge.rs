@@ -1,7 +1,7 @@
 use super::config_space::{ConfigSpace, PciId, PortType};
 use super::{Access, Bdf, Cfg};
 use log::warn;
-use pcie_spec::{self as spec, pcie};
+use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
 
 /// The type 1 header and PCI Express Capability every switch port and root

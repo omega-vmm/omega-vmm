@@ -3,10 +3,10 @@ use super::config_space::{PciId, PortType};
 use super::{Access, Bdf, Cfg, Device, Doorbell, Irq, ROOT_PORT};
 use crate::dma::Requester;
 use log::info;
-use omega_vmm_api::config::{self, State, Status};
-use pcie_spec::{self as spec, acs, pcie};
+use pci_spec::{self as spec, acs, pcie};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use vmm_api::config::{self, State, Status};
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
 /// switch it finds there.
