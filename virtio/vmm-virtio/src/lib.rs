@@ -1,4 +1,4 @@
-//! Virtio devices the VMM implements itself, on the virtio 1.2 PCI
+//! Virtio devices the VMM implements itself, on the virtio 1.4 PCI
 //! transport. Each runs its queues on worker threads from `DRIVER_OK` to
 //! reset; a write to a queue's notify address signals its eventfd, which
 //! KVM signals itself once the address is a `Doorbell`.
@@ -152,6 +152,8 @@ struct Regs {
 pub(crate) struct VirtioPci {
     cfg: ConfigSpace,
     msix_cap: u16,
+    /// The `VIRTIO_PCI_CAP_PCI_CFG` capability.
+    pci_cfg: u16,
     irq: Interrupt,
     regs: Regs,
     queues: Vec<QueueRegs>,
@@ -175,7 +177,7 @@ impl VirtioPci {
             class: dev.class(),
             revision: 1,
         };
-        let mut cfg = ConfigSpace::endpoint(id, VENDOR, dev.id() as u16);
+        let mut cfg = ConfigSpace::endpoint(id, VENDOR, id.device);
         cfg.pcie_cap(kind, 0, None);
         cfg.bar(spec::BAR0, BAR_SIZE, 0);
         let n = dev.queue_sizes().len();
@@ -201,6 +203,13 @@ impl VirtioPci {
                 cfg.reg(c + virtio::CAP_NOTIFY_MULTIPLIER, m, 0);
             }
         }
+        let pci_cfg = cfg.cap(spec::CAP_VENDOR, virtio::PCI_CAP_LEN);
+        let header = cfg.u32(pci_cfg) | u32::from(virtio::PCI_CAP_LEN) << 16;
+        cfg.reg(pci_cfg, header | u32::from(virtio::PCI_CFG) << 24, 0);
+        cfg.reg(pci_cfg + virtio::CAP_BAR, 0, 0xff);
+        cfg.reg(pci_cfg + virtio::CAP_OFFSET, 0, !0);
+        cfg.reg(pci_cfg + virtio::CAP_LENGTH, 0, !0);
+        cfg.reg(pci_cfg + virtio::PCI_CFG_DATA, 0, !0);
         let vectors = n as u16 + 1;
         let (table, pba) = (MSIX_TABLE.offset as u32, MSIX_PBA.offset as u32);
         let msix_cap = cfg.msix_cap(vectors, 0, table, pba);
@@ -217,6 +226,7 @@ impl VirtioPci {
         let mut d = Self {
             cfg,
             msix_cap,
+            pci_cfg,
             irq,
             regs: Regs::default(),
             queues: Vec::new(),
@@ -413,6 +423,35 @@ impl VirtioPci {
         }
     }
 
+    /// An access through BAR0, wherever it is.
+    fn bar0(&mut self, off: u64, mut access: Access<'_>) {
+        let msix = &self.irq.0.msix;
+        if !msix.lock().unwrap().bar_access(0, off, access.reborrow()) {
+            self.bar(off, access);
+        }
+    }
+
+    /// 4.1.4.9: the access `VIRTIO_PCI_CAP_PCI_CFG` describes, between
+    /// `pci_cfg_data` and BAR `cap.bar`; none for another BAR or a length
+    /// not 1, 2 or 4.
+    fn pci_cfg_access(&mut self, write: bool) {
+        let c = self.pci_cfg;
+        let bar = self.cfg.u32(c + virtio::CAP_BAR) & 0xff;
+        let off = u64::from(self.cfg.u32(c + virtio::CAP_OFFSET));
+        let len = self.cfg.u32(c + virtio::CAP_LENGTH) as usize;
+        if bar != 0 || !matches!(len, 1 | 2 | 4) {
+            return;
+        }
+        let mut data = self.cfg.u32(c + virtio::PCI_CFG_DATA).to_le_bytes();
+        if write {
+            self.bar0(off, Access::Write(&data[..len]));
+        } else {
+            self.bar0(off, Access::Read(&mut data[..len]));
+            let value = u32::from_le_bytes(data);
+            self.cfg.set_u32(c + virtio::PCI_CFG_DATA, value);
+        }
+    }
+
     fn bar(&mut self, off: u64, access: Access<'_>) {
         match (off, access) {
             (COMMON..ISR, Access::Read(data)) => self.common_read(off - COMMON, data),
@@ -448,7 +487,15 @@ impl Device for VirtioPci {
             return false;
         }
         let write = access.is_write();
+        let data = self.pci_cfg + virtio::PCI_CFG_DATA;
+        let window = (data..data + 4).contains(&off);
+        if window && !write {
+            self.pci_cfg_access(false);
+        }
         self.cfg.access(off, access);
+        if window && write {
+            self.pci_cfg_access(true);
+        }
         if write {
             let ctl = self.cfg.u32(self.msix_cap);
             self.irq.0.msix.lock().unwrap().set_control(ctl);
@@ -456,14 +503,11 @@ impl Device for VirtioPci {
         true
     }
 
-    fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
         let Some(off) = self.cfg.decode(spec::BAR0, BAR_SIZE, addr, access.size()) else {
             return false;
         };
-        let msix = &self.irq.0.msix;
-        if !msix.lock().unwrap().bar_access(0, off, access.reborrow()) {
-            self.bar(off, access);
-        }
+        self.bar0(off, access);
         true
     }
 

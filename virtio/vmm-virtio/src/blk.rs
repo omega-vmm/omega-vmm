@@ -102,7 +102,13 @@ impl VirtioDevice for Blk {
         c
     }
 
-    fn activate(&mut self, _features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>> {
+    fn activate(&mut self, features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>> {
+        // 5.2.6.2: without a flush to ask for, every write is durable.
+        let write_flags = if features & 1 << VIRTIO_BLK_F_FLUSH == 0 {
+            libc::RWF_DSYNC
+        } else {
+            0
+        };
         let mut workers = Vec::new();
         for vq in queues {
             let done = EventFd::new(EFD_NONBLOCK)?;
@@ -112,6 +118,7 @@ impl VirtioDevice for Blk {
             let requests = Requests {
                 vq,
                 disk: self.disk.clone(),
+                write_flags,
                 ring,
                 done,
                 slots: Vec::new(),
@@ -150,6 +157,8 @@ struct Slot {
 struct Requests {
     vq: Vq,
     disk: Disk,
+    /// `RWF_*` for every write.
+    write_flags: i32,
     ring: IoUring,
     done: EventFd,
     slots: Vec<Option<Slot>>,
@@ -161,6 +170,7 @@ impl Requests {
         let Self {
             vq,
             disk,
+            write_flags,
             ring,
             slots,
             free,
@@ -175,7 +185,10 @@ impl Requests {
             let (ptr, n) = slot.iovecs.raw();
             let entry = match slot.op {
                 Op::Read(offset) => opcode::Readv::new(fd, ptr, n).offset(offset).build(),
-                Op::Write(offset) => opcode::Writev::new(fd, ptr, n).offset(offset).build(),
+                Op::Write(offset) => opcode::Writev::new(fd, ptr, n)
+                    .offset(offset)
+                    .rw_flags(*write_flags)
+                    .build(),
                 Op::Flush => opcode::Fsync::new(fd).build(),
             };
             if at == slots.len() {
