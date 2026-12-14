@@ -116,7 +116,7 @@ impl VfioDevice {
 
 impl Device for VfioDevice {
     fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let Cfg::Type0 { function: n } = to else {
+        let Cfg::Type0 { function: n, .. } = to else {
             return false;
         };
         let write = access.is_write();

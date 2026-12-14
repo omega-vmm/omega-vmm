@@ -1,0 +1,166 @@
+use super::*;
+use pcie_link::{Addr, Message};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
+use vmm_pci::recording_irq;
+
+const DATA: u32 = 0x4433_2211;
+/// A write here has the device write `DATA` to `DMA` and send an MSI.
+const KICK: u64 = 0x8000_0000;
+const DMA: u64 = 0x2000;
+const MSI: RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
+const EP: Bdf = Bdf::new(1, 0, 0);
+
+const fn function(n: u8) -> Cfg {
+    Cfg::Type0 {
+        bus: EP.bus,
+        function: n,
+    }
+}
+
+/// A device that completes each non-posted request, a read with `DATA`,
+/// and passes on every request it gets.
+fn device() -> (Addr, Receiver<Request>) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let sock = std::env::temp_dir().join(format!("vmm-tlp-{}-{n}.sock", std::process::id()));
+    let addr = Addr::Unix(sock.clone());
+    let listener = addr.listen().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut link = listener.accept().unwrap();
+        drop(std::fs::remove_file(&sock));
+        while let Ok(Some(m)) = Message::read(&mut link) {
+            let Message::Tlp(tlp) = m else {
+                Message::Reset.write(&mut link).unwrap();
+                continue;
+            };
+            let (req, requester, tag) = Request::decode(&tlp).unwrap();
+            let data = match req {
+                Request::CfgRd { .. } | Request::MemRd { .. } => Some(DATA),
+                Request::CfgWr { .. } => None,
+                Request::MemWr { addr, .. } => {
+                    if addr == KICK {
+                        for (addr, data) in [(DMA, DATA), (*MSI.start(), 7)] {
+                            let w = Request::MemWr {
+                                addr,
+                                be: 0xf,
+                                data,
+                            };
+                            Message::Tlp(w.encode(EP, 0)).write(&mut link).unwrap();
+                        }
+                    }
+                    tx.send(req).unwrap();
+                    continue;
+                }
+            };
+            let cpl = Completion {
+                completer: EP,
+                status: CplStatus::Success,
+                byte_count: 4,
+                requester,
+                tag,
+                lower_addr: 0,
+                data,
+            };
+            Message::Tlp(cpl.encode()).write(&mut link).unwrap();
+            tx.send(req).unwrap();
+        }
+    });
+    (addr, rx)
+}
+
+fn ram() -> GuestMemoryMmap {
+    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
+}
+
+fn connect(ram: &GuestMemoryMmap) -> (TlpDevice, Receiver<Request>, vmm_pci::Msis) {
+    let (addr, sent) = device();
+    let (irq, msis) = recording_irq();
+    let d = TlpDevice::connect(Tlp { addr }, irq, ram, MSI).unwrap();
+    (d, sent, msis)
+}
+
+fn received(sent: &Receiver<Request>, n: usize) -> Vec<Request> {
+    (0..n).map(|_| sent.recv().unwrap()).collect()
+}
+
+#[test]
+fn configuration_requests_name_the_function_and_lanes() {
+    let (mut d, sent, _) = connect(&ram());
+    let mut b = [0; 2];
+    let to = function(3);
+    assert!(d.cfg(to, 0x12, Access::Read(&mut b)));
+    assert_eq!(b, [0x33, 0x44]);
+    assert!(d.cfg(to, 0x11, Access::Write(&[0xaa])));
+    let bdf = Bdf::new(EP.bus, 0, 3);
+    assert_eq!(
+        received(&sent, 2),
+        [
+            Request::CfgRd {
+                bdf,
+                reg: 0x10,
+                be: 0b1100
+            },
+            Request::CfgWr {
+                bdf,
+                reg: 0x10,
+                be: 0b0010,
+                data: 0xaa00
+            },
+        ]
+    );
+    assert!(!d.cfg(Cfg::Type1(EP), 0, Access::Read(&mut b)));
+}
+
+#[test]
+fn memory_requests_are_a_dw_each() {
+    let (mut d, sent, _) = connect(&ram());
+    let mut q = [0; 8];
+    assert!(d.mem(0x9000_0000, Access::Read(&mut q)));
+    assert_eq!(
+        u64::from_le_bytes(q),
+        u64::from(DATA) << 32 | u64::from(DATA)
+    );
+    assert!(d.mem(0x9000_0003, Access::Write(&[1, 2])));
+    assert_eq!(
+        received(&sent, 4),
+        [
+            Request::MemRd {
+                addr: 0x9000_0000,
+                be: 0xf
+            },
+            Request::MemRd {
+                addr: 0x9000_0004,
+                be: 0xf
+            },
+            Request::MemWr {
+                addr: 0x9000_0000,
+                be: 0b1000,
+                data: 0x0100_0000
+            },
+            Request::MemWr {
+                addr: 0x9000_0004,
+                be: 0b0001,
+                data: 2
+            },
+        ]
+    );
+}
+
+#[test]
+fn device_writes_reach_memory_and_interrupt() {
+    let ram = ram();
+    let (mut d, sent, msis) = connect(&ram);
+    assert!(d.mem(KICK, Access::Write(&[0; 4])));
+    sent.recv().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while msis.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no MSI");
+        std::thread::yield_now();
+    }
+    assert_eq!(*msis.lock().unwrap(), [(*MSI.start(), 7)]);
+    assert_eq!(ram.read_obj::<u32>(GuestAddress(DMA)).unwrap(), DATA);
+    d.reset();
+}

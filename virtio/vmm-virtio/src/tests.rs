@@ -83,11 +83,15 @@ impl Bench {
     }
 }
 
+const FN0: Cfg = Cfg::Type0 {
+    bus: 0,
+    function: 0,
+};
+
 impl Function for Bench {
     fn cfg_read(&mut self, reg: u16) -> u32 {
         let mut b = [0; 4];
-        self.dev
-            .cfg(Cfg::Type0 { function: 0 }, reg, Access::Read(&mut b));
+        self.dev.cfg(FN0, reg, Access::Read(&mut b));
         u32::from_le_bytes(b)
     }
 
@@ -95,8 +99,7 @@ impl Function for Bench {
         let bytes = data.to_le_bytes();
         for i in (0..4).filter(|i| be & 1 << i != 0) {
             let access = Access::Write(&bytes[i..=i]);
-            self.dev
-                .cfg(Cfg::Type0 { function: 0 }, reg + i as u16, access);
+            self.dev.cfg(FN0, reg + i as u16, access);
         }
     }
 

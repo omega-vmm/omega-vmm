@@ -2,6 +2,7 @@
 //! the device flags that describe the same tree.
 
 use anyhow::{Context, Result, bail, ensure};
+pub use pcie_link::Addr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -57,6 +58,7 @@ impl Vm {
 pub enum Device {
     RootPort(RootPort),
     Switch(Switch),
+    Tlp(Tlp),
     VfioUser(VfioUser),
     Net(Net),
     Disk(Disk),
@@ -80,6 +82,13 @@ pub struct Switch {
     pub id: String,
     /// Downstream port n, the hot-plug slot `<id>.<n>`; None if empty.
     pub ports: Vec<Option<Device>>,
+}
+
+/// A device at the far end of a TLP link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tlp {
+    pub addr: Addr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +135,7 @@ impl fmt::Display for Device {
         match self {
             Self::RootPort(rp) => write!(f, "root port {}", rp.id),
             Self::Switch(s) => write!(f, "switch {}", s.id),
+            Self::Tlp(t) => write!(f, "TLP link {}", t.addr),
             Self::VfioUser(v) => {
                 write!(f, "vfio-user {}", v.socket.display())?;
                 match v.vfs.len() {
@@ -319,6 +329,10 @@ pub struct Devices {
     /// A switch, whose downstream ports ID.0 to ID.<N-1> are hot-plug slots.
     #[arg(long = "switch", value_name = "id=ID,bus=PORT,ports=N", value_parser = switch)]
     switches: Vec<Placed>,
+    /// A device at the far end of a TLP link, on unix:PATH or tcp:HOST:PORT;
+    /// a link goes in a port.
+    #[arg(long = "tlp", value_name = "addr=ADDR[,bus=PORT]", value_parser = tlp)]
+    tlp: Vec<Placed>,
     /// A device served over vfio-user, with one socket per SR-IOV VF.
     #[arg(
         long = "vfio-user",
@@ -349,7 +363,9 @@ impl Devices {
         let mut below = BTreeMap::new();
         let mut roots = Vec::new();
         let all = self.root_ports.into_iter().chain(self.switches);
-        let endpoints = self.vfio_user.into_iter().chain(self.net).chain(self.disk);
+        let endpoints = (self.tlp.into_iter().chain(self.vfio_user))
+            .chain(self.net)
+            .chain(self.disk);
         for Placed { bus, device } in all.chain(endpoints) {
             match bus {
                 None => roots.push(device),
@@ -391,7 +407,7 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
             }
             Device::Switch(s)
         }
-        d @ (Device::VfioUser(_) | Device::Net(_) | Device::Disk(_)) => d,
+        d @ (Device::Tlp(_) | Device::VfioUser(_) | Device::Net(_) | Device::Disk(_)) => d,
     }
 }
 
@@ -443,6 +459,16 @@ fn switch(s: &str) -> Result<Placed> {
     let device = Device::Switch(Switch {
         id: required(&mut o, "id")?,
         ports: vec![None; ports],
+    });
+    let bus = o.remove("bus").map(String::from);
+    Ok(Placed { bus, device })
+}
+
+fn tlp(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["addr", "bus"])?;
+    let addr = required(&mut o, "addr")?;
+    let device = Device::Tlp(Tlp {
+        addr: addr.parse().map_err(anyhow::Error::msg)?,
     });
     let bus = o.remove("bus").map(String::from);
     Ok(Placed { bus, device })
@@ -564,6 +590,38 @@ mod tests {
         assert!(err("--switch id=s,ports=2,port=1").contains("unknown option \"port\""));
         assert!(err("--switch id=s").contains("ports= is required"));
         assert!(err("--vfio-user bus=x").contains("socket= is required"));
+    }
+
+    #[test]
+    fn tlp_flags() {
+        let pci = assemble(
+            "--root-port id=rp0 --root-port id=rp1 \
+             --tlp addr=unix:/tmp/a.sock,bus=rp0 --tlp addr=tcp:localhost:5000,bus=rp1",
+        )
+        .unwrap();
+        let ports: Vec<_> = pci
+            .iter()
+            .map(|d| {
+                let Device::RootPort(RootPort {
+                    device: Some(d), ..
+                }) = d
+                else {
+                    panic!("{d}");
+                };
+                d.to_string()
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            ["TLP link unix:/tmp/a.sock", "TLP link tcp:localhost:5000"]
+        );
+        let json = serde_json::to_string(&pci).unwrap();
+        assert!(
+            json.contains(r#"{"type":"tlp","addr":"unix:/tmp/a.sock"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+        assert!(assemble("--root-port id=rp0 --tlp addr=/a,bus=rp0").is_err());
     }
 
     #[test]

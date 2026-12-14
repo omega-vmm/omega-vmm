@@ -172,7 +172,7 @@ impl Port {
 impl Device for Port {
     fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
         match to {
-            Cfg::Type0 { function: 0 } => {
+            Cfg::Type0 { function: 0, .. } => {
                 let write = access.is_write();
                 if self.bridge.access(off, access)
                     && let Some(dev) = &mut self.link

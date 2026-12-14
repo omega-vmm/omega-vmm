@@ -16,7 +16,10 @@ impl<D: Device + ?Sized> Bus<D> {
             let function = bdf.devfn & 7;
             (
                 self.0.get_mut(usize::from(bdf.devfn >> 3)),
-                Cfg::Type0 { function },
+                Cfg::Type0 {
+                    bus: number,
+                    function,
+                },
             )
         } else {
             let mut below = self.0.iter_mut();

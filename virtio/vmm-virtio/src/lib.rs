@@ -492,7 +492,7 @@ fn read(src: &[u8], off: u64, data: &mut [u8]) {
 
 impl Device for VirtioPci {
     fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        if to != (Cfg::Type0 { function: 0 }) {
+        if !matches!(to, Cfg::Type0 { function: 0, .. }) {
             return false;
         }
         let write = access.is_write();

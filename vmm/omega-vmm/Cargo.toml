@@ -21,6 +21,7 @@ serde_json.workspace = true
 tiny_http = "0.12.0"
 vm-memory.workspace = true
 vmm-pci.workspace = true
+vmm-tlp.workspace = true
 vmm-vfio-user.workspace = true
 vmm-virtio.workspace = true
 

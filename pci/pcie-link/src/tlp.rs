@@ -1,7 +1,7 @@
 use pci_spec::Bdf;
 use std::fmt;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     CfgRd {
         bdf: Bdf,
@@ -72,6 +72,38 @@ impl Request {
     }
 }
 
+impl Request {
+    /// A request as `encode` makes it, with its requester and tag.
+    pub fn decode(dws: &[u32]) -> Result<(Self, Bdf, u8), String> {
+        let malformed = || format!("malformed request: {dws:08x?}");
+        let &[dw0, dw1, dw2, ..] = dws else {
+            return Err(malformed());
+        };
+        let fmt = dw0 >> 29;
+        let hdr = if fmt & FMT_4DW != 0 { 4 } else { 3 };
+        let data = fmt & FMT_DATA != 0;
+        if dw0 & 0x3ff != 1 || dws.len() != hdr + usize::from(data) {
+            return Err(malformed());
+        }
+        let be = (dw1 & 0xf) as u8;
+        let data = data.then(|| payload(dws[hdr]));
+        let (bdf, reg) = (Bdf::from_id((dw2 >> 16) as u16), (dw2 & 0xffc) as u16);
+        let addr = if hdr == 4 {
+            u64::from(dw2) << 32 | u64::from(dws[3])
+        } else {
+            u64::from(dw2)
+        } & !3;
+        let req = match (dw0 >> 24 & 0x1f, data) {
+            (TYPE_CFG0, None) if hdr == 3 => Self::CfgRd { bdf, reg, be },
+            (TYPE_CFG0, Some(data)) if hdr == 3 => Self::CfgWr { bdf, reg, be, data },
+            (TYPE_MEM, None) => Self::MemRd { addr, be },
+            (TYPE_MEM, Some(data)) => Self::MemWr { addr, be, data },
+            _ => return Err(format!("not a request: {dws:08x?}")),
+        };
+        Ok((req, Bdf::from_id((dw1 >> 16) as u16), (dw1 >> 8) as u8))
+    }
+}
+
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -104,6 +136,7 @@ pub enum DeviceRequest {
         len: usize,
     },
     Write {
+        requester: Bdf,
         addr: u64,
         data: Vec<u8>,
     },
@@ -166,6 +199,7 @@ impl DeviceRequest {
         }
         let data: Vec<u8> = payload.iter().flat_map(|d| d.to_be_bytes()).collect();
         Ok(Self::Write {
+            requester: Bdf::from_id((dw1 >> 16) as u16),
             addr: addr + start as u64,
             data: data[start..start + bytes.len()].to_vec(),
         })
@@ -181,35 +215,71 @@ impl fmt::Display for DeviceRequest {
                 addr,
                 len,
             } => write!(f, "MRd {addr:#x} {len} bytes from {requester} tag {tag}"),
-            Self::Write { addr, data } => {
-                write!(f, "MWr {addr:#x} {} bytes", data.len())
+            Self::Write {
+                requester,
+                addr,
+                data,
+            } => {
+                write!(f, "MWr {addr:#x} {} bytes from {requester}", data.len())
             }
         }
     }
 }
 
-/// A completion the root complex sends: `CplD` with `data`, or Cpl if empty.
-pub fn completion(
+/// The DWs an access of `len` bytes at `addr` touches, as a request takes
+/// them: each DW's address, its first byte and the number of bytes.
+pub fn dws(addr: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
+    let end = addr + len as u64;
+    let mut pos = addr;
+    std::iter::from_fn(move || {
+        if pos >= end {
+            return None;
+        }
+        let at = (pos & 3) as usize;
+        let n = (4 - at).min((end - pos) as usize);
+        let dw = (pos & !3, at, n);
+        pos += n as u64;
+        Some(dw)
+    })
+}
+
+/// The byte enables of `n` bytes from byte `at` of a DW.
+pub const fn byte_enables(at: usize, n: usize) -> u8 {
+    (((1_u32 << n) - 1) << at) as u8
+}
+
+pub fn is_completion(tlp: &[u32]) -> bool {
+    tlp.first().is_some_and(|dw0| dw0 >> 24 & 0x1f == TYPE_CPL)
+}
+
+/// The completions with `data`, read from `addr`: one up to each Read
+/// Completion Boundary.
+pub fn read_completions(
     completer: Bdf,
     requester: Bdf,
     tag: u8,
-    status: CplStatus,
-    byte_count: usize,
-    lower_addr: u8,
+    addr: u64,
     data: &[u8],
-) -> Vec<u32> {
-    let fmt = if data.is_empty() { 0 } else { FMT_DATA };
-    let len = data.len() as u32 / 4;
-    let mut tlp = vec![
-        fmt << 29 | TYPE_CPL << 24 | len,
-        u32::from(completer.id()) << 16 | status.bits() << 13 | (byte_count as u32 & 0xfff),
-        u32::from(requester.id()) << 16 | u32::from(tag) << 8 | u32::from(lower_addr & 0x7f),
-    ];
-    tlp.extend(
-        data.chunks_exact(4)
-            .map(|b| u32::from_be_bytes(b.try_into().unwrap())),
-    );
-    tlp
+) -> Vec<Vec<u32>> {
+    const RCB: u64 = 64;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let a = addr + at as u64;
+        let n = ((RCB - a % RCB) as usize).min(data.len() - at);
+        let cpl = Completion {
+            completer,
+            status: CplStatus::Success,
+            byte_count: (data.len() - at) as u16,
+            requester,
+            tag,
+            lower_addr: a as u8,
+            data: None,
+        };
+        out.push(cpl.encode_with(&data[at..at + n]));
+        at += n;
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +354,35 @@ impl Completion {
     }
 }
 
+impl Completion {
+    /// `CplD` with `data`, or `Cpl` without.
+    pub fn encode(&self) -> Vec<u32> {
+        let data = self.data.map(u32::to_le_bytes);
+        self.encode_with(data.as_ref().map_or(&[], |d| d))
+    }
+
+    /// With the DWs of `payload` in place of `data`.
+    fn encode_with(&self, payload: &[u8]) -> Vec<u32> {
+        let fmt = if payload.is_empty() { 0 } else { FMT_DATA };
+        let len = payload.len() as u32 / 4;
+        let mut tlp = vec![
+            fmt << 29 | TYPE_CPL << 24 | len,
+            u32::from(self.completer.id()) << 16
+                | self.status.bits() << 13
+                | u32::from(self.byte_count & 0xfff),
+            u32::from(self.requester.id()) << 16
+                | u32::from(self.tag) << 8
+                | u32::from(self.lower_addr & 0x7f),
+        ];
+        tlp.extend(
+            payload
+                .chunks_exact(4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap())),
+        );
+        tlp
+    }
+}
+
 impl fmt::Display for Completion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = if self.data.is_some() { "CplD" } else { "Cpl" };
@@ -296,5 +395,60 @@ impl fmt::Display for Completion {
             write!(f, " data {d:#010x}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_unaligned_accesses() {
+        let p: Vec<_> = dws(0x2, 4).collect();
+        assert_eq!(p, vec![(0x0, 2, 2), (0x4, 0, 2)]);
+        let p: Vec<_> = dws(0x8, 8).collect();
+        assert_eq!(p, vec![(0x8, 0, 4), (0xc, 0, 4)]);
+        assert_eq!(byte_enables(2, 2), 0b1100);
+        assert_eq!(byte_enables(0, 4), 0b1111);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let (bdf, root) = (Bdf::new(1, 0, 3), Bdf::new(0, 0, 0));
+        for req in [
+            Request::CfgRd {
+                bdf,
+                reg: 0x104,
+                be: 0b1100,
+            },
+            Request::CfgWr {
+                bdf,
+                reg: 0x10,
+                be: 0xf,
+                data: 0x1234_5678,
+            },
+            Request::MemRd {
+                addr: 0x9000_0004,
+                be: 0x1,
+            },
+            Request::MemWr {
+                addr: 0x1_0000_0008,
+                be: 0xf,
+                data: 7,
+            },
+        ] {
+            assert_eq!(Request::decode(&req.encode(root, 9)), Ok((req, root, 9)));
+        }
+        let cpl = Completion {
+            completer: bdf,
+            status: CplStatus::Success,
+            byte_count: 4,
+            requester: root,
+            tag: 9,
+            lower_addr: 0,
+            data: Some(0x1122_3344),
+        };
+        assert!(Request::decode(&cpl.encode()).is_err());
+        assert_eq!(Completion::decode(&cpl.encode()), Ok(cpl));
     }
 }

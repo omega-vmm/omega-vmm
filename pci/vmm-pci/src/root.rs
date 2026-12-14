@@ -123,7 +123,7 @@ struct HostBridge(ConfigSpace);
 
 impl Device for HostBridge {
     fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let ours = to == Cfg::Type0 { function: 0 };
+        let ours = matches!(to, Cfg::Type0 { function: 0, .. });
         if ours {
             self.0.access(off, access);
         }

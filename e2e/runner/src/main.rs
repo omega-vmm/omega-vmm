@@ -7,6 +7,7 @@ use e2e_protocol::Line;
 use e2e_protocol::step::{PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -24,14 +25,16 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// CHIP behind root port rp0 and its IOMMU. Arguments after CHIP go to
-    /// its server: $SIM if set, else target/release/vfio-user-CHIP.
+    /// CHIP on a TLP link from root port rp0, behind its IOMMU. Arguments
+    /// after CHIP go to its server: $SIM if set, else
+    /// target/release/omega-CHIP.
     Chip {
         chip: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         server_args: Vec<String>,
     },
-    /// SR-IOV and hot-plug on accel0 chips behind switches.
+    /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
+    /// and TLP links on Unix sockets and TCP.
     Fabric,
     /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
     /// multi-queue tap omega-mq0. With 4 queue pairs and 2 vCPUs the guest
@@ -69,16 +72,17 @@ fn guest_test(chip: &str) -> Result<&'static str> {
 fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
     let test = guest_test(chip)?;
     let mut run = Run::new(chip)?;
-    let sim = std::env::var_os("SIM")
-        .map_or_else(|| release(&format!("vfio-user-{chip}")), PathBuf::from);
-    let sock = run.server(&sim, "sim", server_args)?;
+    let sim =
+        std::env::var_os("SIM").map_or_else(|| release(&format!("omega-{chip}")), PathBuf::from);
+    let addr = format!("unix:{}", run.socket("sim")?);
+    run.server(&sim, "sim", "--tlp", &addr, server_args)?;
     let mut vm = run.boot(
         &format!("e2e-guest {test}"),
         &[
             "--root-port",
             "id=rp0,iommu=on",
-            "--vfio-user",
-            &format!("socket={sock},bus=rp0"),
+            "--tlp",
+            &format!("addr={addr},bus=rp0"),
         ],
     )?;
     vm.wait()
@@ -88,10 +92,18 @@ fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
 /// asks for.
 fn fabric() -> Result<u8> {
     let mut run = Run::new("fabric")?;
-    let accel0 = release("vfio-user-accel0");
-    let mut sock = |name| run.server(&accel0, name, &[]);
-    let (pf, vf0, vf1) = (sock("pf")?, sock("vf0")?, sock("vf1")?);
-    let (hot0, hot1, hot2) = (sock("hot0")?, sock("hot1")?, sock("hot2")?);
+    let accel0 = release("omega-accel0");
+    let mut vfio_user = |name| -> Result<String> {
+        let sock = run.socket(name)?;
+        run.server(&accel0, name, "--vfio-user", &sock, &[])?;
+        Ok(sock)
+    };
+    let (pf, vf0, vf1) = (vfio_user("pf")?, vfio_user("vf0")?, vfio_user("vf1")?);
+    let hot0 = vfio_user("hot0")?;
+    let hot1 = format!("unix:{}", run.socket("hot1")?);
+    run.server(&accel0, "hot1", "--tlp", &hot1, &[])?;
+    let hot2 = format!("tcp:127.0.0.1:{}", free_port()?);
+    run.server(&accel0, "hot2", "--tlp", &hot2, &[])?;
     let api = run.tmp.join("vmm.sock");
     let api = api.to_str().context("a UTF-8 path")?;
     let mut vm = run.boot(
@@ -118,13 +130,10 @@ fn fabric() -> Result<u8> {
         (
             PLUG_RP1,
             vec![format!(
-                "plug rp1 --switch id=sw1,ports=2 --vfio-user socket={hot1},bus=sw1.0"
+                "plug rp1 --switch id=sw1,ports=2 --tlp addr={hot1},bus=sw1.0"
             )],
         ),
-        (
-            PLUG_SW1_1,
-            vec![format!("plug sw1.1 --vfio-user socket={hot2}")],
-        ),
+        (PLUG_SW1_1, vec![format!("plug sw1.1 --tlp addr={hot2}")]),
         // The guest checks the unplug, then powers off.
         (
             UNPLUG_RP1,
@@ -185,6 +194,11 @@ fn virtio() -> Result<u8> {
     Ok(status)
 }
 
+/// A TCP port on the loopback interface that nothing listens on.
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
 fn release(name: &str) -> PathBuf {
     Path::new(TOP).join("target/release").join(name)
 }
@@ -208,21 +222,30 @@ impl Run {
         Ok(Self { out, tmp, servers })
     }
 
-    /// Starts the chip server `program` on NAME.sock, which it returns, and
-    /// logs to NAME.log.
-    fn server(&mut self, program: &Path, name: &str, args: &[String]) -> Result<String> {
+    fn socket(&self, name: &str) -> Result<String> {
         let sock = self.tmp.join(format!("{name}.sock"));
+        Ok(sock.to_str().context("a UTF-8 path")?.to_owned())
+    }
+
+    /// Logs to NAME.log.
+    fn server(
+        &mut self,
+        program: &Path,
+        name: &str,
+        listen: &str,
+        addr: &str,
+        args: &[String],
+    ) -> Result<()> {
         let log = File::create(self.out.join(format!("{name}.log")))?;
         let child = Command::new(program)
-            .arg("--socket")
-            .arg(&sock)
+            .args([listen, addr])
             .args(args)
             .stdin(Stdio::null())
             .stderr(log)
             .spawn()
             .with_context(|| program.display().to_string())?;
         self.servers.push(child);
-        Ok(sock.to_str().context("a UTF-8 path")?.to_owned())
+        Ok(())
     }
 
     /// Boots a guest that runs `command`, with `args` for vmm, its console

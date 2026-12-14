@@ -49,9 +49,9 @@ pub(crate) const DOWNSTREAM_PORT: PciId = PciId {
 /// A configuration request as it crosses a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cfg {
-    /// For a function of the device that receives it: 0 to 7, or to 255
-    /// with ARI.
-    Type0 { function: u8 },
+    /// For a function of the device on `bus` that receives it: 0 to 7, or
+    /// to 255 with ARI.
+    Type0 { bus: u8, function: u8 },
     /// For a bus below it.
     Type1(Bdf),
 }

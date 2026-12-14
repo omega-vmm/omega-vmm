@@ -12,6 +12,7 @@ use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
+use vmm_tlp::TlpDevice;
 use vmm_vfio_user::{Client, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci};
 
@@ -235,6 +236,11 @@ impl Fabric {
                 }
                 Box::new(sw)
             }
+            Device::Tlp(t) => {
+                ensure!(!on_bus0, "TLP link {}: a link goes in a port", t.addr);
+                let dev = TlpDevice::connect(t.clone(), self.irq.clone(), &self.mem, MSI)?;
+                Box::new(dev)
+            }
             Device::VfioUser(v) => {
                 let pf = Box::new(Client::connect(&v.socket)?);
                 let vfs = v
@@ -278,7 +284,7 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
             out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
             s.ports.iter().flatten().collect()
         }
-        Device::VfioUser(_) | Device::Net(_) | Device::Disk(_) => Vec::new(),
+        Device::Tlp(_) | Device::VfioUser(_) | Device::Net(_) | Device::Disk(_) => Vec::new(),
     };
     for d in below {
         port_ids(d, out);

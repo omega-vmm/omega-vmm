@@ -1,0 +1,13 @@
+[package]
+name = "pcie-link"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+pci-spec.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -118,8 +118,15 @@ fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
     VfioDevice::new(vfio_user(), pf, vfs, irq, &ram)
 }
 
-const PF: Cfg = Cfg::Type0 { function: 0 };
-const VF1: Cfg = Cfg::Type0 { function: 2 };
+const fn function(n: u8) -> Cfg {
+    Cfg::Type0 {
+        bus: 1,
+        function: n,
+    }
+}
+
+const PF: Cfg = function(0);
+const VF1: Cfg = function(2);
 
 fn vfio_user() -> VfioUser {
     VfioUser {
@@ -162,7 +169,7 @@ fn bars_and_msix_are_the_vmms() {
     let (pf, state) = fake(0xbeef);
     let mut d = device(pf, Vec::new(), &irq);
     assert_eq!(read(&mut d, PF, 0), Some(0xbeef_1234));
-    assert_eq!(read(&mut d, Cfg::Type0 { function: 1 }, 0), None);
+    assert_eq!(read(&mut d, function(1), 0), None);
 
     write(&mut d, BAR0, !0);
     assert_eq!(read(&mut d, PF, BAR0), Some(0xffff_f000));
@@ -219,7 +226,7 @@ fn sriov_enables_vfs_behind_the_pf() {
     write(&mut d, cap + sriov::VF_BAR0, !0);
     assert_eq!(read(&mut d, PF, cap + sriov::VF_BAR0), Some(0xffff_f000));
     write(&mut d, cap + sriov::VF_BAR0, 0xd000_0000);
-    assert_eq!(read(&mut d, Cfg::Type0 { function: 1 }, 0), None, "VFs off");
+    assert_eq!(read(&mut d, function(1), 0), None, "VFs off");
 
     write(&mut d, cap + sriov::NUM_VFS, 2);
     write(&mut d, cap + sriov::CTRL, sriov::VF_ENABLE | sriov::VF_MEM);
@@ -227,7 +234,7 @@ fn sriov_enables_vfs_behind_the_pf() {
     assert_eq!(read(&mut d, VF1, spec::CLASS), Some(0x1200_0001));
     assert_eq!(read(&mut d, VF1, BAR0), Some(0), "VF BARs are the PF's");
     assert_eq!(read(&mut d, VF1, spec::COMMAND).unwrap() & spec::CMD_MEM, 0);
-    assert_eq!(read(&mut d, Cfg::Type0 { function: 3 }, 0), None);
+    assert_eq!(read(&mut d, function(3), 0), None);
     assert_eq!(rids(&d), ["02:00.0", "02:00.1", "02:00.2"]);
 
     assert!(mem_write(&mut d, 0xd000_1004, &[7]));

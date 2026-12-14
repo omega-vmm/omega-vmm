@@ -88,6 +88,7 @@ impl Bridge {
         if bdf.bus == *buses.start() {
             let ari = self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0;
             (bdf.devfn < 8 || ari).then_some(Cfg::Type0 {
+                bus: bdf.bus,
                 function: bdf.devfn,
             })
         } else {
