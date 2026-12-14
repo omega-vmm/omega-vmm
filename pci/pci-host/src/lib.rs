@@ -2,7 +2,10 @@
 //! drives one through; where the host puts BAR0, its RAM and MSIs; and
 //! how it sets a function up.
 
-use pci_spec::{BAR0 as BAR0_REG, CAP_MSIX, CMD_BUS_MASTER, CMD_MEM, COMMAND, find_cap, msix};
+use pci_spec::{
+    BAR0 as BAR0_REG, CAP_MSIX, CMD_BUS_MASTER, CMD_MEM, COMMAND, EXT_CAP_SRIOV, find_cap,
+    find_ext_cap, msix, sriov,
+};
 use std::ops::Range;
 
 /// One PCI function as a host sees it out of reset.
@@ -31,6 +34,9 @@ pub trait Wire {
 
 /// Where the host puts BAR0.
 pub const BAR0: u64 = 0x8000_0000;
+/// Where the host puts the VFs' BARs: VF n's at `n - 1` times BAR0's size
+/// past it.
+pub const VF_BAR0: u64 = 0x9000_0000;
 /// The host's RAM, and the first address past it.
 pub const HOST: u64 = 0x1000_0000;
 pub const HOST_SIZE: u64 = 4 << 20;
@@ -59,6 +65,15 @@ pub fn enable_bar0<F: Function>(f: &mut F) {
 pub fn enable_master<F: Function>(f: &mut F) {
     enable_bar0(f);
     f.cfg_write(COMMAND, 0x3, CMD_MEM | CMD_BUS_MASTER);
+}
+
+/// Enables `n` VFs with memory on; returns the SR-IOV capability.
+pub fn enable_vfs<F: Function>(f: &mut F, n: u16) -> u16 {
+    let cap = find_ext_cap(|reg| f.cfg_read(reg), EXT_CAP_SRIOV).expect("an SR-IOV capability");
+    f.cfg_write(cap + sriov::VF_BAR0, 0xf, VF_BAR0 as u32);
+    f.cfg_write(cap + sriov::NUM_VFS, 0x3, n.into());
+    f.cfg_write(cap + sriov::CTRL, 0x1, sriov::VF_ENABLE | sriov::VF_MEM);
+    cap
 }
 
 /// A function's MSI-X capability, and its table and Pending Bit Array,

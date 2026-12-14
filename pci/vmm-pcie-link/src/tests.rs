@@ -19,8 +19,20 @@ const fn function(n: u8) -> Cfg {
     }
 }
 
-/// A device that completes each non-posted request, a read with `DATA`,
-/// and passes on every request it gets.
+/// What the device's configuration space holds at `reg`: an SR-IOV
+/// capability with 2 VFs enabled, and `DATA` everywhere else.
+const fn cfg_value(reg: u16) -> u32 {
+    match reg {
+        0x100 => 0x0001_0010,
+        0x108 => sriov::VF_ENABLE,
+        0x10c | 0x110 => 0x0002_0002,
+        0x114 => 0x0001_0001,
+        _ => DATA,
+    }
+}
+
+/// A device that completes each non-posted request, a read with `DATA` or
+/// what `cfg_value` gives, and passes on every request it gets.
 fn device() -> (Addr, Receiver<Request>) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -38,7 +50,8 @@ fn device() -> (Addr, Receiver<Request>) {
             };
             let (req, requester, tag) = Request::decode(&tlp).unwrap();
             let data = match req {
-                Request::CfgRd { .. } | Request::MemRd { .. } => Some(DATA),
+                Request::CfgRd { reg, .. } => Some(cfg_value(reg)),
+                Request::MemRd { .. } => Some(DATA),
                 Request::CfgWr { .. } => None,
                 Request::MemWr { addr, .. } => {
                     if addr == KICK {
@@ -163,4 +176,24 @@ fn device_writes_reach_memory_and_interrupt() {
     assert_eq!(*msis.lock().unwrap(), [(*MSI.start(), 7)]);
     assert_eq!(ram.read_obj::<u32>(GuestAddress(DMA)).unwrap(), DATA);
     d.reset();
+}
+
+#[test]
+fn enabled_vfs_are_requesters_of_their_own() {
+    let (mut d, _sent, _) = connect(&ram());
+    let functions = |d: &TlpDevice| {
+        let mut out = Vec::new();
+        d.requesters(EP, &mut out);
+        out.iter().map(|(at, _)| at.devfn).collect::<Vec<_>>()
+    };
+    assert_eq!(functions(&d), [0]);
+    let pf = function(0);
+    let ctrl = 0x100 + sriov::CTRL;
+    assert!(d.cfg(pf, ctrl, Access::Write(&sriov::VF_ENABLE.to_le_bytes())));
+    assert_eq!(functions(&d), [0, 1, 2]);
+    let mut out = Vec::new();
+    d.requesters(EP, &mut out);
+    assert!(!Arc::ptr_eq(&out[1].1, &out[2].1), "VFs translate apart");
+    d.reset();
+    assert_eq!(functions(&d), [0], "reset disables the VFs");
 }

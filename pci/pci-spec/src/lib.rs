@@ -93,6 +93,7 @@ pub mod acs {
 
 /// The SR-IOV Extended Capability.
 pub mod sriov {
+    pub const CAPS: u16 = 0x04;
     pub const CTRL: u16 = 0x08;
     pub const VFS: u16 = 0x0c;
     pub const NUM_VFS: u16 = 0x10;
@@ -130,6 +131,29 @@ pub fn caps<F: FnMut(u16) -> u32>(mut read: F) -> impl Iterator<Item = (u8, u16)
 
 pub fn find_cap<F: FnMut(u16) -> u32>(read: F, id: u8) -> Option<u16> {
     caps(read).find(|&(cap, _)| cap == id).map(|(_, at)| at)
+}
+
+/// The extended capabilities of a PCI Express function, as (id, offset).
+pub fn ext_caps<F: FnMut(u16) -> u32>(mut read: F) -> impl Iterator<Item = (u16, u16)> {
+    let mut ptr = EXT_CAPS;
+    // The list is in the 960 DWs after the first; anything longer loops.
+    std::iter::from_fn(move || {
+        if ptr < EXT_CAPS {
+            return None;
+        }
+        let at = ptr;
+        let head = read(at);
+        if head == 0 || head == !0 {
+            return None;
+        }
+        ptr = (head >> 20) as u16 & 0xffc;
+        Some((head as u16, at))
+    })
+    .take(960)
+}
+
+pub fn find_ext_cap<F: FnMut(u16) -> u32>(read: F, id: u16) -> Option<u16> {
+    ext_caps(read).find(|&(cap, _)| cap == id).map(|(_, at)| at)
 }
 
 /// A function's address: bus, then device and function as one byte, which

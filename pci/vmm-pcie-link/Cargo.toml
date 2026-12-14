@@ -7,13 +7,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
+pci-spec.workspace = true
 pcie-link.workspace = true
 vm-memory.workspace = true
 vmm-api.workspace = true
 vmm-pci.workspace = true
-
-[dev-dependencies]
-pci-spec.workspace = true
 
 [lints]
 workspace = true
