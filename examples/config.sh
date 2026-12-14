@@ -1,5 +1,5 @@
 #!/bin/sh
-# The VM in vm.json, the form `vmm-remote info` prints a running VM in.
+# The VM in vm.json, the form `omega-remote info` prints a running VM in.
 cd "$(dirname "$0")/.."
 PATH=$PWD/target/release:$PATH
 trap 'kill $(jobs -p) 2>/dev/null' EXIT

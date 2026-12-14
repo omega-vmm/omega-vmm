@@ -136,11 +136,11 @@ fn fabric() -> Result<u8> {
             break;
         }
         for command in commands {
-            let status = Command::new(release("vmm-remote"))
+            let status = Command::new(release("omega-remote"))
                 .args(["--api-socket", api])
                 .args(command.split(' '))
                 .status()?;
-            ensure!(status.success(), "vmm-remote {command}");
+            ensure!(status.success(), "omega-remote {command}");
         }
     }
     vm.wait()

@@ -1,6 +1,6 @@
 //! A KVM VMM that boots Linux on a PCI Express hierarchy of vfio-user
 //! devices, optionally behind a virtio-iommu; `omega-vmm --help` and
-//! `vmm-remote --help` say how to use it.
+//! `omega-remote --help` say how to use it.
 
 mod acpi;
 mod api;

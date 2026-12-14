@@ -11,7 +11,7 @@ use vmm_api::config::{
 /// and the VMM's own virtio-net and virtio-blk.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
-/// vmm-remote can plug a device into or unplug one from.
+/// omega-remote can plug a device into or unplug one from.
 ///
 ///   omega-vmm --kernel bzImage --initramfs root.cpio \
 ///       --root-port id=rp0 --root-port id=rp1 \
@@ -20,14 +20,14 @@ use vmm_api::config::{
 ///       --net tap=tap0,bus=sw0.1 --disk path=disk.img \
 ///       --api-socket vmm.sock
 ///
-///   vmm-remote --api-socket vmm.sock plug sw0.1 --vfio-user socket=hot.sock
+///   omega-remote --api-socket vmm.sock plug sw0.1 --vfio-user socket=hot.sock
 ///
 /// In a terminal, Ctrl-A x quits. omega-vmm exits 0 when the guest powers off,
 /// 1 when it resets, or with the byte the guest writes to I/O port 0x604.
 #[derive(Parser, Debug)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// The VM as JSON, as `vmm-remote info` gives it, instead of the
+    /// The VM as JSON, as `omega-remote info` gives it, instead of the
     /// flags that describe it.
     #[arg(
         long,
@@ -54,7 +54,7 @@ struct Args {
     /// The virtio console: stdin and stdout, a file it writes to, or none.
     #[arg(long, value_name = "tty|file=PATH|off", default_value = "tty")]
     console: ConsoleTo,
-    /// Serve the REST API here, for vmm-remote.
+    /// Serve the REST API here, for omega-remote.
     #[arg(long, value_name = "PATH")]
     api_socket: Option<PathBuf>,
 }
