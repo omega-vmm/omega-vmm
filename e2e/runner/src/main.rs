@@ -62,7 +62,7 @@ fn main() -> ExitCode {
 fn guest_test(chip: &str) -> Result<&'static str> {
     Ok(match chip {
         "accel0" => "accel",
-        "nvme0" => "nvme --model 'omega nvme0' --serial 0001 --sectors 2048",
+        "nvme0" => "nvme --model 'omega nvme0' --serial 0001 --sectors 2048 --vfs 2",
         "virtio_blk0" => "virtio-blk --serial 0001 --sectors 2048",
         "virtio_net0" => "virtio-net",
         _ => bail!("no guest test for {chip}"),

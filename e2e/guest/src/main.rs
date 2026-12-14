@@ -37,6 +37,9 @@ enum Test {
     Nvme {
         #[arg(long)]
         model: String,
+        /// Secondary controllers to bring online, one per VF.
+        #[arg(long, default_value_t = 0)]
+        vfs: u16,
         #[command(flatten)]
         disk: Disk,
     },
@@ -59,7 +62,7 @@ enum Test {
 fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Accel => accel::run(),
-        Test::Nvme { model, disk } => nvme::run(&model, &disk),
+        Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Fabric => fabric::run(),
