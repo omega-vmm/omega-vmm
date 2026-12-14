@@ -10,7 +10,7 @@ trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$run"' EXIT
 for f in pf vf0 vf1; do
     vfio-user-accel0 --socket "$run/$f.sock" 2>"build/accel0-$f.log" &
 done
-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
+omega-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
     --root-port id=rp0 \
     --switch id=sw0,bus=rp0,ports=2 \
     --vfio-user socket="$run/pf.sock",bus=sw0.0,vfs="$run/vf0.sock:$run/vf1.sock"

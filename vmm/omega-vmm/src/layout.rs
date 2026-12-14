@@ -34,7 +34,7 @@ pub(crate) const SLEEP_STATUS: u16 = 0x601;
 pub(crate) const RESET: u16 = 0x602;
 pub(crate) const RESET_VALUE: u8 = 1;
 pub(crate) const S5: u8 = 5;
-/// A byte written here stops the VM, and vmm exits with it as its status.
+/// A byte written here stops the VM, and omega-vmm exits with it as its status.
 pub(crate) const EXIT: u16 = 0x604;
 
 /// RAM below the 32-bit MMIO hole, and above 4 GiB.

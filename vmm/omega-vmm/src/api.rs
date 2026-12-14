@@ -1,7 +1,7 @@
 //! The REST API on `--api-socket`: the VM's configuration, and its hot-plug
 //! ports, each of which takes a device by PUT and gives it up by DELETE.
 //!
-//!   GET    /v1/vm                  the VM, as `vmm --config` takes it
+//!   GET    /v1/vm                  the VM, as `omega-vmm --config` takes it
 //!   GET    /v1/ports               every port, in tree order
 //!   GET    /v1/ports/{id}          one port
 //!   GET    /v1/ports/{id}/device   what is in it

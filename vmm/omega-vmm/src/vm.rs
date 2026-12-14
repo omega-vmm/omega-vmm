@@ -22,7 +22,7 @@ pub(crate) enum Exit {
 }
 
 impl Exit {
-    /// What vmm exits with: a reset is a failure, since vmm does not reboot.
+    /// What omega-vmm exits with: a reset is a failure, since omega-vmm does not reboot.
     pub(crate) const fn status(self) -> u8 {
         match self {
             Self::PowerOff => 0,

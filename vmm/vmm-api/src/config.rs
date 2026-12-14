@@ -1,4 +1,4 @@
-//! The VM as JSON, which `vmm --config` reads and `GET /v1/vm` gives, and
+//! The VM as JSON, which `omega-vmm --config` reads and `GET /v1/vm` gives, and
 //! the device flags that describe the same tree.
 
 use anyhow::{Context, Result, bail, ensure};

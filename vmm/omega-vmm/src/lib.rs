@@ -1,5 +1,5 @@
 //! A KVM VMM that boots Linux on a PCI Express hierarchy of vfio-user
-//! devices, optionally behind a virtio-iommu; `vmm --help` and
+//! devices, optionally behind a virtio-iommu; `omega-vmm --help` and
 //! `vmm-remote --help` say how to use it.
 
 mod acpi;
@@ -52,7 +52,7 @@ pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Resul
     }
     let exit = exit?;
     match exit {
-        vm::Exit::Reset => warn!("the guest reset; vmm does not reboot"),
+        vm::Exit::Reset => warn!("the guest reset; omega-vmm does not reboot"),
         vm::Exit::PowerOff | vm::Exit::Status(_) => info!("guest stopped: {exit:?}"),
     }
     Ok(exit.status())

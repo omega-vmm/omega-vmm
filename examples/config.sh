@@ -5,4 +5,4 @@ PATH=$PWD/target/release:$PATH
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
 vfio-user-accel0 --socket /tmp/omega-accel0.sock 2>build/accel0.log &
-vmm --config examples/vm.json
+omega-vmm --config examples/vm.json

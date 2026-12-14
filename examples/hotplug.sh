@@ -11,6 +11,6 @@ PATH=$PWD/target/release:$PATH
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
 vfio-user-accel0 --socket /tmp/omega-hot.sock 2>build/accel0-hot.log &
-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
+omega-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
     --api-socket /tmp/omega-vmm.sock \
     --root-port id=rp0 --root-port id=rp1

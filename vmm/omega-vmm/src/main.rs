@@ -13,7 +13,7 @@ use vmm_api::config::{
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// vmm-remote can plug a device into or unplug one from.
 ///
-///   vmm --kernel bzImage --initramfs root.cpio \
+///   omega-vmm --kernel bzImage --initramfs root.cpio \
 ///       --root-port id=rp0 --root-port id=rp1 \
 ///       --switch id=sw0,bus=rp0,ports=2 \
 ///       --vfio-user socket=pf.sock,bus=sw0.0,vfs=vf0.sock:vf1.sock \
@@ -22,7 +22,7 @@ use vmm_api::config::{
 ///
 ///   vmm-remote --api-socket vmm.sock plug sw0.1 --vfio-user socket=hot.sock
 ///
-/// In a terminal, Ctrl-A x quits. vmm exits 0 when the guest powers off,
+/// In a terminal, Ctrl-A x quits. omega-vmm exits 0 when the guest powers off,
 /// 1 when it resets, or with the byte the guest writes to I/O port 0x604.
 #[derive(Parser, Debug)]
 #[command(verbatim_doc_comment)]

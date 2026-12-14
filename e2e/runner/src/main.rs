@@ -229,7 +229,7 @@ impl Run {
     /// echoed and kept in console.log.
     fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
         let build = Path::new(TOP).join("build");
-        let mut child = Command::new(release("vmm"))
+        let mut child = Command::new(release("omega-vmm"))
             .arg("--kernel")
             .arg(build.join("vmlinuz"))
             .arg("--initramfs")
@@ -240,7 +240,7 @@ impl Run {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
-            .context("vmm")?;
+            .context("omega-vmm")?;
         let stdout = child.stdout.take().context("vmm's output")?;
         let mut console = File::create(self.out.join("console.log"))?;
         let (lines, rx) = mpsc::channel();

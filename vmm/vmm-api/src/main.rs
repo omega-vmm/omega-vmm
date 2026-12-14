@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use vmm_api::config::{Devices, State, Status};
 use vmm_api::request;
 
-/// Control a running vmm through its REST API (vmm --api-socket), which
+/// Control a running omega-vmm through its REST API (omega-vmm --api-socket), which
 /// `curl --unix-socket` reaches too.
 #[derive(Parser, Debug)]
 struct Args {
@@ -18,7 +18,7 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Print the VM as JSON, which vmm --config takes.
+    /// Print the VM as JSON, which omega-vmm --config takes.
     Info,
     /// List the hot-plug ports.
     Ports,
