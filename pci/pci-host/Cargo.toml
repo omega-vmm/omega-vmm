@@ -1,0 +1,11 @@
+[package]
+name = "pcie-host"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pcie-spec.workspace = true
+
+[lints]
+workspace = true

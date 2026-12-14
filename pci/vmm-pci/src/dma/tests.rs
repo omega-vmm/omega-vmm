@@ -1,0 +1,161 @@
+use super::*;
+use crate::dma::ram;
+use std::sync::Arc;
+use vm_memory::{Bytes, GuestMemory};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Map {
+        iova: u64,
+        len: u64,
+        offset: u64,
+        perm: Permissions,
+    },
+    Unmap {
+        iova: u64,
+        len: u64,
+    },
+}
+
+#[derive(Debug, Default, Clone)]
+struct Recorder(Arc<Mutex<Vec<Op>>>);
+
+impl Recorder {
+    fn take(&self) -> Vec<Op> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Mapper for Recorder {
+    fn map(&mut self, m: &Mapping, _file: &File, offset: u64) -> io::Result<()> {
+        let (iova, len, perm) = (m.iova, m.len, m.perm);
+        self.0.lock().unwrap().push(Op::Map {
+            iova,
+            len,
+            offset,
+            perm,
+        });
+        Ok(())
+    }
+
+    fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
+        self.0.lock().unwrap().push(Op::Unmap { iova, len });
+        Ok(())
+    }
+}
+
+const LOW: u64 = 0x10000;
+const HIGH: u64 = 0x10_0000;
+
+/// RAM at 0 and `HIGH`, `LOW` bytes each, as one function's DMA sees it.
+fn setup() -> (Memory, Recorder) {
+    let ram = ram(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
+    let rec = Recorder::default();
+    let r = Requester::new(ram.clone(), Some(Box::new(rec.clone())));
+    (IommuMemory::new(ram, r, true, ()), rec)
+}
+
+fn map(iova: u64, len: u64, gpa: u64, perm: Permissions) -> Mapping {
+    Mapping {
+        iova,
+        len,
+        gpa,
+        perm,
+    }
+}
+
+#[test]
+fn a_function_reaches_all_ram_at_first() {
+    let (mem, rec) = setup();
+    let rw = Permissions::ReadWrite;
+    let identity = |iova, offset| Op::Map {
+        iova,
+        len: LOW,
+        offset,
+        perm: rw,
+    };
+    assert_eq!(rec.take(), [identity(0, 0), identity(HIGH, LOW)]);
+    mem.write_obj(7_u32, GuestAddress(HIGH + 8)).unwrap();
+    let phys = mem.physical_memory().is_none();
+    assert!(phys, "through the IOMMU");
+    assert_eq!(
+        mem.get_backend()
+            .read_obj::<u32>(GuestAddress(HIGH + 8))
+            .unwrap(),
+        7
+    );
+}
+
+#[test]
+fn mappings_replace_the_identity() {
+    let (mem, rec) = setup();
+    rec.take();
+    let r = mem.iommu();
+    mem.get_backend()
+        .write_obj(9_u32, GuestAddress(HIGH + 0x2000))
+        .unwrap();
+    r.set([map(0x4000_0000, 0x1000, HIGH + 0x2000, Permissions::Read)]);
+    assert_eq!(
+        rec.take(),
+        [
+            Op::Unmap { iova: 0, len: LOW },
+            Op::Unmap {
+                iova: HIGH,
+                len: LOW
+            },
+            Op::Map {
+                iova: 0x4000_0000,
+                len: 0x1000,
+                offset: LOW + 0x2000,
+                perm: Permissions::Read
+            },
+        ]
+    );
+    let at = GuestAddress(0x4000_0000);
+    assert_eq!(mem.read_obj::<u32>(at).unwrap(), 9);
+    assert!(mem.write_obj(1_u32, at).is_err(), "read only");
+    assert!(mem.read_obj::<u32>(GuestAddress(HIGH)).is_err(), "unmapped");
+    assert!(
+        mem.read_obj::<u64>(GuestAddress(0x4000_0ffc)).is_err(),
+        "runs past the mapping"
+    );
+
+    r.unmap(0x4000_0000);
+    assert_eq!(
+        rec.take(),
+        [Op::Unmap {
+            iova: 0x4000_0000,
+            len: 0x1000
+        }]
+    );
+    assert!(mem.read_obj::<u32>(at).is_err());
+    r.bypass();
+    assert_eq!(rec.take().len(), 2);
+    r.bypass();
+    assert_eq!(rec.take(), [], "nothing changed");
+}
+
+#[test]
+fn only_ram_reaches_the_device() {
+    let (mem, rec) = setup();
+    rec.take();
+    let r = mem.iommu();
+    r.set([
+        map(0, 0x1000, 0xfe00_0000, Permissions::ReadWrite),
+        map(0x1000, 0x1000, LOW - 0x800, Permissions::ReadWrite),
+        map(0x2000, 0x1000, 0, Permissions::No),
+    ]);
+    assert_eq!(
+        rec.take(),
+        [
+            Op::Unmap { iova: 0, len: LOW },
+            Op::Unmap {
+                iova: HIGH,
+                len: LOW
+            },
+        ],
+        "and maps none: not RAM, not all RAM, no access"
+    );
+    assert!(mem.read_obj::<u8>(GuestAddress(0)).is_err());
+    assert!(mem.read_obj::<u8>(GuestAddress(0x2000)).is_err());
+}

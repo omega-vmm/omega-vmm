@@ -1,14 +1,17 @@
 //! What virtio 1.4 asks of a device's split virtqueues (2.6, 2.7), shown
 //! with each device's nop request.
 
-use crate::transport::{ACK_DRIVER, Virtio};
-use crate::{Buf, Driver, Function, NOWHERE, PAGE, need_event};
-use pcie_spec::virtio::ISR_CONFIG;
-use virtio_bindings::virtio_config::{VIRTIO_CONFIG_S_NEEDS_RESET, VIRTIO_F_VERSION_1};
+use crate::Virtio;
+use crate::driver::ACK_DRIVER;
+use crate::{Buf, Driver};
+use pcie_host::{Function, NOWHERE, PAGE};
+use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC, VRING_AVAIL_F_NO_INTERRUPT,
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VRING_USED_F_NO_NOTIFY,
 };
+use virtio_spec::ring::need_event;
+use virtio_spec::transport::ISR_CONFIG;
 
 const fn bit(feature: u32) -> u64 {
     1 << feature
@@ -18,7 +21,7 @@ const fn bit(feature: u32) -> u64 {
 fn refuses<F: Function>(dev: &Virtio<F>, feature: u32) {
     let mut d = dev.driver();
     d.set_status(ACK_DRIVER);
-    assert!(!d.negotiate(bit(VIRTIO_F_VERSION_1) | bit(feature)));
+    assert!(!d.negotiate(dev.insisted() | bit(feature)));
 }
 
 /// The nop's buffers in pieces of at most `n` bytes, with an empty
@@ -358,5 +361,6 @@ macro_rules! virtio_conformance {
     ($virtio:expr) => {
         $crate::virtio_transport_tests!($virtio);
         $crate::virtio_ring_tests!($virtio);
+        $crate::virtio_platform_tests!($virtio);
     };
 }

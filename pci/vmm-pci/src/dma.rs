@@ -1,0 +1,201 @@
+//! What each function reaches by DMA: all of guest RAM, until an IOMMU
+//! attaches the function to a domain and it reaches that domain's mappings.
+
+use anyhow::{Context, Result};
+use log::warn;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::ops::Range;
+use std::os::fd::FromRawFd;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use vm_memory::iommu::{self, IotlbIterator, IovaRange};
+use vm_memory::{
+    FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, IommuMemory,
+    Iotlb, Permissions,
+};
+
+/// Guest memory at the addresses one function's DMA uses.
+pub type Memory = IommuMemory<GuestMemoryMmap, Requester>;
+
+/// For a device the VMM implements, which does its DMA itself.
+pub fn memory(ram: &GuestMemoryMmap) -> Memory {
+    IommuMemory::new(ram.clone(), Requester::new(ram.clone(), None), true, ())
+}
+
+/// Device addresses `iova..iova + len` at guest physical `gpa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub iova: u64,
+    pub len: u64,
+    pub gpa: u64,
+    pub perm: Permissions,
+}
+
+/// Where a device that does its own DMA, such as a vfio-user server, hears
+/// of mappings: as offsets into the file behind guest RAM.
+pub trait Mapper: Send + fmt::Debug {
+    fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()>;
+    fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
+}
+
+/// A function as a bus master.
+#[derive(Debug)]
+pub struct Requester {
+    ram: GuestMemoryMmap,
+    iotlb: RwLock<Iotlb>,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    mappings: BTreeMap<u64, Mapping>,
+    mapper: Option<Box<dyn Mapper>>,
+}
+
+impl Requester {
+    pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> Self {
+        let r = Self {
+            ram,
+            iotlb: RwLock::default(),
+            state: Mutex::new(State {
+                mappings: BTreeMap::new(),
+                mapper,
+            }),
+        };
+        r.bypass();
+        r
+    }
+
+    /// Reaches guest RAM at its own addresses.
+    pub fn bypass(&self) {
+        let identity = self.ram.iter().map(|r| Mapping {
+            iova: r.start_addr().0,
+            len: r.len(),
+            gpa: r.start_addr().0,
+            perm: Permissions::ReadWrite,
+        });
+        self.set(identity);
+    }
+
+    /// Replaces every mapping with `mappings`.
+    pub fn set<I: IntoIterator<Item = Mapping>>(&self, mappings: I) {
+        let mappings: Vec<Mapping> = mappings.into_iter().collect();
+        let mut s = self.state.lock().unwrap();
+        if s.mappings.values().eq(&mappings) {
+            return;
+        }
+        for m in std::mem::take(&mut s.mappings).into_values() {
+            self.remove(&mut s, &m);
+        }
+        for m in mappings {
+            self.add(&mut s, m);
+        }
+    }
+
+    pub fn map(&self, m: Mapping) {
+        let mut s = self.state.lock().unwrap();
+        self.add(&mut s, m);
+    }
+
+    /// Removes the mapping that starts at `iova`.
+    pub fn unmap(&self, iova: u64) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(m) = s.mappings.remove(&iova) {
+            self.remove(&mut s, &m);
+        }
+    }
+
+    fn add(&self, s: &mut State, m: Mapping) {
+        let mut iotlb = self.iotlb.write().unwrap();
+        // Only the length overflows, and IOVAs end within 64 bits.
+        drop(iotlb.set_mapping(
+            GuestAddress(m.iova),
+            GuestAddress(m.gpa),
+            m.len as usize,
+            m.perm,
+        ));
+        drop(iotlb);
+        if let Some(mapper) = &mut s.mapper
+            && m.perm != Permissions::No
+        {
+            match self.backing(&m) {
+                Some((file, offset)) => {
+                    if let Err(e) = mapper.map(&m, file, offset) {
+                        warn!("DMA map {m:x?}: {e}");
+                    }
+                }
+                None => warn!("DMA map {m:x?}: not guest RAM"),
+            }
+        }
+        s.mappings.insert(m.iova, m);
+    }
+
+    fn remove(&self, s: &mut State, m: &Mapping) {
+        let range = GuestAddress(m.iova);
+        self.iotlb
+            .write()
+            .unwrap()
+            .invalidate_mapping(range, m.len as usize);
+        if let Some(mapper) = &mut s.mapper
+            && m.perm != Permissions::No
+            && self.backing(m).is_some()
+            && let Err(e) = mapper.unmap(m.iova, m.len)
+        {
+            warn!("DMA unmap {m:x?}: {e}");
+        }
+    }
+
+    /// The file and offset behind the guest RAM `m` maps, if it is RAM.
+    fn backing(&self, m: &Mapping) -> Option<(&File, u64)> {
+        let r = self.ram.find_region(GuestAddress(m.gpa))?;
+        let at = m.gpa - r.start_addr().0;
+        let f = r.file_offset()?;
+        (at + m.len <= r.len()).then(|| (f.file(), f.start() + at))
+    }
+}
+
+impl vm_memory::Iommu for Requester {
+    type IotlbGuard<'a> = RwLockReadGuard<'a, Iotlb>;
+
+    fn translate(
+        &self,
+        iova: GuestAddress,
+        length: usize,
+        access: Permissions,
+    ) -> Result<IotlbIterator<Self::IotlbGuard<'_>>, iommu::Error> {
+        Iotlb::lookup(self.iotlb.read().unwrap(), iova, length, access).map_err(|_| {
+            iommu::Error::CannotResolve {
+                iova_range: IovaRange { base: iova, length },
+                reason: format!("not mapped for {access:?}"),
+            }
+        })
+    }
+}
+
+/// Guest RAM at `ranges`, all in one memfd, so vfio-user devices can map
+/// it for DMA.
+pub fn ram(ranges: &[Range<u64>]) -> Result<GuestMemoryMmap> {
+    // SAFETY: memfd_create takes a NUL-terminated name and returns a new fd
+    // or -1.
+    let fd = unsafe { libc::memfd_create(c"guest-ram".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("memfd_create");
+    }
+    // SAFETY: fd is a new descriptor that nothing else owns.
+    let file = Arc::new(unsafe { File::from_raw_fd(fd) });
+    let mut offset = 0;
+    let mut regions = Vec::new();
+    for r in ranges {
+        let len = r.end - r.start;
+        let at = FileOffset::from_arc(Arc::clone(&file), offset);
+        regions.push((GuestAddress(r.start), len as usize, Some(at)));
+        offset += len;
+    }
+    file.set_len(offset)?;
+    Ok(GuestMemoryMmap::from_ranges_with_files(&regions)?)
+}
+
+#[cfg(test)]
+mod tests;

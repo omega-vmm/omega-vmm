@@ -1,107 +1,22 @@
 //! What virtio 1.4 asks of every device on the PCI transport (4.1) and of
 //! every device's status, features, configuration and reset (2.1-2.5).
 
-use crate::features::{self, TRANSPORT, bit, closed, closure};
-use crate::{BAR0, Buf, Cap, Driver, Function, PAGE, virtio_caps};
-use pcie_spec::virtio::common::{
-    CONFIG_GENERATION, CONFIG_MSIX_VECTOR, DEVICE_FEATURE, DEVICE_FEATURE_SELECT, DEVICE_STATUS,
-    DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
-    QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
-};
-use pcie_spec::virtio::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR};
+use super::{LIVE, NONE, Virtio};
+use crate::Driver;
+use crate::driver::ACK_DRIVER;
+use pcie_host::{BAR0, Function, PAGE, iova};
 use pcie_spec::{EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET, VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
 };
-
-/// A device under test.
-#[derive(Debug)]
-pub struct Virtio<F> {
-    pub new: fn() -> F,
-    /// `VIRTIO_ID_*`.
-    pub id: u16,
-    /// Those the device offers.
-    pub features: u64,
-    /// Each queue's largest size.
-    pub sizes: &'static [u16],
-    pub nop_queue: u16,
-    /// A request with no effect: its buffers and used length.
-    pub nop: fn(&mut Driver<F>) -> (Vec<Buf>, u32),
-    /// Clears away what nops leave outside the function, frames sent say.
-    pub drain: fn(&mut F),
-}
-
-pub const ACK_DRIVER: u32 = VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
-const LIVE: u32 = ACK_DRIVER | VIRTIO_CONFIG_S_FEATURES_OK | VIRTIO_CONFIG_S_DRIVER_OK;
-/// No MSI-X messages.
-pub const NONE: [u32; 0] = [];
-
-impl<F: Function> Virtio<F> {
-    pub const fn queues(&self) -> u16 {
-        self.sizes.len() as u16
-    }
-
-    /// The nop queue's largest size.
-    pub const fn qsize(&self) -> u16 {
-        self.sizes[self.nop_queue as usize]
-    }
-
-    /// Not started.
-    pub fn driver(&self) -> Driver<F> {
-        Driver::new((self.new)())
-    }
-
-    /// Started with every feature offered, the nop queue `size` long.
-    pub fn ready(&self, size: u16) -> Driver<F> {
-        self.ready_with(self.features, size)
-    }
-
-    pub fn ready_with(&self, features: u64, size: u16) -> Driver<F> {
-        let mut d = self.driver();
-        d.vqs[usize::from(self.nop_queue)] = d.ring(size);
-        d.start(features);
-        d
-    }
-
-    pub const fn offers(&self, feature: u32) -> bool {
-        self.features & bit(feature) != 0
-    }
-
-    /// How many nops queue `q` holds at once.
-    pub fn nops_per_ring(&self, d: &mut Driver<F>) -> u16 {
-        let size = d.vqs[usize::from(self.nop_queue)].size;
-        size / (self.nop)(d).0.len() as u16
-    }
-
-    pub fn add_nop(&self, d: &mut Driver<F>) -> (u16, u32) {
-        let (bufs, len) = (self.nop)(d);
-        (d.add(self.nop_queue, &bufs), len)
-    }
-
-    pub fn assert_nop(&self, d: &mut Driver<F>) {
-        let (bufs, len) = (self.nop)(d);
-        assert_eq!(d.run(self.nop_queue, &bufs), len, "used length");
-    }
-
-    /// Up to the point of `DRIVER_OK`, with every feature and the nop
-    /// queue alone set up.
-    fn up_to_driver_ok(&self, d: &mut Driver<F>) {
-        d.set_status(ACK_DRIVER);
-        assert!(d.negotiate(self.features));
-        d.features = self.features;
-        d.set_common(CONFIG_MSIX_VECTOR, 0);
-        d.set_queue(self.nop_queue, u32::from(self.nop_queue) + 1);
-    }
-
-    /// Sets `DEVICE_NEEDS_RESET` (2.1.2): a head index past the queue.
-    fn break_ring(&self, d: &mut Driver<F>) {
-        let q = self.nop_queue;
-        let size = d.vqs[usize::from(q)].size;
-        d.publish(q, size);
-        d.kick(q);
-    }
-}
+use virtio_spec::features::{self, TRANSPORT, bit, closed, closure};
+use virtio_spec::transport::common::{
+    CONFIG_GENERATION, CONFIG_MSIX_VECTOR, DEVICE_FEATURE, DEVICE_FEATURE_SELECT, DEVICE_STATUS,
+    DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
+    QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
+};
+use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, first};
 
 /// The size of the memory BAR at `bar`, 0 if none.
 fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
@@ -129,11 +44,6 @@ fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
     (!(high | mask)).wrapping_add(1)
 }
 
-/// The first of each type, as a driver takes them (4.1.4.1).
-fn first(caps: &[Cap], cfg_type: u8) -> Option<Cap> {
-    caps.iter().copied().find(|c| c.cfg_type == cfg_type)
-}
-
 /// 4.1.2.1: vendor 0x1AF4, device 0x1040 plus the device ID; and as it
 /// recommends for a device with no transitional ID, revision 1 or more and
 /// subsystem ID 0x40 or more.
@@ -154,15 +64,15 @@ pub fn pci_identity<F: Function>(dev: &Virtio<F>) {
 /// (4.1.4.3.1, 4.1.4.4.1, 4.1.4.6.1).
 pub fn structure_capabilities<F: Function>(dev: &Virtio<F>) {
     let mut f = (dev.new)();
-    let caps = virtio_caps(&mut f);
+    let caps = transport::caps(|reg| f.cfg_read(reg));
     for cap in &caps {
         let need = match cap.cfg_type {
-            virtio::NOTIFY_CFG => virtio::NOTIFY_CAP_LEN,
-            virtio::PCI_CFG => virtio::PCI_CAP_LEN,
-            _ => virtio::CAP_LEN,
+            transport::NOTIFY_CFG => transport::NOTIFY_CAP_LEN,
+            transport::PCI_CFG => transport::PCI_CAP_LEN,
+            _ => transport::CAP_LEN,
         };
         assert!(u16::from(cap.cap_len) >= need, "cap_len of {cap:?}");
-        let mapped = (virtio::COMMON_CFG..=virtio::DEVICE_CFG).contains(&cap.cfg_type);
+        let mapped = (transport::COMMON_CFG..=transport::DEVICE_CFG).contains(&cap.cfg_type);
         if mapped {
             assert!(cap.bar <= 5, "BAR of {cap:?}");
             let size = bar_size(&mut f, cap.bar);
@@ -171,27 +81,27 @@ pub fn structure_capabilities<F: Function>(dev: &Virtio<F>) {
         }
     }
     for t in [
-        virtio::COMMON_CFG,
-        virtio::NOTIFY_CFG,
-        virtio::ISR_CFG,
-        virtio::PCI_CFG,
+        transport::COMMON_CFG,
+        transport::NOTIFY_CFG,
+        transport::ISR_CFG,
+        transport::PCI_CFG,
     ] {
         assert!(first(&caps, t).is_some(), "a capability of cfg_type {t}");
     }
 
-    let common = first(&caps, virtio::COMMON_CFG).unwrap();
+    let common = first(&caps, transport::COMMON_CFG).unwrap();
     assert_eq!(common.offset % 4, 0, "common configuration aligned");
     assert!(
         u64::from(common.length) >= LEN,
         "common configuration length"
     );
-    let isr = first(&caps, virtio::ISR_CFG).unwrap();
+    let isr = first(&caps, transport::ISR_CFG).unwrap();
     assert!(isr.length >= 1, "ISR status length");
-    if let Some(device) = first(&caps, virtio::DEVICE_CFG) {
+    if let Some(device) = first(&caps, transport::DEVICE_CFG) {
         assert_eq!(device.offset % 4, 0, "device configuration aligned");
     }
 
-    let notify = first(&caps, virtio::NOTIFY_CFG).unwrap();
+    let notify = first(&caps, transport::NOTIFY_CFG).unwrap();
     assert_eq!(notify.offset % 2, 0, "notification structure aligned");
     let m = notify.multiplier;
     assert!(
@@ -372,8 +282,8 @@ fn ext_cap<F: Function>(dev: &mut F, id: u16) -> bool {
     false
 }
 
-/// 2.2.2: the device takes any valid set of the features it offers, again
-/// after a reset.
+/// 2.2.2: the device takes any valid set of the features it offers with
+/// those 6.2 lets it insist on, again after a reset.
 ///
 /// 4.1.4.3.1: `driver_feature` reads back what was written. It refuses a
 /// set with a feature it does not offer, or without `VIRTIO_F_VERSION_1`,
@@ -381,12 +291,12 @@ fn ext_cap<F: Function>(dev: &mut F, id: u16) -> bool {
 pub fn features_ok_for_every_valid_subset<F: Function>(dev: &Virtio<F>) {
     let mut d = dev.driver();
     let t = features::of(dev.id);
-    let version_1 = bit(VIRTIO_F_VERSION_1);
-    let mut sets = vec![dev.features, version_1];
+    let insisted = dev.insisted();
+    let mut sets = vec![dev.features, insisted];
     sets.extend(
         (0..64)
             .filter(|&f| dev.offers(f))
-            .map(|f| closure(f, dev.features, t.needs) | version_1),
+            .map(|f| closure(f, dev.features, t.needs) | insisted),
     );
     for features in sets {
         for _ in 0..2 {
@@ -403,7 +313,10 @@ pub fn features_ok_for_every_valid_subset<F: Function>(dev: &Virtio<F>) {
     }
 
     let unoffered = 1 << (!dev.features).trailing_zeros();
-    for features in [dev.features & !version_1, dev.features | unoffered] {
+    for features in [
+        dev.features & !bit(VIRTIO_F_VERSION_1),
+        dev.features | unoffered,
+    ] {
         d.reset();
         d.set_status(ACK_DRIVER);
         assert!(!d.negotiate(features), "no FEATURES_OK for {features:#x}");
@@ -459,7 +372,7 @@ pub fn device_configuration_is_readable_before_features_ok<F: Function>(dev: &Vi
 /// `NO_VECTOR`, which unmaps it.
 pub fn events_map_to_any_vector<F: Function>(dev: &Virtio<F>) {
     let mut d = dev.driver();
-    let vectors = u64::from(d.vectors);
+    let vectors = u64::from(d.msix.vectors);
     for q in 0..dev.queues() {
         d.set_common(QUEUE_SELECT, u64::from(q));
         for reg in [CONFIG_MSIX_VECTOR, QUEUE_MSIX_VECTOR] {
@@ -481,7 +394,7 @@ pub fn events_map_to_any_vector<F: Function>(dev: &Virtio<F>) {
 pub fn used_buffer_notifications_take_the_queue_vector<F: Function>(dev: &Virtio<F>) {
     let q = dev.nop_queue;
     let mut d = dev.ready(8);
-    for v in 0..d.vectors {
+    for v in 0..d.msix.vectors {
         d.set_vector(q, v as u16);
         dev.assert_nop(&mut d);
         assert_eq!(d.dev.take_msis(), [v], "vector {v}");
@@ -531,7 +444,7 @@ pub fn isr_status_without_msix<F: Function>(dev: &Virtio<F>) {
 /// `NO_VECTOR` (4.1.5.4.1).
 pub fn needs_reset_notifies_the_configuration_vector<F: Function>(dev: &Virtio<F>) {
     let mut d = dev.ready(8);
-    let last = d.vectors - 1;
+    let last = d.msix.vectors - 1;
     d.set_common(CONFIG_MSIX_VECTOR, u64::from(last));
     dev.break_ring(&mut d);
     assert_eq!(d.status(), LIVE | VIRTIO_CONFIG_S_NEEDS_RESET);
@@ -573,9 +486,9 @@ pub fn a_disabled_queue_is_never_used<F: Function>(dev: &Virtio<F>) {
     let vq = d.vqs[usize::from(q)];
     d.set_common(QUEUE_SELECT, u64::from(q));
     d.set_common(QUEUE_MSIX_VECTOR, 0);
-    d.set_common(QUEUE_DESC, vq.desc);
-    d.set_common(QUEUE_DRIVER, vq.avail);
-    d.set_common(QUEUE_DEVICE, vq.used);
+    d.set_common(QUEUE_DESC, iova(vq.desc));
+    d.set_common(QUEUE_DRIVER, iova(vq.avail));
+    d.set_common(QUEUE_DEVICE, iova(vq.used));
     d.set_status(LIVE);
     dev.add_nop(&mut d);
     d.kick(q);

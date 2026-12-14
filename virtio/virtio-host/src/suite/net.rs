@@ -1,166 +1,30 @@
-//! A virtio-net driver over `Driver`, and what virtio 1.4 asks of a network
-//! device (5.1).
+//! What virtio 1.4 asks of a network device (5.1).
 
-use crate::features::bit;
-use crate::transport::ACK_DRIVER;
-use crate::{Buf, Driver, Function, Wire, pattern};
-use std::collections::HashMap;
-use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+use crate::driver::ACK_DRIVER;
+use crate::driver::net::{
+    FLAGS, FRAME_MAX, GSO_TYPE, GUEST_OFFLOADS, HDR_LEN, Net, RX_BUF, RXQ, TXQ,
+};
+use crate::{Buf, Driver};
+use pcie_host::{Function, Wire, pattern};
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_CTRL_VQ,
-    VIRTIO_NET_F_GUEST_ANNOUNCE, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN,
-    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_F_MQ,
-    VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_MTU, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
-    VIRTIO_NET_S_ANNOUNCE, VIRTIO_NET_S_LINK_UP, virtio_net_hdr_v1,
+    VIRTIO_NET_F_GUEST_ANNOUNCE, VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_MTU,
+    VIRTIO_NET_F_STATUS, VIRTIO_NET_OK, VIRTIO_NET_S_ANNOUNCE, VIRTIO_NET_S_LINK_UP,
 };
+use virtio_spec::features::bit;
 
-pub const RXQ: u16 = 0;
-pub const TXQ: u16 = 1;
-/// `struct virtio_net_hdr` without `VIRTIO_NET_F_HASH_REPORT` (5.1.9).
-pub const HDR_LEN: usize = size_of::<virtio_net_hdr_v1>();
 /// What the chip offers.
-pub const FEATURES: u64 = 1 << VIRTIO_F_VERSION_1;
-/// A receive buffer as Linux posts them without mergeable buffers, room
-/// for a VLAN tag past the 1526 bytes 5.1.9.3 asks for.
-pub const RX_BUF: usize = HDR_LEN + 1518;
-/// The largest frame without segmentation offloads (5.1.9.3).
-pub const FRAME_MAX: usize = 1514;
-
-/// Offloads that let the device give the driver frames longer than
-/// `FRAME_MAX` or not checksummed, which `Net` does not take.
-const GUEST_OFFLOADS: u64 = bit(VIRTIO_NET_F_GUEST_CSUM)
-    | bit(VIRTIO_NET_F_GUEST_TSO4)
-    | bit(VIRTIO_NET_F_GUEST_TSO6)
-    | bit(VIRTIO_NET_F_GUEST_ECN)
-    | bit(VIRTIO_NET_F_GUEST_UFO)
-    | bit(54)
-    | bit(55);
+pub const FEATURES: u64 = virtio_spec::platform::CHIP;
 
 /// Offsets in `struct virtio_net_config` (5.1.4).
 const STATUS: u64 = 6;
 const MAX_VIRTQUEUE_PAIRS: u64 = 8;
 const MTU: u64 = 10;
 
-/// Offsets in `struct virtio_net_hdr` (5.1.9).
-const FLAGS: usize = 0;
-const GSO_TYPE: usize = 1;
-const NUM_BUFFERS: usize = 10;
-
 /// A frame of nothing but broadcast, which goes nowhere.
 pub fn nop<F: Function>(d: &mut Driver<F>) -> (Vec<Buf>, u32) {
     let b = [&[0; HDR_LEN][..], &[0xff; 60]].concat();
     (vec![d.data(&b, 0)], 0)
-}
-
-#[derive(Debug)]
-pub struct Net<F> {
-    pub d: Driver<F>,
-    /// Receive chains posted, by head.
-    pub rx: HashMap<u16, Vec<Buf>>,
-}
-
-impl<F: Function + Wire> Net<F> {
-    /// With every feature offered but guest offloads.
-    pub fn new(dev: F) -> Self {
-        let mut d = Driver::new(dev);
-        let offered = d.device_features();
-        d.start(offered & !GUEST_OFFLOADS);
-        Self {
-            d,
-            rx: HashMap::new(),
-        }
-    }
-
-    pub fn post_chain(&mut self, bufs: Vec<Buf>) {
-        let head = self.d.add(RXQ, &bufs);
-        self.rx.insert(head, bufs);
-        self.d.kick(RXQ);
-    }
-
-    /// `n` chains of one buffer of `len` bytes.
-    pub fn post_of(&mut self, n: usize, len: usize) {
-        for _ in 0..n {
-            let buf = self.d.buffer(len, true);
-            self.post_chain(vec![buf]);
-        }
-    }
-
-    pub fn post(&mut self, n: usize) {
-        self.post_of(n, RX_BUF);
-    }
-
-    /// The frames that come out on the wire.
-    pub fn send(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
-        self.send_with(&[0; HDR_LEN], frame)
-    }
-
-    pub fn send_with(&mut self, hdr: &[u8; HDR_LEN], frame: &[u8]) -> Vec<Vec<u8>> {
-        let b = [&hdr[..], frame].concat();
-        let buf = self.d.data(&b, 2);
-        assert_eq!(self.d.run(TXQ, &[buf]), 0, "nothing written");
-        self.d.dev.sent()
-    }
-
-    pub fn arrive(&mut self, frame: &[u8]) {
-        self.d.dev.arrive(frame);
-    }
-
-    /// The bytes of the next used receive chain.
-    fn take_chain(&mut self) -> Option<Vec<u8>> {
-        let (id, len) = self.d.take_used(RXQ)?;
-        let bufs = self.rx.remove(&(id as u16)).expect("a posted chain");
-        let room: usize = bufs.iter().map(|b| b.len as usize).sum();
-        assert!(len as usize <= room, "used length {len} of {room}");
-        let mut b: Vec<u8> = bufs
-            .iter()
-            .flat_map(|buf| self.d.mem(buf.addr, buf.len as usize))
-            .collect();
-        b.truncate(len as usize);
-        Some(b)
-    }
-
-    /// The next frame received, with the buffers it took. 5.1.9.4.1:
-    /// `num_buffers` buffers hold it, all but the last full, and its
-    /// header claims no offload the driver did not take.
-    pub fn recv_spread(&mut self) -> Option<(Vec<u8>, usize)> {
-        let room = |rx: &HashMap<u16, Vec<Buf>>, head: u16| -> usize {
-            rx[&head].iter().map(|b| b.len as usize).sum()
-        };
-        let head = self.peek_head()?;
-        let first_room = room(&self.rx, head);
-        let mut b = self.take_chain()?;
-        assert!(b.len() >= HDR_LEN, "a header");
-        assert_eq!(b[FLAGS], 0, "flags without VIRTIO_NET_F_GUEST_CSUM");
-        assert_eq!(b[GSO_TYPE], 0, "VIRTIO_NET_HDR_GSO_NONE");
-        let n = usize::from(u16::from_le_bytes([b[NUM_BUFFERS], b[NUM_BUFFERS + 1]]));
-        if !self.d.has(VIRTIO_NET_F_MRG_RXBUF) {
-            assert_eq!(n, 1, "num_buffers without VIRTIO_NET_F_MRG_RXBUF");
-        }
-        assert!(n >= 1, "num_buffers");
-        let mut full = b.len() == first_room;
-        for i in 1..n {
-            assert!(full, "buffer {} of {n} full", i - 1);
-            let head = self.peek_head().expect("every buffer used together");
-            let room = room(&self.rx, head);
-            let more = self.take_chain().unwrap();
-            full = more.len() == room;
-            b.extend(more);
-        }
-        Some((b.split_off(HDR_LEN), n))
-    }
-
-    pub fn recv(&mut self) -> Option<Vec<u8>> {
-        self.recv_spread().map(|(frame, _)| frame)
-    }
-
-    fn peek_head(&mut self) -> Option<u16> {
-        let vq = self.d.vqs[usize::from(RXQ)];
-        if self.d.used_ring(RXQ).1 == vq.used_idx {
-            return None;
-        }
-        let at = vq.used + 4 + 8 * u64::from(vq.used_idx % vq.size);
-        Some(self.d.mem16(at))
-    }
 }
 
 const SIZES: [usize; 8] = [14, 15, 16, 17, 60, 61, 1000, FRAME_MAX];

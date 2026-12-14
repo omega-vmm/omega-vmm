@@ -1,18 +1,19 @@
-use crate::config::{Device, Status};
-use crate::layout::ECAM;
-use crate::pci::config_space::PortType;
-use crate::pci::port::Port;
-use crate::pci::root::RootComplex;
-use crate::pci::switch::Switch;
-use crate::pci::{self, Access, Doorbell, IoEvents, Irq};
-use crate::vfio::{Client, Vfio, VfioDevice};
-use crate::virtio::{Blk, Net, VirtioDevice, VirtioPci};
+use crate::layout::{ECAM, MSI};
 use anyhow::{anyhow, ensure};
+use pcie_vmm_api::config::{Device, Status};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Mutex;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use vm_memory::GuestMemoryMmap;
+use vmm_pci::config_space::PortType;
+use vmm_pci::port::Port;
+use vmm_pci::root::RootComplex;
+use vmm_pci::switch::Switch;
+use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
+use vmm_vfio_user::{Client, Vfio, VfioDevice};
+use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci};
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
@@ -51,24 +52,43 @@ pub(crate) struct Fabric {
     /// The doorbells the hypervisor signals: those the root complex can
     /// reach as configuration last left it.
     doorbells: Mutex<Vec<Doorbell>>,
+    /// The virtio-iommu, if a root port has one, and where it is.
+    iommu: OnceLock<(Bdf, Arc<Endpoints>)>,
 }
 
 impl Fabric {
     pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Self {
         Self {
-            root: Mutex::default(),
+            root: Mutex::new(RootComplex::new(ECAM)),
             irq,
             mem,
             slots: AtomicU16::new(1),
             io_events,
             doorbells: Mutex::default(),
+            iommu: OnceLock::new(),
         }
     }
 
-    /// Puts a virtio device the VMM makes itself in the next slot of bus 0.
-    pub(crate) fn add(&self, dev: Box<dyn VirtioDevice>) -> anyhow::Result<()> {
+    /// Puts a virtio device the VMM makes itself in the next slot of bus 0;
+    /// returns its address.
+    pub(crate) fn add(&self, dev: Box<dyn VirtioDevice>) -> anyhow::Result<Bdf> {
         let dev = self.virtio(dev, true)?;
         self.root.lock().unwrap().add(dev)
+    }
+
+    /// What the VIOT table describes: the virtio-iommu, and the buses
+    /// whose requests it translates.
+    pub(crate) fn viot(&self) -> Option<(Bdf, Vec<RangeInclusive<u8>>)> {
+        let &(at, _) = self.iommu.get()?;
+        Some((at, self.root.lock().unwrap().iommu_buses()))
+    }
+
+    /// Tells the hypervisor and the IOMMU what `root` now reaches.
+    fn sync(&self, root: &RootComplex) {
+        self.sync_doorbells(root);
+        if let Some((_, endpoints)) = self.iommu.get() {
+            endpoints.sync(root.translated());
+        }
     }
 
     /// Registers the doorbells `root` can now reach, and unregisters the
@@ -85,7 +105,8 @@ impl Fabric {
         *was = now;
     }
 
-    /// Adds bus 0's devices, then numbers the buses as firmware would.
+    /// Adds bus 0's devices, and a virtio-iommu after them if a root port
+    /// has one, then numbers the buses as firmware would.
     pub(crate) fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
         self.check_ids(pci)?;
         let built = pci
@@ -96,7 +117,19 @@ impl Fabric {
         for dev in built {
             root.add(dev)?;
         }
+        if pci
+            .iter()
+            .any(|d| matches!(d, Device::RootPort(rp) if rp.iommu))
+        {
+            let endpoints = Arc::new(Endpoints::new(MSI));
+            let iommu = Box::new(Iommu::new(Arc::clone(&endpoints)));
+            let at = root.add(self.virtio(iommu, true)?)?;
+            self.iommu
+                .set((at, endpoints))
+                .map_err(|_| anyhow!("the fabric boots once"))?;
+        }
         root.number_buses();
+        self.sync(&root);
         Ok(())
     }
 
@@ -115,7 +148,7 @@ impl Fabric {
         let mut root = self.root.lock().unwrap();
         f(&mut root);
         if cfg_write {
-            self.sync_doorbells(&root);
+            self.sync(&root);
         }
     }
 
@@ -129,7 +162,7 @@ impl Fabric {
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
         port.plug(built).map_err(|_| Error::Occupied(id.into()))?;
-        self.sync_doorbells(&root);
+        self.sync(&root);
         drop(root);
         self.port(id)
     }
@@ -141,7 +174,7 @@ impl Fabric {
         if !port.unplug() {
             return Err(Error::Empty(id.into()));
         }
-        self.sync_doorbells(&root);
+        self.sync(&root);
         drop(root);
         self.port(id)
     }
@@ -177,11 +210,11 @@ impl Fabric {
         Ok(())
     }
 
-    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn pci::Device>> {
+    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn vmm_pci::Device>> {
         Ok(match dev {
             Device::RootPort(rp) => {
                 ensure!(on_bus0, "root port {}: root ports are on bus 0", rp.id);
-                let mut port = Port::root(&rp.id, self.slots(1), self.irq.clone());
+                let mut port = Port::root(&rp.id, self.slots(1), self.irq.clone(), rp.iommu);
                 if let Some(dev) = &rp.device {
                     port.insert(self.build(dev, false)?);
                 }
@@ -196,22 +229,20 @@ impl Fabric {
                 let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.irq);
                 for (i, dev) in s.ports.iter().enumerate() {
                     if let Some(dev) = dev {
-                        let port = pci::Device::port(&mut sw, &format!("{}.{i}", s.id));
+                        let port = vmm_pci::Device::port(&mut sw, &format!("{}.{i}", s.id));
                         port.unwrap().insert(self.build(dev, false)?);
                     }
                 }
                 Box::new(sw)
             }
             Device::VfioUser(v) => {
-                let pf = Box::new(Client::connect(&v.socket, &self.mem)?);
+                let pf = Box::new(Client::connect(&v.socket)?);
                 let vfs = v
                     .vfs
                     .iter()
-                    .map(|s| -> anyhow::Result<Box<dyn Vfio>> {
-                        Ok(Box::new(Client::connect(s, &self.mem)?))
-                    })
+                    .map(|s| -> anyhow::Result<Box<dyn Vfio>> { Ok(Box::new(Client::connect(s)?)) })
                     .collect::<anyhow::Result<_>>()?;
-                Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq))
+                Box::new(VfioDevice::new(v.clone(), pf, vfs, &self.irq, &self.mem))
             }
             Device::Net(n) => self.virtio(Box::new(Net::new(n)?), on_bus0)?,
             Device::Disk(d) => self.virtio(Box::new(Blk::new(d)?), on_bus0)?,
@@ -222,13 +253,13 @@ impl Fabric {
         &self,
         dev: Box<dyn VirtioDevice>,
         on_bus0: bool,
-    ) -> anyhow::Result<Box<dyn pci::Device>> {
+    ) -> anyhow::Result<Box<dyn vmm_pci::Device>> {
         let kind = if on_bus0 {
             PortType::Integrated
         } else {
             PortType::Endpoint
         };
-        let pci = VirtioPci::new(dev, kind, self.mem.clone(), self.irq.clone())?;
+        let pci = VirtioPci::new(dev, kind, &self.mem, self.irq.clone())?;
         Ok(Box::new(pci))
     }
 

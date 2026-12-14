@@ -3,8 +3,9 @@ use super::port::Port;
 use super::root::RootComplex;
 use super::switch::Switch;
 use super::{Access, Bdf, Cfg, DOWNSTREAM_PORT, Device, ROOT_PORT, UPSTREAM_PORT, recording_irq};
-use crate::config::State;
 use pcie_spec::{self as spec, pcie};
+use pcie_vmm_api::config::State;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 const EP: PciId = PciId {
@@ -62,11 +63,10 @@ impl Device for Endpoint {
     }
 }
 
+const ECAM: Range<u64> = 0xe000_0000..0xf000_0000;
+
 fn ecam(bdf: Bdf, reg: u16) -> u64 {
-    crate::layout::ECAM.start
-        | u64::from(bdf.bus) << 20
-        | u64::from(bdf.devfn) << 12
-        | u64::from(reg)
+    ECAM.start | u64::from(bdf.bus) << 20 | u64::from(bdf.devfn) << 12 | u64::from(reg)
 }
 
 fn read(rc: &mut RootComplex, bdf: Bdf, reg: u16) -> u32 {
@@ -97,9 +97,9 @@ fn routes_through_a_switch() {
     let mut sw = Switch::new("sw0", 2, 1, &irq);
     let (ep, _) = Endpoint::boxed();
     sw.port("sw0.1").unwrap().insert(ep);
-    let mut rp = Port::root("rp0", 3, irq);
+    let mut rp = Port::root("rp0", 3, irq, false);
     rp.insert(Box::new(sw));
-    let mut rc = RootComplex::default();
+    let mut rc = RootComplex::new(ECAM);
     rc.add(Box::new(rp)).unwrap();
 
     let root = Bdf::new(0, 1, 0);
@@ -145,11 +145,11 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
     let mut sw = Switch::new("sw0", 2, 1, &irq);
     let (ep, _) = Endpoint::boxed();
     sw.port("sw0.0").unwrap().insert(ep);
-    let mut rp0 = Port::root("rp0", 3, irq.clone());
+    let mut rp0 = Port::root("rp0", 3, irq.clone(), false);
     rp0.insert(Box::new(sw));
-    let mut rc = RootComplex::default();
+    let mut rc = RootComplex::new(ECAM);
     rc.add(Box::new(rp0)).unwrap();
-    rc.add(Box::new(Port::root("rp1", 4, irq))).unwrap();
+    rc.add(Box::new(Port::root("rp1", 4, irq, false))).unwrap();
     rc.number_buses();
 
     let buses = |rc: &mut RootComplex, b: Bdf| read(rc, b, spec::BUS_NUMBERS) & 0xff_ffff;
@@ -184,8 +184,8 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
 #[test]
 fn ari_forwarding_reaches_other_device_numbers() {
     let (irq, _) = recording_irq();
-    let mut rc = RootComplex::default();
-    let mut rp = Port::root("rp0", 1, irq);
+    let mut rc = RootComplex::new(ECAM);
+    let mut rp = Port::root("rp0", 1, irq, false);
     let (ep, _) = Endpoint::boxed();
     rp.insert(ep);
     rc.add(Box::new(rp)).unwrap();
@@ -205,7 +205,7 @@ fn ari_forwarding_reaches_other_device_numbers() {
 
 #[test]
 fn configuration_mechanism_1() {
-    let mut rc = RootComplex::default();
+    let mut rc = RootComplex::new(ECAM);
     rc.pio(0xcf8, Access::Write(&(1_u32 << 31).to_le_bytes()));
     let mut b = [0; 2];
     rc.pio(0xcfe, Access::Read(&mut b));
@@ -222,8 +222,8 @@ const POWER_OFF: u32 = 1 << 10;
 #[test]
 fn hot_plug_and_attention_button_eject() {
     let (irq, msis) = recording_irq();
-    let mut rc = RootComplex::default();
-    rc.add(Box::new(Port::root("rp0", 7, irq))).unwrap();
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(Box::new(Port::root("rp0", 7, irq, false))).unwrap();
     let root = Bdf::new(0, 1, 0);
     open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
     let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
@@ -289,8 +289,8 @@ fn hot_plug_and_attention_button_eject() {
 #[test]
 fn secondary_bus_reset_resets_the_link() {
     let (irq, _) = recording_irq();
-    let mut rc = RootComplex::default();
-    let mut rp = Port::root("rp0", 1, irq);
+    let mut rc = RootComplex::new(ECAM);
+    let mut rp = Port::root("rp0", 1, irq, false);
     let (ep, resets) = Endpoint::boxed();
     rp.insert(ep);
     rc.add(Box::new(rp)).unwrap();
@@ -303,9 +303,9 @@ fn secondary_bus_reset_resets_the_link() {
 #[test]
 fn unplugging_a_powered_off_slot_empties_it() {
     let (irq, msis) = recording_irq();
-    let mut rp = Port::root("rp0", 1, irq);
+    let mut rp = Port::root("rp0", 1, irq, false);
     rp.insert(Endpoint::boxed().0);
-    let mut rc = RootComplex::default();
+    let mut rc = RootComplex::new(ECAM);
     rc.add(Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
     let slot = read(&mut rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
@@ -323,9 +323,9 @@ fn ports_report_where_they_are() {
     let (irq, _) = recording_irq();
     let mut sw = Switch::new("sw0", 2, 2, &irq);
     sw.port("sw0.0").unwrap().insert(Endpoint::boxed().0);
-    let mut rp = Port::root("rp0", 1, irq);
+    let mut rp = Port::root("rp0", 1, irq, false);
     rp.insert(Box::new(sw));
-    let mut rc = RootComplex::default();
+    let mut rc = RootComplex::new(ECAM);
     rc.add(Box::new(rp)).unwrap();
     rc.number_buses();
     let ports = rc.ports();

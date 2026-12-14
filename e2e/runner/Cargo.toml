@@ -1,0 +1,17 @@
+[package]
+name = "pcie-e2e"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "e2e"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pcie-e2e-protocol.workspace = true
+
+[lints]
+workspace = true

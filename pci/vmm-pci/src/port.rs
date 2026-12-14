@@ -1,10 +1,12 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
 use super::{Access, Bdf, Cfg, Device, Doorbell, Irq, ROOT_PORT};
-use crate::config::{self, State, Status};
+use crate::dma::Requester;
 use log::info;
-use pcie_spec::pcie;
+use pcie_spec::{self as spec, acs, pcie};
+use pcie_vmm_api::config::{self, State, Status};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
 /// switch it finds there.
@@ -12,7 +14,7 @@ const SLOT_BUSES: u16 = 16;
 
 /// A root port or switch downstream port: a bridge with a hot-plug slot.
 #[derive(Debug)]
-pub(crate) struct Port {
+pub struct Port {
     pub id: String,
     bridge: Bridge,
     msi: u16,
@@ -20,12 +22,18 @@ pub(crate) struct Port {
     link: Option<Box<dyn Device>>,
     ejecting: bool,
     asserted: bool,
+    /// A root port whose requests an IOMMU translates.
+    iommu: bool,
 }
 
 impl Port {
-    pub(crate) fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
+    /// With ACS, which isolates the slot's functions from their peers: the
+    /// VMM routes no DMA between devices.
+    pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
         let mut bridge = Bridge::new(pci, kind, port, Some(slot));
         let msi = bridge.cfg.msi_cap();
+        let cap = bridge.cfg.ext_cap(spec::EXT_CAP_ACS, 1, acs::LEN);
+        bridge.cfg.reg(cap + acs::CAP, acs::PORT, acs::PORT << 16);
         Self {
             id: id.to_owned(),
             bridge,
@@ -34,11 +42,14 @@ impl Port {
             link: None,
             ejecting: false,
             asserted: false,
+            iommu: false,
         }
     }
 
-    pub(crate) fn root(id: &str, slot: u16, irq: Irq) -> Self {
-        Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq)
+    pub fn root(id: &str, slot: u16, irq: Irq, iommu: bool) -> Self {
+        let mut port = Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq);
+        port.iommu = iommu;
+        port
     }
 
     fn powered(&self) -> bool {
@@ -54,7 +65,7 @@ impl Port {
     }
 
     /// Plugs `dev` in before the guest boots: powered, link up.
-    pub(crate) fn insert(&mut self, dev: Box<dyn Device>) {
+    pub fn insert(&mut self, dev: Box<dyn Device>) {
         self.link = Some(dev);
         self.slot_event(pcie::SLOT_PDS, true);
         self.bridge
@@ -65,7 +76,7 @@ impl Port {
     /// Hot-adds `dev` and presses the attention button, which is how an
     /// OS hears of a new card in a slot that has one; it powers the slot
     /// on. Gives `dev` back if the slot is occupied.
-    pub(crate) fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
+    pub fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
         if self.link.is_some() {
             return Err(dev);
         }
@@ -80,7 +91,7 @@ impl Port {
     /// Presses the attention button, after which the guest powers the
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.
-    pub(crate) fn unplug(&mut self) -> bool {
+    pub fn unplug(&mut self) -> bool {
         if self.link.is_none() {
             return false;
         }
@@ -136,11 +147,11 @@ impl Port {
     }
 
     /// What is in the slot.
-    pub(crate) fn device(&self) -> Option<config::Device> {
+    pub fn device(&self) -> Option<config::Device> {
         self.link.as_ref()?.config()
     }
 
-    pub(crate) fn status(&self, at: Option<Bdf>) -> Status {
+    pub fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.link {
             None => State::Empty,
             Some(_) if self.ejecting => State::Ejecting,
@@ -224,6 +235,7 @@ impl Device for Port {
     fn config(&self) -> Option<config::Device> {
         Some(config::Device::RootPort(config::RootPort {
             id: self.id.clone(),
+            iommu: self.iommu,
             device: self.device().map(Box::new),
         }))
     }
@@ -234,6 +246,18 @@ impl Device for Port {
             dev.doorbells(out);
             forwarded(&self.bridge, out, from);
         }
+    }
+
+    fn requesters(&self, _at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        if let Some(dev) = self.link.as_ref().filter(|_| self.link_up())
+            && let Some(bus) = self.bridge.secondary()
+        {
+            dev.requesters(Bdf::new(bus, 0, 0), out);
+        }
+    }
+
+    fn iommu(&self) -> bool {
+        self.iommu
     }
 
     fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {

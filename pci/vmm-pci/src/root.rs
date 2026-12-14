@@ -1,39 +1,43 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
 use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
-use crate::config;
-use crate::config::Status;
-use crate::layout::ECAM;
+use crate::dma::Requester;
 use anyhow::{Result, ensure};
+use pcie_vmm_api::config;
+use pcie_vmm_api::config::Status;
+use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
 
 /// Bus 0, the configuration mechanisms that reach every bus, and the
 /// memory routing down from the CPU.
 #[derive(Debug)]
-pub(crate) struct RootComplex {
+pub struct RootComplex {
     bus: Bus,
     cf8: u32,
+    ecam: Range<u64>,
 }
 
-impl Default for RootComplex {
-    fn default() -> Self {
+impl RootComplex {
+    /// The host bridge alone, with ECAM at `ecam`.
+    pub fn new(ecam: Range<u64>) -> Self {
         let host = ConfigSpace::endpoint(HOST_BRIDGE, 0, 0);
         Self {
             bus: Bus(vec![Box::new(HostBridge(host))]),
             cf8: 0,
+            ecam,
         }
     }
-}
 
-impl RootComplex {
-    /// Puts `dev` in the next device number on bus 0.
-    pub(crate) fn add(&mut self, dev: Box<dyn Device>) -> Result<()> {
-        ensure!(self.bus.0.len() < 32, "bus 0 is full");
+    /// Puts `dev` in the next device number on bus 0; returns its address.
+    pub fn add(&mut self, dev: Box<dyn Device>) -> Result<Bdf> {
+        let n = self.bus.0.len();
+        ensure!(n < 32, "bus 0 is full");
         self.bus.0.push(dev);
-        Ok(())
+        Ok(Bdf::new(0, n as u8, 0))
     }
 
     /// Numbers every bus, as firmware does before the OS boots.
-    pub(crate) fn number_buses(&mut self) {
+    pub fn number_buses(&mut self) {
         self.bus.number_buses(0, 0);
     }
 
@@ -45,9 +49,9 @@ impl RootComplex {
     }
 
     /// A CPU memory access: ECAM, or memory below a root port.
-    pub(crate) fn mmio(&mut self, addr: u64, mut access: Access<'_>) {
-        if ECAM.contains(&addr) {
-            let off = addr - ECAM.start;
+    pub fn mmio(&mut self, addr: u64, mut access: Access<'_>) {
+        if self.ecam.contains(&addr) {
+            let off = addr - self.ecam.start;
             let bdf = Bdf::from_id((off >> 12) as u16);
             self.cfg(bdf, (off & 0xfff) as u16, access);
         } else if !self.bus.mem(addr, access.reborrow()) {
@@ -57,7 +61,7 @@ impl RootComplex {
 
     /// Configuration Mechanism #1: `CONFIG_ADDRESS` at 0xcf8, `CONFIG_DATA` at
     /// 0xcfc.
-    pub(crate) fn pio(&mut self, port: u16, access: Access<'_>) {
+    pub fn pio(&mut self, port: u16, access: Access<'_>) {
         let enabled = self.cf8 & 1 << 31 != 0;
         match (port, access) {
             (0xcf8, Access::Read(data)) if data.len() == 4 => {
@@ -75,22 +79,39 @@ impl RootComplex {
         }
     }
 
-    pub(crate) fn port(&mut self, id: &str) -> Option<&mut Port> {
+    pub fn port(&mut self, id: &str) -> Option<&mut Port> {
         self.bus.port(id)
     }
 
     /// Bus 0's devices, but for those the VMM adds itself.
-    pub(crate) fn config(&self) -> Vec<config::Device> {
+    pub fn config(&self) -> Vec<config::Device> {
         self.bus.0.iter().filter_map(|d| d.config()).collect()
     }
 
-    pub(crate) fn doorbells(&self) -> Vec<Doorbell> {
+    pub fn doorbells(&self) -> Vec<Doorbell> {
         let mut out = Vec::new();
         self.bus.doorbells(&mut out);
         out
     }
 
-    pub(crate) fn ports(&self) -> Vec<Status> {
+    /// The buses below each root port whose requests an IOMMU translates.
+    pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
+        let ports = self.bus.0.iter().filter(|d| d.iommu());
+        ports.filter_map(|d| d.buses()).collect()
+    }
+
+    /// The functions whose requests an IOMMU translates.
+    pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
+        let mut out = Vec::new();
+        for (n, d) in self.bus.0.iter().enumerate() {
+            if d.iommu() {
+                d.requesters(Bdf::new(0, n as u8, 0), &mut out);
+            }
+        }
+        out
+    }
+
+    pub fn ports(&self) -> Vec<Status> {
         let mut out = Vec::new();
         self.bus.ports(Some(0), &mut out);
         out

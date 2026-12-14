@@ -5,39 +5,44 @@
 
 mod blk;
 mod console;
+mod iommu;
 mod net;
 mod queue;
 mod worker;
 
-pub(crate) use blk::Blk;
-pub(crate) use console::{Console, Stdin};
-pub(crate) use net::Net;
-pub(crate) use queue::{Broken, Chain, IoVecs, Vq, pieces};
-pub(crate) use worker::{Handler, Poll, Worker, readable};
+pub use blk::Blk;
+pub use console::{Console, Input, Stdin};
+pub use iommu::{Endpoints, Iommu};
+pub use net::Net;
+pub(crate) use queue::pieces;
+pub use queue::{Broken, Chain, IoVecs, Vq};
+pub(crate) use worker::readable;
+pub use worker::{Handler, Poll, Worker};
 
-use crate::config;
-use crate::pci::config_space::{ConfigSpace, PciId, PortType};
-use crate::pci::msix::{Location, Msix};
-use crate::pci::{Access, Cfg, Device, Doorbell, Irq};
 use log::{debug, warn};
 use pcie_spec as spec;
-use pcie_spec::virtio::common::{
-    CONFIG_GENERATION, CONFIG_MSIX_VECTOR, DEVICE_FEATURE, DEVICE_FEATURE_SELECT, DEVICE_STATUS,
-    DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
-    QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
-};
-use pcie_spec::virtio::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR};
+use pcie_vmm_api::config;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_DRIVER_OK, VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET,
-    VIRTIO_F_VERSION_1,
 };
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::{Queue, QueueT};
+use virtio_spec::platform::REQUIRED;
+use virtio_spec::transport::common::{
+    CONFIG_GENERATION, CONFIG_MSIX_VECTOR, DEVICE_FEATURE, DEVICE_FEATURE_SELECT, DEVICE_STATUS,
+    DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
+    QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
+};
+use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
+use vmm_pci::dma::{self, Requester};
+use vmm_pci::msix::{Location, Msix};
+use vmm_pci::{Access, Bdf, Cfg, Device, Doorbell, Irq};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 const VENDOR: u16 = 0x1af4;
@@ -58,7 +63,7 @@ const MSIX_PBA: Location = Location {
 };
 
 /// What a virtio device is beyond its transport.
-pub(crate) trait VirtioDevice: Send + fmt::Debug {
+pub trait VirtioDevice: Send + fmt::Debug {
     /// `VIRTIO_ID_*`.
     fn id(&self) -> u32;
     /// PCI class code.
@@ -72,9 +77,12 @@ pub(crate) trait VirtioDevice: Send + fmt::Debug {
     fn device_cfg(&self) -> Vec<u8> {
         Vec::new()
     }
+    fn write_device_cfg(&mut self, _off: u64, _data: &[u8]) {}
     /// Starts the device on its queues, those the driver left disabled
     /// never having work; the workers stop when dropped, at reset.
     fn activate(&mut self, features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>>;
+    /// After the workers have stopped.
+    fn reset(&mut self) {}
     fn config(&self) -> Option<config::Device> {
         None
     }
@@ -149,7 +157,7 @@ struct Regs {
 
 /// A virtio device as a PCI function, with its structures in BAR0.
 #[derive(Debug)]
-pub(crate) struct VirtioPci {
+pub struct VirtioPci {
     cfg: ConfigSpace,
     msix_cap: u16,
     /// The `VIRTIO_PCI_CAP_PCI_CFG` capability.
@@ -159,16 +167,16 @@ pub(crate) struct VirtioPci {
     queues: Vec<QueueRegs>,
     kicks: Vec<Arc<EventFd>>,
     dev: Box<dyn VirtioDevice>,
-    mem: GuestMemoryMmap,
+    mem: dma::Memory,
     workers: Vec<Worker>,
 }
 
 impl VirtioPci {
     /// `kind` is `Integrated` on bus 0 and `Endpoint` below a port.
-    pub(crate) fn new(
+    pub fn new(
         dev: Box<dyn VirtioDevice>,
         kind: PortType,
-        mem: GuestMemoryMmap,
+        ram: &GuestMemoryMmap,
         irq: Irq,
     ) -> io::Result<Self> {
         let id = PciId {
@@ -182,34 +190,34 @@ impl VirtioPci {
         cfg.bar(spec::BAR0, BAR_SIZE, 0);
         let n = dev.queue_sizes().len();
         for (kind, off, len) in [
-            (virtio::COMMON_CFG, COMMON, LEN),
-            (virtio::NOTIFY_CFG, NOTIFY, NOTIFY_MULTIPLIER * n as u64),
-            (virtio::ISR_CFG, ISR, 4),
-            (virtio::DEVICE_CFG, DEVICE, DEVICE_LEN),
+            (transport::COMMON_CFG, COMMON, LEN),
+            (transport::NOTIFY_CFG, NOTIFY, NOTIFY_MULTIPLIER * n as u64),
+            (transport::ISR_CFG, ISR, 4),
+            (transport::DEVICE_CFG, DEVICE, DEVICE_LEN),
         ] {
-            let notify = kind == virtio::NOTIFY_CFG;
+            let notify = kind == transport::NOTIFY_CFG;
             let cap_len = if notify {
-                virtio::NOTIFY_CAP_LEN
+                transport::NOTIFY_CAP_LEN
             } else {
-                virtio::CAP_LEN
+                transport::CAP_LEN
             };
             let c = cfg.cap(spec::CAP_VENDOR, cap_len);
             let header = cfg.u32(c) | u32::from(cap_len) << 16 | u32::from(kind) << 24;
             cfg.reg(c, header, 0);
-            cfg.reg(c + virtio::CAP_OFFSET, off as u32, 0);
-            cfg.reg(c + virtio::CAP_LENGTH, len as u32, 0);
+            cfg.reg(c + transport::CAP_OFFSET, off as u32, 0);
+            cfg.reg(c + transport::CAP_LENGTH, len as u32, 0);
             if notify {
                 let m = NOTIFY_MULTIPLIER as u32;
-                cfg.reg(c + virtio::CAP_NOTIFY_MULTIPLIER, m, 0);
+                cfg.reg(c + transport::CAP_NOTIFY_MULTIPLIER, m, 0);
             }
         }
-        let pci_cfg = cfg.cap(spec::CAP_VENDOR, virtio::PCI_CAP_LEN);
-        let header = cfg.u32(pci_cfg) | u32::from(virtio::PCI_CAP_LEN) << 16;
-        cfg.reg(pci_cfg, header | u32::from(virtio::PCI_CFG) << 24, 0);
-        cfg.reg(pci_cfg + virtio::CAP_BAR, 0, 0xff);
-        cfg.reg(pci_cfg + virtio::CAP_OFFSET, 0, !0);
-        cfg.reg(pci_cfg + virtio::CAP_LENGTH, 0, !0);
-        cfg.reg(pci_cfg + virtio::PCI_CFG_DATA, 0, !0);
+        let pci_cfg = cfg.cap(spec::CAP_VENDOR, transport::PCI_CAP_LEN);
+        let header = cfg.u32(pci_cfg) | u32::from(transport::PCI_CAP_LEN) << 16;
+        cfg.reg(pci_cfg, header | u32::from(transport::PCI_CFG) << 24, 0);
+        cfg.reg(pci_cfg + transport::CAP_BAR, 0, 0xff);
+        cfg.reg(pci_cfg + transport::CAP_OFFSET, 0, !0);
+        cfg.reg(pci_cfg + transport::CAP_LENGTH, 0, !0);
+        cfg.reg(pci_cfg + transport::PCI_CFG_DATA, 0, !0);
         let vectors = n as u16 + 1;
         let (table, pba) = (MSIX_TABLE.offset as u32, MSIX_PBA.offset as u32);
         let msix_cap = cfg.msix_cap(vectors, 0, table, pba);
@@ -232,7 +240,7 @@ impl VirtioPci {
             queues: Vec::new(),
             kicks,
             dev,
-            mem,
+            mem: dma::memory(ram),
             workers: Vec::new(),
         };
         d.reset_device();
@@ -247,6 +255,7 @@ impl VirtioPci {
 
     fn reset_device(&mut self) {
         self.workers.clear();
+        self.dev.reset();
         self.regs = Regs::default();
         self.queues = (self.dev.queue_sizes().iter())
             .map(|&size| QueueRegs {
@@ -261,7 +270,7 @@ impl VirtioPci {
     /// device's own.
     fn device_features(&self) -> u64 {
         let ring = 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
-        self.dev.features() | 1 << VIRTIO_F_VERSION_1 | ring
+        self.dev.features() | REQUIRED | ring
     }
 
     fn status(&self) -> u8 {
@@ -276,8 +285,7 @@ impl VirtioPci {
         let mut status = status;
         if new & VIRTIO_CONFIG_S_FEATURES_OK as u8 != 0 {
             let features = self.regs.driver_features;
-            let version_1 = features & 1 << VIRTIO_F_VERSION_1 != 0;
-            if !version_1 || features & !self.device_features() != 0 {
+            if features & REQUIRED != REQUIRED || features & !self.device_features() != 0 {
                 status &= !(VIRTIO_CONFIG_S_FEATURES_OK as u8);
             }
         }
@@ -436,19 +444,19 @@ impl VirtioPci {
     /// not 1, 2 or 4.
     fn pci_cfg_access(&mut self, write: bool) {
         let c = self.pci_cfg;
-        let bar = self.cfg.u32(c + virtio::CAP_BAR) & 0xff;
-        let off = u64::from(self.cfg.u32(c + virtio::CAP_OFFSET));
-        let len = self.cfg.u32(c + virtio::CAP_LENGTH) as usize;
+        let bar = self.cfg.u32(c + transport::CAP_BAR) & 0xff;
+        let off = u64::from(self.cfg.u32(c + transport::CAP_OFFSET));
+        let len = self.cfg.u32(c + transport::CAP_LENGTH) as usize;
         if bar != 0 || !matches!(len, 1 | 2 | 4) {
             return;
         }
-        let mut data = self.cfg.u32(c + virtio::PCI_CFG_DATA).to_le_bytes();
+        let mut data = self.cfg.u32(c + transport::PCI_CFG_DATA).to_le_bytes();
         if write {
             self.bar0(off, Access::Write(&data[..len]));
         } else {
             self.bar0(off, Access::Read(&mut data[..len]));
             let value = u32::from_le_bytes(data);
-            self.cfg.set_u32(c + virtio::PCI_CFG_DATA, value);
+            self.cfg.set_u32(c + transport::PCI_CFG_DATA, value);
         }
     }
 
@@ -462,6 +470,7 @@ impl VirtioPci {
             (DEVICE..NOTIFY, Access::Read(data)) => {
                 read(&self.dev.device_cfg(), off - DEVICE, data);
             }
+            (DEVICE..NOTIFY, Access::Write(data)) => self.dev.write_device_cfg(off - DEVICE, data),
             (NOTIFY.., Access::Write(_)) => {
                 let q = (off - NOTIFY) / NOTIFY_MULTIPLIER;
                 if let Some(kick) = self.kicks.get(q as usize) {
@@ -487,7 +496,7 @@ impl Device for VirtioPci {
             return false;
         }
         let write = access.is_write();
-        let data = self.pci_cfg + virtio::PCI_CFG_DATA;
+        let data = self.pci_cfg + transport::PCI_CFG_DATA;
         let window = (data..data + 4).contains(&off);
         if window && !write {
             self.pci_cfg_access(false);
@@ -519,6 +528,10 @@ impl Device for VirtioPci {
 
     fn config(&self) -> Option<config::Device> {
         self.dev.config()
+    }
+
+    fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        out.push((at, Arc::clone(self.mem.iommu())));
     }
 
     fn doorbells(&self, out: &mut Vec<Doorbell>) {

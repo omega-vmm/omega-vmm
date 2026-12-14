@@ -12,7 +12,9 @@ use virtio_bindings::virtio_config::{
     VIRTIO_F_NOTIFICATION_DATA, VIRTIO_F_ORDER_PLATFORM, VIRTIO_F_RING_PACKED, VIRTIO_F_RING_RESET,
     VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
 };
-use virtio_bindings::virtio_ids::{VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_NET};
+use virtio_bindings::virtio_ids::{
+    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET,
+};
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, VIRTIO_NET_F_CTRL_MAC_ADDR,
     VIRTIO_NET_F_CTRL_RX, VIRTIO_NET_F_CTRL_RX_EXTRA, VIRTIO_NET_F_CTRL_VLAN, VIRTIO_NET_F_CTRL_VQ,
@@ -28,7 +30,7 @@ pub const fn bit(feature: u32) -> u64 {
     1 << feature
 }
 
-const fn bits(features: &[u32]) -> u64 {
+pub(crate) const fn bits(features: &[u32]) -> u64 {
     let mut b = 0;
     let mut i = 0;
     while i < features.len() {
@@ -40,6 +42,13 @@ const fn bits(features: &[u32]) -> u64 {
 
 /// `VIRTIO_F_SUSPEND`.
 const SUSPEND: u32 = 43;
+
+/// What 6.2 lets a device refuse `FEATURES_OK` without, if it offers them.
+pub const INSISTED: u64 = bits(&[
+    VIRTIO_F_VERSION_1,
+    VIRTIO_F_ACCESS_PLATFORM,
+    VIRTIO_F_ORDER_PLATFORM,
+]);
 
 /// The reserved feature bits the PCI transport has (6).
 pub const TRANSPORT: u64 = bits(&[
@@ -175,11 +184,18 @@ pub const CONSOLE: Type = Type {
     needs: &[],
 };
 
+/// 5.13.3: `INPUT_RANGE` to `BYPASS_CONFIG`.
+pub const IOMMU: Type = Type {
+    defined: bits(&[0, 1, 2, 3, 4, 5, 6]),
+    needs: &[],
+};
+
 pub fn of(id: u16) -> Type {
     match u32::from(id) {
         VIRTIO_ID_NET => NET,
         VIRTIO_ID_BLOCK => BLK,
         VIRTIO_ID_CONSOLE => CONSOLE,
+        VIRTIO_ID_IOMMU => IOMMU,
         _ => panic!("no feature table for device ID {id}"),
     }
 }

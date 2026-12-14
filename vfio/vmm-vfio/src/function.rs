@@ -1,11 +1,13 @@
 use super::Vfio;
 use super::irqs::Irqs;
-use crate::pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
-use crate::pci::msix::{Location, Msix};
-use crate::pci::{Access, Irq};
 use log::warn;
 use pcie_spec as spec;
 use std::sync::{Arc, Mutex};
+use vm_memory::GuestMemoryMmap;
+use vmm_pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
+use vmm_pci::dma::Requester;
+use vmm_pci::msix::{Location, Msix};
+use vmm_pci::{Access, Irq};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Bar {
@@ -25,6 +27,7 @@ struct MsixCap {
 #[derive(Debug)]
 pub(super) struct Function {
     pub(super) dev: Box<dyn Vfio>,
+    pub(super) dma: Arc<Requester>,
     vf: bool,
     pub(super) bars: [Bar; 6],
     /// The VMM's own registers: the BARs, and from 0x100 any extended
@@ -37,7 +40,8 @@ pub(super) struct Function {
 }
 
 impl Function {
-    pub(super) fn new(mut dev: Box<dyn Vfio>, vf: bool, irq: &Irq) -> Self {
+    pub(super) fn new(mut dev: Box<dyn Vfio>, vf: bool, irq: &Irq, ram: &GuestMemoryMmap) -> Self {
+        let dma = Arc::new(Requester::new(ram.clone(), Some(dev.mapper())));
         let d = dev.as_mut();
         let (id, class) = (d.config_u32(spec::ID), d.config_u32(spec::CLASS));
         let pci = PciId {
@@ -76,6 +80,7 @@ impl Function {
         });
         Self {
             dev,
+            dma,
             vf,
             bars,
             shadow,

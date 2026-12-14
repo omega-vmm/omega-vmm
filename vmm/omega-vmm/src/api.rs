@@ -11,14 +11,12 @@
 //!
 //! Errors are `{"error": "<why>"}`.
 
-use crate::config::{Device, Vm};
 use crate::fabric::{Error, Fabric};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use log::{info, warn};
+use pcie_vmm_api::config::{Device, Vm};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -95,37 +93,14 @@ fn json(value: impl Serialize) -> Value {
 }
 
 /// A request to the API at `socket`; a reply other than 2xx is an error.
-pub fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-    let mut stream = UnixStream::connect(socket).with_context(|| socket.display().to_string())?;
-    let body = body.map(Value::to_string).unwrap_or_default();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.0\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    )?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    let (head, body) = reply.split_once("\r\n\r\n").context("malformed reply")?;
-    let status: u16 = head
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .context("malformed reply")?;
-    let value: Value = serde_json::from_str(body).context("malformed reply")?;
-    if !(200..300).contains(&status) {
-        bail!("{}", value["error"].as_str().unwrap_or(body));
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RootPort, Size, State};
-    use crate::pci::{IoEvents, recording_irq};
+    use pcie_vmm_api::config::{RootPort, Size, State};
+    use pcie_vmm_api::request;
     use std::num::NonZeroU8;
     use vm_memory::GuestAddress;
+    use vmm_pci::{IoEvents, recording_irq};
 
     fn setup() -> (Fabric, Vm) {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
@@ -133,6 +108,7 @@ mod tests {
         let rp = |id: &str| {
             Device::RootPort(RootPort {
                 id: id.into(),
+                iommu: false,
                 device: None,
             })
         };

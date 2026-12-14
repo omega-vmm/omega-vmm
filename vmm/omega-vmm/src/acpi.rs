@@ -1,5 +1,6 @@
 //! Hardware-reduced ACPI: one PCI Express host bridge with its ECAM, the
-//! local APICs and IO-APIC, and the sleep and reset registers.
+//! local APICs and IO-APIC, the sleep and reset registers, and the
+//! virtio-iommu's place in the hierarchy.
 
 use crate::layout::{
     ACPI, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64, RESET, RESET_VALUE, S5, SLEEP_CONTROL, SLEEP_STATUS,
@@ -14,8 +15,11 @@ use acpi_tables::madt::{
 use acpi_tables::mcfg::MCFG;
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::sdt::Sdt;
+use acpi_tables::viot::{PciDevice, PciRange, VIOT, VirtIoPciIommu};
 use acpi_tables::xsdt::XSDT;
 use anyhow::{Result, ensure};
+use pcie_spec::Bdf;
+use std::ops::RangeInclusive;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const OEM: [u8; 6] = *b"PCIESM";
@@ -23,8 +27,13 @@ const TABLE: [u8; 8] = *b"PCIESIM ";
 const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 
-/// Writes the tables; returns the RSDP's address.
-pub(crate) fn write(mem: &GuestMemoryMmap, cpus: u8) -> Result<u64> {
+/// Writes the tables, with a VIOT for a virtio-iommu at `viot`'s address
+/// that translates requests from its buses; returns the RSDP's address.
+pub(crate) fn write(
+    mem: &GuestMemoryMmap,
+    cpus: u8,
+    viot: Option<(Bdf, Vec<RangeInclusive<u8>>)>,
+) -> Result<u64> {
     let mut tables = Tables {
         mem,
         next: ACPI.start,
@@ -63,6 +72,9 @@ pub(crate) fn write(mem: &GuestMemoryMmap, cpus: u8) -> Result<u64> {
     for t in [fadt, madt, mcfg] {
         xsdt.add_entry(t);
     }
+    if let Some((iommu, buses)) = viot {
+        xsdt.add_entry(tables.put(&bytes(&viot_table(iommu, buses)))?);
+    }
     let xsdt = tables.put(&bytes(&xsdt))?;
     mem.write_slice(&bytes(&Rsdp::new(OEM, xsdt)), GuestAddress(rsdp_at))?;
     Ok(rsdp_at)
@@ -92,6 +104,18 @@ fn bytes(t: &dyn Aml) -> Vec<u8> {
     let mut v = Vec::new();
     t.to_aml_bytes(&mut v);
     v
+}
+
+/// Endpoint IDs are Requester IDs.
+fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
+    let mut viot = VIOT::new(OEM, TABLE, 1);
+    let pci = |b: Bdf| PciDevice::new(0, b.bus, b.dev(), b.func());
+    let handle = viot.add_virtio_pci_iommu(VirtIoPciIommu::new(pci(iommu)));
+    for b in buses {
+        let (first, last) = (Bdf::new(*b.start(), 0, 0), Bdf::new(*b.end(), 31, 7));
+        viot.add_pci_range(PciRange::new(pci(first), pci(last), &handle));
+    }
+    viot
 }
 
 fn io_register(port: u16) -> GAS {

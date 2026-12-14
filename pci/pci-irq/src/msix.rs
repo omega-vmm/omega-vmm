@@ -4,14 +4,14 @@ use std::ops::Range;
 
 /// Where a structure lives: an offset into a BAR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Location {
+pub struct Location {
     pub bar: usize,
     pub offset: u64,
 }
 
 impl Location {
     /// From an MSI-X Table or PBA Offset/BIR register.
-    pub(crate) fn from_register(r: u32) -> Self {
+    pub fn from_register(r: u32) -> Self {
         Self {
             bar: (r & 7) as usize,
             offset: u64::from(r & !7),
@@ -26,7 +26,7 @@ impl Location {
 
 /// An MSI-X table and Pending Bit Array, kept by the VMM.
 #[derive(Debug)]
-pub(crate) struct Msix {
+pub struct Msix {
     table: Vec<u8>,
     pending: Vec<bool>,
     at: (Location, Location),
@@ -36,7 +36,7 @@ pub(crate) struct Msix {
 }
 
 impl Msix {
-    pub(crate) fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
+    pub fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
         let n = usize::from(vectors);
         let mut m = Self {
             table: vec![0; n * ENTRY],
@@ -50,7 +50,7 @@ impl Msix {
         m
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.table.fill(0);
         for entry in self.table.chunks_mut(ENTRY) {
             entry[ENTRY_CONTROL] = ENTRY_MASKED as u8;
@@ -60,12 +60,12 @@ impl Msix {
         self.masked = false;
     }
 
-    pub(crate) const fn vectors(&self) -> usize {
+    pub const fn vectors(&self) -> usize {
         self.pending.len()
     }
 
     /// Takes an access at `off` in BAR `bar` if it is to the table or PBA.
-    pub(crate) fn bar_access(&mut self, bar: usize, off: u64, access: Access<'_>) -> bool {
+    pub fn bar_access(&mut self, bar: usize, off: u64, access: Access<'_>) -> bool {
         let (table, pba) = self.at;
         if let Some(at) = table.within(bar, off, self.table.len()) {
             match access {
@@ -101,13 +101,13 @@ impl Msix {
     }
 
     /// From the first DW of the MSI-X Capability.
-    pub(crate) fn set_control(&mut self, ctl: u32) {
+    pub fn set_control(&mut self, ctl: u32) {
         self.enabled = ctl & ENABLE != 0;
         self.masked = ctl & FUNCTION_MASK != 0;
         (0..self.vectors()).for_each(|v| self.flush(v));
     }
 
-    pub(crate) fn trigger(&mut self, vector: usize) {
+    pub fn trigger(&mut self, vector: usize) {
         if vector < self.pending.len() {
             self.pending[vector] = true;
             self.flush(vector);
@@ -145,7 +145,7 @@ fn copy_out(src: &[u8], off: u64, data: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pci::{Msis, recording_irq};
+    use crate::{Msis, recording_irq};
 
     const TABLE: Location = Location {
         bar: 2,

@@ -5,9 +5,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-pcie-bridge = { workspace = true, features = ["testing"] }
+pcie-host.workspace = true
 pcie-spec.workspace = true
 virtio-bindings.workspace = true
+virtio-spec.workspace = true
 
 [lints]
 workspace = true

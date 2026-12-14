@@ -3,9 +3,9 @@
 //! time.
 
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, pieces};
-use crate::config;
 use io_uring::{IoUring, opcode, types};
 use log::warn;
+use pcie_vmm_api::config;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -16,11 +16,11 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
-use vm_memory::{Address, Bytes, GuestAddress};
+use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-const QUEUE_SIZE: u16 = 128;
+pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = 1 << VIRTIO_BLK_F_FLUSH | 1 << VIRTIO_BLK_F_SEG_MAX;
 const SECTOR: u64 = 512;
 const HEADER: u64 = 16;
@@ -28,7 +28,7 @@ const KICK: u64 = 0;
 const DONE: u64 = 1;
 
 #[derive(Debug)]
-pub(crate) struct Blk {
+pub struct Blk {
     config: config::Disk,
     disk: Disk,
     queue_sizes: Vec<u16>,
@@ -44,7 +44,7 @@ struct Disk {
 }
 
 impl Blk {
-    pub(crate) fn new(config: &config::Disk) -> io::Result<Self> {
+    pub fn new(config: &config::Disk) -> io::Result<Self> {
         let path = &config.path;
         let file = OpenOptions::new()
             .read(true)
@@ -296,9 +296,14 @@ impl Disk {
         {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);
         }
+        let access = if write {
+            Permissions::Read
+        } else {
+            Permissions::Write
+        };
         let mut iovecs = IoVecs::default();
         for &(addr, n) in &data {
-            if vq.iovecs(addr, n as u32, &mut iovecs).is_none() {
+            if vq.iovecs(addr, n as u32, access, &mut iovecs).is_none() {
                 return done(vq, VIRTIO_BLK_S_IOERR, 1);
             }
         }

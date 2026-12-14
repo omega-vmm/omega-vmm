@@ -5,9 +5,9 @@
 //! spreads received frames over those alone.
 
 use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, readable};
-use crate::config::{self, Mac};
 use log::{debug, warn};
 use pcie_tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
+use pcie_vmm_api::config::{self, Mac};
 use std::fs::File;
 use std::io;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
     VIRTIO_NET_S_LINK_UP,
 };
+use vm_memory::Permissions;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -65,7 +66,7 @@ pub(super) const FEATURES: u64 = bit(VIRTIO_NET_F_CSUM)
 pub(super) const MQ_FEATURES: u64 = bit(VIRTIO_NET_F_CTRL_VQ) | bit(VIRTIO_NET_F_MQ);
 
 #[derive(Debug)]
-pub(crate) struct Net {
+pub struct Net {
     config: config::Net,
     mac: Mac,
     /// A tap queue per queue pair.
@@ -76,7 +77,7 @@ pub(crate) struct Net {
 }
 
 impl Net {
-    pub(crate) fn new(config: &config::Net) -> io::Result<Self> {
+    pub fn new(config: &config::Net) -> io::Result<Self> {
         let pairs = usize::from(config.queues.get());
         let taps = pcie_tap::open_virtio(&config.tap, pairs)?;
         Ok(Self::with(config, taps, true))
@@ -84,7 +85,7 @@ impl Net {
 
     /// On `taps`, a queue of a virtio tap or a socket like one for each
     /// queue pair.
-    pub(crate) fn with(config: &config::Net, taps: Vec<File>, tap: bool) -> Self {
+    pub fn with(config: &config::Net, taps: Vec<File>, tap: bool) -> Self {
         let mut queue_sizes = vec![QUEUE_SIZE; 2 * taps.len()];
         if taps.len() > 1 {
             queue_sizes.push(CTRL_QUEUE_SIZE);
@@ -248,7 +249,7 @@ impl Pair {
             let mut iovecs = IoVecs::default();
             for d in chain.writable() {
                 self.rx
-                    .iovecs(d.addr(), d.len(), &mut iovecs)
+                    .iovecs(d.addr(), d.len(), Permissions::Write, &mut iovecs)
                     .ok_or(Broken)?;
             }
             room += iovecs.bytes();
@@ -344,9 +345,10 @@ impl Pair {
                 vq.notifications(false)?;
                 while let Some(chain) = vq.pop()? {
                     iovecs.clear();
-                    let mapped = chain
-                        .readable()
-                        .all(|d| vq.iovecs(d.addr(), d.len(), iovecs).is_some());
+                    let mapped = chain.readable().all(|d| {
+                        vq.iovecs(d.addr(), d.len(), Permissions::Read, iovecs)
+                            .is_some()
+                    });
                     let sent = if mapped { iovecs.writev(tap) } else { Ok(0) };
                     iovecs.clear();
                     if let Err(e) = sent {

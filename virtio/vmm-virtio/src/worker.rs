@@ -7,7 +7,7 @@ use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// What a worker thread does with the file descriptors it watches.
-pub(crate) trait Handler: Send + 'static {
+pub trait Handler: Send + 'static {
     /// Watches its descriptors and does the work already waiting.
     fn start(&mut self, poll: &Poll);
     fn event(&mut self, token: u64, events: EventSet, poll: &Poll);
@@ -17,7 +17,7 @@ pub(crate) trait Handler: Send + 'static {
 
 /// The epoll set of a worker, as its handler changes it.
 #[derive(Debug)]
-pub(crate) struct Poll(Epoll);
+pub struct Poll(Epoll);
 
 impl Poll {
     /// Watches `fd` for `events`, or stops watching it if they are empty.
@@ -52,7 +52,7 @@ const WAKE: u64 = u64::MAX;
 
 /// A thread running a `Handler`, stopped when this drops.
 #[derive(Debug)]
-pub(crate) struct Worker {
+pub struct Worker {
     ctl: Sender<Ctl>,
     wake: EventFd,
     thread: Option<JoinHandle<()>>,

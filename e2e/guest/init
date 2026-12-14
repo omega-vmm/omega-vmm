@@ -27,5 +27,5 @@ if [ -n "$run" ]; then
 fi
 
 echo
-echo "Tests: /usr/share/e2e/*.sh; 'poweroff -f' to exit."
+echo "Tests: e2e-guest --help; 'poweroff -f' to exit."
 exec setsid cttyhack sh

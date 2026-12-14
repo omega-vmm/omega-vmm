@@ -9,19 +9,20 @@ use std::sync::atomic::Ordering;
 use virtio_bindings::virtio_ring::VRING_AVAIL_F_NO_INTERRUPT;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap, Permissions};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, Permissions};
+use vmm_pci::dma::Memory;
 use vmm_sys_util::eventfd::EventFd;
 
 /// The driver broke the ring: the device needs a reset.
 #[derive(Debug)]
-pub(crate) struct Broken;
+pub struct Broken;
 
 /// A descriptor chain the driver made available.
 #[derive(Debug, Default)]
-pub(crate) struct Chain {
-    pub head: u16,
+pub struct Chain {
+    pub(crate) head: u16,
     /// Readable descriptors, then writable ones.
-    pub descs: Vec<Descriptor>,
+    pub(crate) descs: Vec<Descriptor>,
 }
 
 impl Chain {
@@ -62,12 +63,13 @@ pub(crate) fn pieces<'a>(
 
 /// A virtqueue as a worker owns it once the driver is running.
 #[derive(Debug)]
-pub(crate) struct Vq {
-    pub queue: Queue,
-    pub mem: GuestMemoryMmap,
-    pub kick: Arc<EventFd>,
-    pub irq: Interrupt,
-    pub index: usize,
+pub struct Vq {
+    pub(crate) queue: Queue,
+    /// At the addresses the driver gives.
+    pub(crate) mem: Memory,
+    pub(crate) kick: Arc<EventFd>,
+    pub(crate) irq: Interrupt,
+    pub(crate) index: usize,
     broken: bool,
     /// Chains used since the last interrupt.
     used: bool,
@@ -76,7 +78,7 @@ pub(crate) struct Vq {
 impl Vq {
     pub(crate) const fn new(
         queue: Queue,
-        mem: GuestMemoryMmap,
+        mem: Memory,
         kick: Arc<EventFd>,
         irq: Interrupt,
         index: usize,
@@ -235,11 +237,16 @@ impl Vq {
         Ok(at)
     }
 
-    /// Adds the host memory behind guest bytes `addr..addr + len`.
-    pub(crate) fn iovecs(&self, addr: GuestAddress, len: u32, out: &mut IoVecs) -> Option<()> {
-        let slices = self
-            .mem
-            .get_slices(addr, len as usize, Permissions::ReadWrite);
+    /// Adds the host memory behind guest bytes `addr..addr + len`, which
+    /// the device will `access`.
+    pub(crate) fn iovecs(
+        &self,
+        addr: GuestAddress,
+        len: u32,
+        access: Permissions,
+        out: &mut IoVecs,
+    ) -> Option<()> {
+        let slices = self.mem.get_slices(addr, len as usize, access);
         for slice in slices.ok()? {
             let slice = slice.ok()?;
             out.0.push(libc::iovec {
@@ -253,7 +260,7 @@ impl Vq {
 
 /// Guest memory, as the host sees it, for vectored I/O.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct IoVecs(Vec<libc::iovec>);
+pub struct IoVecs(Vec<libc::iovec>);
 
 #[expect(
     clippy::non_send_fields_in_send_ty,

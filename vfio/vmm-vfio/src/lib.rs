@@ -8,21 +8,24 @@ mod client;
 mod function;
 mod irqs;
 
-pub(crate) use client::{Client, Vfio};
+pub use client::{Client, Vfio};
 
-use crate::config::{self, VfioUser};
-use crate::pci::{Access, Cfg, Device, Irq};
 use function::Function;
 use log::debug;
 use pcie_spec as spec;
 use pcie_spec::sriov;
+use pcie_vmm_api::config::{self, VfioUser};
+use std::sync::Arc;
+use vm_memory::GuestMemoryMmap;
+use vmm_pci::dma::Requester;
+use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
 
 /// VF BARs are at least a page apart.
 const VF_STRIDE: u64 = 4096;
 
 /// A vfio-user PF and the VFs it can enable: VF n is routing ID n + 1.
 #[derive(Debug)]
-pub(crate) struct VfioDevice {
+pub struct VfioDevice {
     config: VfioUser,
     pf: Function,
     vfs: Vec<Function>,
@@ -31,16 +34,17 @@ pub(crate) struct VfioDevice {
 }
 
 impl VfioDevice {
-    pub(crate) fn new(
+    pub fn new(
         config: VfioUser,
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
         irq: &Irq,
+        ram: &GuestMemoryMmap,
     ) -> Self {
-        let mut pf = Function::new(pf, false, irq);
+        let mut pf = Function::new(pf, false, irq, ram);
         let vfs: Vec<_> = vfs
             .into_iter()
-            .map(|d| Function::new(d, true, irq))
+            .map(|d| Function::new(d, true, irq, ram))
             .collect();
         let sriov = vfs.first().map(|vf| {
             let s = &mut pf.shadow;
@@ -144,6 +148,16 @@ impl Device for VfioDevice {
 
     fn config(&self) -> Option<config::Device> {
         Some(config::Device::VfioUser(self.config.clone()))
+    }
+
+    /// VF n is at the PF's Routing ID plus the SR-IOV capability's First
+    /// VF Offset, 1, plus n times its VF Stride, 1.
+    fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        out.push((at, Arc::clone(&self.pf.dma)));
+        for (n, vf) in self.vfs[..self.active].iter().enumerate() {
+            let id = at.id().wrapping_add(1 + n as u16);
+            out.push((Bdf::from_id(id), Arc::clone(&vf.dma)));
+        }
     }
 }
 

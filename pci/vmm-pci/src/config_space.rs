@@ -12,7 +12,7 @@ const CMD_RW: u32 = 0x0546;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum PortType {
+pub enum PortType {
     Endpoint = 0,
     RootPort = 4,
     Upstream = 5,
@@ -21,7 +21,7 @@ pub(crate) enum PortType {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PciId {
+pub struct PciId {
     pub vendor: u16,
     pub device: u16,
     pub class: u32,
@@ -31,7 +31,7 @@ pub(crate) struct PciId {
 /// Configuration space as software sees it: each DW's value and its value
 /// after reset, the bits software may write, and the bits it clears by
 /// writing 1.
-pub(crate) struct ConfigSpace {
+pub struct ConfigSpace {
     value: Box<[u32; DWS]>,
     reset: Box<[u32; DWS]>,
     rw: Box<[u32; DWS]>,
@@ -50,7 +50,7 @@ impl fmt::Debug for ConfigSpace {
 
 /// The DW holding `data` at byte offset `off`, as a value and a mask of
 /// the bytes it covers.
-pub(crate) fn lanes(off: u16, data: &[u8]) -> (u32, u32) {
+pub fn lanes(off: u16, data: &[u8]) -> (u32, u32) {
     let at = usize::from(off & 3);
     let mut b = [0; 4];
     b[at..at + data.len()].copy_from_slice(data);
@@ -59,7 +59,7 @@ pub(crate) fn lanes(off: u16, data: &[u8]) -> (u32, u32) {
 }
 
 /// Bytes `off..off + data.len()` of the DW `value`.
-pub(crate) fn copy_lanes(value: u32, off: u16, data: &mut [u8]) {
+pub fn copy_lanes(value: u32, off: u16, data: &mut [u8]) {
     let at = usize::from(off & 3);
     data.copy_from_slice(&value.to_le_bytes()[at..at + data.len()]);
 }
@@ -83,7 +83,7 @@ impl ConfigSpace {
         c
     }
 
-    pub(crate) fn endpoint(id: PciId, subsystem_vendor: u16, subsystem: u16) -> Self {
+    pub fn endpoint(id: PciId, subsystem_vendor: u16, subsystem: u16) -> Self {
         let mut c = Self::new(id, 0);
         let subsystem = u32::from(subsystem) << 16 | u32::from(subsystem_vendor);
         c.reg(SUBSYSTEM, subsystem, 0);
@@ -91,7 +91,7 @@ impl ConfigSpace {
         c
     }
 
-    pub(crate) fn bridge(id: PciId) -> Self {
+    pub fn bridge(id: PciId) -> Self {
         let mut c = Self::new(id, 1);
         c.reg(BUS_NUMBERS, 0, 0x00ff_ffff);
         c.reg(MEM_WINDOW, 0, 0xfff0_fff0);
@@ -104,7 +104,7 @@ impl ConfigSpace {
 
     /// Sets a DW-aligned register's value after reset, and which bits
     /// software may write.
-    pub(crate) fn reg(&mut self, off: u16, value: u32, rw: u32) {
+    pub fn reg(&mut self, off: u16, value: u32, rw: u32) {
         let dw = usize::from(off / 4);
         self.value[dw] = value;
         self.reset[dw] = value;
@@ -121,17 +121,17 @@ impl ConfigSpace {
         self.w1c[usize::from(off / 4)] = mask;
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self.value = *self.reset;
     }
 
     /// Reads bytes within one DW.
-    pub(crate) fn read(&self, off: u16, data: &mut [u8]) {
+    pub fn read(&self, off: u16, data: &mut [u8]) {
         copy_lanes(self.u32(off), off, data);
     }
 
     /// Writes bytes within one DW, as software may.
-    pub(crate) fn write(&mut self, off: u16, data: &[u8]) {
+    pub fn write(&mut self, off: u16, data: &[u8]) {
         let dw = usize::from(off / 4);
         if dw >= DWS {
             return;
@@ -142,7 +142,7 @@ impl ConfigSpace {
         self.value[dw] = (self.value[dw] & !rw | value & rw) & !clear;
     }
 
-    pub(crate) fn access(&mut self, off: u16, access: Access<'_>) {
+    pub fn access(&mut self, off: u16, access: Access<'_>) {
         match access {
             Access::Read(data) => self.read(off, data),
             Access::Write(data) => self.write(off, data),
@@ -150,11 +150,11 @@ impl ConfigSpace {
     }
 
     /// The DW at `off`, rounded down.
-    pub(crate) fn u32(&self, off: u16) -> u32 {
+    pub fn u32(&self, off: u16) -> u32 {
         self.value.get(usize::from(off / 4)).copied().unwrap_or(0)
     }
 
-    pub(crate) fn set_u32(&mut self, off: u16, value: u32) {
+    pub fn set_u32(&mut self, off: u16, value: u32) {
         self.value[usize::from(off / 4)] = value;
     }
 
@@ -163,7 +163,7 @@ impl ConfigSpace {
         self.set_u32(off, if on { v | mask } else { v & !mask });
     }
 
-    pub(crate) fn cap(&mut self, id: u8, len: u16) -> u16 {
+    pub fn cap(&mut self, id: u8, len: u16) -> u16 {
         let off = self.next_cap;
         assert!(off + len <= EXT_CAPS, "standard capabilities overflow");
         self.reg(off, u32::from(id), 0);
@@ -178,11 +178,11 @@ impl ConfigSpace {
         off
     }
 
-    pub(crate) const fn has_ext_caps(&self) -> bool {
+    pub const fn has_ext_caps(&self) -> bool {
         self.last_ext.is_some()
     }
 
-    pub(crate) fn ext_cap(&mut self, id: u16, version: u32, len: u16) -> u16 {
+    pub fn ext_cap(&mut self, id: u16, version: u32, len: u16) -> u16 {
         let off = self.next_ext;
         self.reg(off, u32::from(id) | version << 16, 0);
         if let Some(prev) = self.last_ext {
@@ -195,7 +195,7 @@ impl ConfigSpace {
 
     /// A memory BAR register at `off` for `size` bytes, a power of two, with
     /// type bits `flags`; a 64-bit one takes the next register too.
-    pub(crate) fn bar(&mut self, off: u16, size: u64, flags: u32) {
+    pub fn bar(&mut self, off: u16, size: u64, flags: u32) {
         let mask = !(size - 1);
         self.reg(off, flags, mask as u32 & !0xf);
         if flags & BAR_64 != 0 {
@@ -203,7 +203,7 @@ impl ConfigSpace {
         }
     }
 
-    pub(crate) fn bar_address(&self, off: u16) -> u64 {
+    pub fn bar_address(&self, off: u16) -> u64 {
         let lo = self.u32(off);
         let hi = if lo & BAR_64 != 0 {
             self.u32(off + 4)
@@ -213,13 +213,13 @@ impl ConfigSpace {
         u64::from(hi) << 32 | u64::from(lo & !0xf)
     }
 
-    pub(crate) fn mem_enabled(&self) -> bool {
+    pub fn mem_enabled(&self) -> bool {
         self.u32(COMMAND) & CMD_MEM != 0
     }
 
     /// The offset into BAR `off`'s `size` bytes of an access at `addr`, if
     /// memory decode is on and the access falls within it.
-    pub(crate) fn decode(&self, off: u16, size: u64, addr: u64, len: usize) -> Option<u64> {
+    pub fn decode(&self, off: u16, size: u64, addr: u64, len: usize) -> Option<u64> {
         let base = self.bar_address(off);
         let at = addr.checked_sub(base)?;
         (self.mem_enabled() && base != 0 && at + len as u64 <= size).then_some(at)
@@ -227,7 +227,7 @@ impl ConfigSpace {
 
     /// The PCI Express Capability, version 2, with a hot-plug slot if
     /// `slot`, which starts powered off.
-    pub(crate) fn pcie_cap(&mut self, kind: PortType, port: u8, slot: Option<u16>) -> u16 {
+    pub fn pcie_cap(&mut self, kind: PortType, port: u8, slot: Option<u16>) -> u16 {
         use pcie::{
             ARI_FORWARDING, DEVCAP, DEVCAP2, DEVCTL, DEVCTL2, LEN, LINKCAP, LINKCAP2, LINKCTL,
             LINKCTL2, ROOTCTL, SLOT_POWER_OFF, SLOTCAP, SLOTCTL,
@@ -283,7 +283,7 @@ impl ConfigSpace {
     }
 
     /// MSI-X with the table and Pending Bit Array in BAR `bir`.
-    pub(crate) fn msix_cap(&mut self, vectors: u16, bir: u32, table: u32, pba: u32) -> u16 {
+    pub fn msix_cap(&mut self, vectors: u16, bir: u32, table: u32, pba: u32) -> u16 {
         let off = self.cap(CAP_MSIX, 12);
         self.set_bits(off, u32::from(vectors - 1) << 16);
         self.rw[usize::from(off / 4)] = msix::ENABLE | msix::FUNCTION_MASK;

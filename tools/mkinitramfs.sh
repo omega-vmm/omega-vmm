@@ -1,6 +1,6 @@
 #!/bin/bash
-# The guest image: busybox, guest/init, every chip's kernel modules, and
-# the e2e tests, each chip's and the VMM's, in /usr/share/e2e.
+# The guest image: busybox, e2e/guest/init, the e2e tests as e2e-guest, and
+# every chip's kernel modules.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
@@ -10,14 +10,12 @@ busybox=$top/build/bin/busybox
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
-mkdir -p "$root"/{bin,dev,proc,sys,lib/modules,usr/share/e2e}
+mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
 cp "$busybox" "$root/bin/busybox"
-install -m 755 "$top/guest/init" "$root/init"
-install -m 644 "$top/guest/e2e.sh" "$root/lib/e2e.sh"
-install -m 644 "$top/vmm/tests/e2e.sh" "$root/usr/share/e2e/vmm.sh"
-for chip_dir in "$top"/chips/*; do
-    install -m 644 "$chip_dir/tests/e2e.sh" "$root/usr/share/e2e/${chip_dir##*/}.sh"
-done
+musl=x86_64-unknown-linux-musl
+cargo build --release --quiet -p pcie-e2e-guest --target $musl --manifest-path "$top/Cargo.toml"
+cp "$top/target/$musl/release/e2e-guest" "$root/bin/"
+install -m 755 "$top/e2e/guest/init" "$root/init"
 # Modules from drivers/ keep their names, so a later initramfs can replace
 # them; in-tree ones, with what they depend on, are numbered in load order.
 kroot=$top/build/kernel/$KVER/root

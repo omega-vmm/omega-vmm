@@ -67,6 +67,9 @@ pub enum Device {
 #[serde(deny_unknown_fields)]
 pub struct RootPort {
     pub id: String,
+    /// The virtio-iommu translates DMA from everything below.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub iommu: bool,
     #[serde(default)]
     pub device: Option<Box<Device>>,
 }
@@ -309,8 +312,9 @@ pub struct Placed {
 /// Devices as flags, each in the port its `bus=` names.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Devices {
-    /// A root port on bus 0, a hot-plug slot. Root ports come first on bus 0.
-    #[arg(long = "root-port", value_name = "id=ID", value_parser = root_port)]
+    /// A root port on bus 0, a hot-plug slot. Root ports come first on bus
+    /// 0. With iommu=on, a virtio-iommu translates DMA from below it.
+    #[arg(long = "root-port", value_name = "id=ID[,iommu=on]", value_parser = root_port)]
     root_ports: Vec<Placed>,
     /// A switch, whose downstream ports ID.0 to ID.<N-1> are hot-plug slots.
     #[arg(long = "switch", value_name = "id=ID,bus=PORT,ports=N", value_parser = switch)]
@@ -416,12 +420,21 @@ fn required(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<String> {
 }
 
 fn root_port(s: &str) -> Result<Placed> {
-    let mut o = options(s, &["id"])?;
+    let mut o = options(s, &["id", "iommu"])?;
     let device = Device::RootPort(RootPort {
         id: required(&mut o, "id")?,
+        iommu: on_off(&mut o, "iommu")?,
         device: None,
     });
     Ok(Placed { bus: None, device })
+}
+
+fn on_off(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<bool> {
+    match options.remove(key) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(v) => bail!("{key}={v}: expected on or off"),
+    }
 }
 
 fn switch(s: &str) -> Result<Placed> {
@@ -467,14 +480,9 @@ fn net(s: &str) -> Result<Placed> {
 
 fn disk(s: &str) -> Result<Placed> {
     let mut o = options(s, &["path", "readonly", "queues", "serial", "bus"])?;
-    let readonly = match o.remove("readonly") {
-        None | Some("off") => false,
-        Some("on") => true,
-        Some(v) => bail!("readonly={v}: expected on or off"),
-    };
     let device = Device::Disk(Disk {
         path: required(&mut o, "path")?.into(),
-        readonly,
+        readonly: on_off(&mut o, "readonly")?,
         queues: queues(&mut o)?,
         serial: o.remove("serial").map(String::from),
     });
@@ -538,6 +546,7 @@ mod tests {
         let rp = |id: &str, device: Option<Device>| {
             Device::RootPort(RootPort {
                 id: id.into(),
+                iommu: false,
                 device: device.map(Box::new),
             })
         };
@@ -591,6 +600,7 @@ mod tests {
         });
         let rp = Device::RootPort(RootPort {
             id: "rp0".into(),
+            iommu: false,
             device: Some(Box::new(net)),
         });
         assert_eq!(pci, [rp, disk]);
@@ -599,6 +609,20 @@ mod tests {
         let json = serde_json::to_string(&pci).unwrap();
         assert!(json.contains(r#""mac":"52:54:00:00:00:01""#), "{json}");
         assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+    }
+
+    #[test]
+    fn iommu_flag() {
+        let pci = assemble("--root-port id=rp0,iommu=on --root-port id=rp1,iommu=off").unwrap();
+        let iommu: Vec<bool> = pci
+            .iter()
+            .map(|d| matches!(d, Device::RootPort(rp) if rp.iommu))
+            .collect();
+        assert_eq!(iommu, [true, false]);
+        let json = serde_json::to_string(&pci).unwrap();
+        assert_eq!(json.matches("iommu").count(), 1, "{json}");
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+        assert!(assemble("--root-port id=rp0,iommu=yes").is_err());
     }
 
     #[test]

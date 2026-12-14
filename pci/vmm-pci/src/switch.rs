@@ -2,13 +2,15 @@ use super::bridge::Bridge;
 use super::config_space::PortType;
 use super::port::{self, Port};
 use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Doorbell, Irq, UPSTREAM_PORT};
-use crate::config;
-use crate::config::Status;
+use crate::dma::Requester;
+use pcie_vmm_api::config;
+use pcie_vmm_api::config::Status;
+use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.
 #[derive(Debug)]
-pub(crate) struct Switch {
+pub struct Switch {
     id: String,
     upstream: Bridge,
     ports: Bus<Port>,
@@ -16,7 +18,7 @@ pub(crate) struct Switch {
 
 impl Switch {
     /// Slot numbers are `first_slot` on.
-    pub(crate) fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
+    pub fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
             let name = format!("{id}.{n}");
@@ -86,6 +88,12 @@ impl Device for Switch {
         let from = out.len();
         self.ports.doorbells(out);
         port::forwarded(&self.upstream, out, from);
+    }
+
+    fn requesters(&self, _at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        if let Some(bus) = self.upstream.secondary() {
+            self.ports.requesters(bus, out);
+        }
     }
 
     fn ports(&self, _at: Option<Bdf>, out: &mut Vec<Status>) {

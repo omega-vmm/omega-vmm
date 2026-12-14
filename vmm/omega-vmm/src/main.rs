@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use pcie_vmm::config::{
+use pcie_vmm_api::config::{
     self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
 };
 use std::num::NonZeroU8;

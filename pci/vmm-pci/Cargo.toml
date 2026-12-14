@@ -1,0 +1,17 @@
+[package]
+name = "vmm-pci"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+log.workspace = true
+pcie-spec.workspace = true
+pcie-vmm-api.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
+
+[lints]
+workspace = true

@@ -5,25 +5,27 @@
 
 mod bridge;
 mod bus;
-pub(crate) mod config_space;
-pub(crate) mod msix;
-pub(crate) mod port;
-pub(crate) mod root;
-pub(crate) mod switch;
+pub mod config_space;
+pub mod dma;
+pub mod msix;
+pub mod port;
+pub mod root;
+pub mod switch;
 
-pub(crate) use bus::Bus;
+pub use bus::Bus;
 
-use crate::config;
-use crate::config::Status;
+use crate::dma::Requester;
 use config_space::PciId;
-pub(crate) use pcie_spec::Bdf;
+pub use pcie_spec::Bdf;
+use pcie_vmm_api::config;
+use pcie_vmm_api::config::Status;
 use port::Port;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use vmm_sys_util::eventfd::EventFd;
 
-pub(crate) const VENDOR: u16 = 0x1234;
+pub const VENDOR: u16 = 0x1234;
 pub(crate) const HOST_BRIDGE: PciId = PciId {
     vendor: VENDOR,
     device: 0x0e00,
@@ -46,7 +48,7 @@ pub(crate) const DOWNSTREAM_PORT: PciId = PciId {
 
 /// A configuration request as it crosses a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cfg {
+pub enum Cfg {
     /// For a function of the device that receives it: 0 to 7, or to 255
     /// with ARI.
     Type0 { function: u8 },
@@ -56,24 +58,24 @@ pub(crate) enum Cfg {
 
 /// A read or write of bytes, within one DW for configuration space.
 #[derive(Debug)]
-pub(crate) enum Access<'a> {
+pub enum Access<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
 }
 
 impl Access<'_> {
-    pub(crate) const fn size(&self) -> usize {
+    pub const fn size(&self) -> usize {
         match self {
             Access::Read(d) => d.len(),
             Access::Write(d) => d.len(),
         }
     }
 
-    pub(crate) const fn is_write(&self) -> bool {
+    pub const fn is_write(&self) -> bool {
         matches!(self, Access::Write(_))
     }
 
-    pub(crate) const fn reborrow(&mut self) -> Access<'_> {
+    pub const fn reborrow(&mut self) -> Access<'_> {
         match self {
             Access::Read(d) => Access::Read(d),
             Access::Write(d) => Access::Write(d),
@@ -81,6 +83,7 @@ impl Access<'_> {
     }
 
     /// At most the first `n` bytes.
+    #[must_use]
     pub(crate) fn truncate(self, n: usize) -> Self {
         match self {
             Access::Read(d) => {
@@ -100,7 +103,7 @@ impl Access<'_> {
 }
 
 /// Whatever is on the downstream end of a link, or on bus 0.
-pub(crate) trait Device: Send + fmt::Debug {
+pub trait Device: Send + fmt::Debug {
     /// False is an Unsupported Request.
     fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool;
     /// False if no function claims `addr`.
@@ -128,28 +131,35 @@ pub(crate) trait Device: Send + fmt::Debug {
     fn ports(&self, _at: Option<Bdf>, _out: &mut Vec<Status>) {}
     /// Appends each doorbell that a memory write from the CPU would reach.
     fn doorbells(&self, _out: &mut Vec<Doorbell>) {}
+    /// Appends each function at or below this device, which is at `at`,
+    /// that masters DMA, by its Requester ID.
+    fn requesters(&self, _at: Bdf, _out: &mut Vec<(Bdf, Arc<Requester>)>) {}
+    /// Whether an IOMMU translates the requests of everything below.
+    fn iommu(&self) -> bool {
+        false
+    }
 }
 
 /// An address whose writes only signal `fd`, so the hypervisor can signal
 /// it without leaving the kernel.
 #[derive(Clone, Debug)]
-pub(crate) struct Doorbell {
+pub struct Doorbell {
     pub addr: u64,
     pub fd: Arc<EventFd>,
 }
 
 /// Has the hypervisor signal a doorbell itself (true), or stop (false).
 #[derive(Clone)]
-pub(crate) struct IoEvents(Arc<SetDoorbell>);
+pub struct IoEvents(Arc<SetDoorbell>);
 
 type SetDoorbell = dyn Fn(&Doorbell, bool) + Send + Sync;
 
 impl IoEvents {
-    pub(crate) fn new(f: impl Fn(&Doorbell, bool) + Send + Sync + 'static) -> Self {
+    pub fn new<F: Fn(&Doorbell, bool) + Send + Sync + 'static>(f: F) -> Self {
         Self(Arc::new(f))
     }
 
-    pub(crate) fn set(&self, doorbell: &Doorbell, on: bool) {
+    pub fn set(&self, doorbell: &Doorbell, on: bool) {
         (self.0)(doorbell, on);
     }
 }
@@ -168,14 +178,14 @@ impl PartialEq for Doorbell {
 
 /// Delivers MSI writes.
 #[derive(Clone)]
-pub(crate) struct Irq(Arc<dyn Fn(u64, u32) + Send + Sync>);
+pub struct Irq(Arc<dyn Fn(u64, u32) + Send + Sync>);
 
 impl Irq {
-    pub(crate) fn new(f: impl Fn(u64, u32) + Send + Sync + 'static) -> Self {
+    pub fn new<F: Fn(u64, u32) + Send + Sync + 'static>(f: F) -> Self {
         Self(Arc::new(f))
     }
 
-    pub(crate) fn msi(&self, addr: u64, data: u32) {
+    pub fn msi(&self, addr: u64, data: u32) {
         (self.0)(addr, data);
     }
 }
@@ -186,12 +196,11 @@ impl fmt::Debug for Irq {
     }
 }
 
-#[cfg(test)]
-pub(crate) type Msis = Arc<std::sync::Mutex<Vec<(u64, u32)>>>;
+/// The address and data of each message an `Irq` sent.
+pub type Msis = Arc<std::sync::Mutex<Vec<(u64, u32)>>>;
 
-/// An Irq that records each message.
-#[cfg(test)]
-pub(crate) fn recording_irq() -> (Irq, Msis) {
+/// An `Irq` that records each message, for tests.
+pub fn recording_irq() -> (Irq, Msis) {
     let msis = Msis::default();
     let log = Arc::clone(&msis);
     (Irq::new(move |a, d| log.lock().unwrap().push((a, d))), msis)

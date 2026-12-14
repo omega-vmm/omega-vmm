@@ -1,7 +1,8 @@
-//! A virtio-blk driver over `Driver`, and what virtio 1.4 asks of a block
-//! device (5.2) of `SECTORS` sectors with serial "0001".
+//! What virtio 1.4 asks of a block device (5.2).
 
-use crate::{Buf, Driver, Function, NOWHERE, PAGE, pattern};
+use crate::driver::blk::{Blk, SECTOR};
+use crate::{Buf, Driver};
+use pcie_host::{Function, NOWHERE, PAGE, pattern};
 use std::collections::HashMap;
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
@@ -11,15 +12,18 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_SECURE_ERASE, VIRTIO_BLK_T_WRITE_ZEROES,
     VIRTIO_BLK_T_ZONE_APPEND, VIRTIO_BLK_T_ZONE_RESET_ALL,
 };
-use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 
-pub const SECTOR: usize = 512;
-pub const SECTORS: u64 = 2048;
-pub const QSIZE: u16 = 128;
-pub const SERIAL: &[u8] = b"0001";
+/// A block device under test, and the disk it serves.
+#[derive(Debug)]
+pub struct Disk<F> {
+    pub new: fn() -> F,
+    pub sectors: u64,
+    pub serial: &'static [u8],
+}
+
 /// What the chip offers.
 pub const FEATURES: u64 =
-    1 << VIRTIO_F_VERSION_1 | 1 << VIRTIO_BLK_F_FLUSH | 1 << VIRTIO_BLK_F_SEG_MAX;
+    virtio_spec::platform::CHIP | 1 << VIRTIO_BLK_F_FLUSH | 1 << VIRTIO_BLK_F_SEG_MAX;
 
 /// `VIRTIO_BLK_T_GET_LIFETIME` and its feature.
 const T_GET_LIFETIME: u32 = 10;
@@ -39,81 +43,9 @@ pub fn nop<F: Function>(d: &mut Driver<F>) -> (Vec<Buf>, u32) {
     (vec![hdr, id], VIRTIO_BLK_ID_BYTES + 1)
 }
 
-pub trait Blk {
-    /// `struct virtio_blk_req`'s header (5.2.6).
-    fn header(&mut self, ty: u32, sector: u64) -> Buf;
-    fn status_buf(&mut self) -> Buf;
-    /// The status byte, last in the chain, and the used length.
-    fn status_of(&mut self, q: u16, bufs: &[Buf]) -> (u32, u32);
-    fn request_on(&mut self, q: u16, ty: u32, sector: u64, data: &[Buf]) -> (u32, u32);
-    fn request(&mut self, ty: u32, sector: u64, data: &[Buf]) -> (u32, u32);
-    fn write_on(&mut self, q: u16, sector: u64, data: &[u8]) -> u32;
-    fn write(&mut self, sector: u64, data: &[u8]) -> u32;
-    fn read_on(&mut self, q: u16, sector: u64, len: usize) -> (u32, Vec<u8>);
-    fn read(&mut self, sector: u64, len: usize) -> (u32, Vec<u8>);
-}
-
-impl<F: Function> Blk for Driver<F> {
-    fn header(&mut self, ty: u32, sector: u64) -> Buf {
-        let mut h = Vec::with_capacity(16);
-        h.extend(ty.to_le_bytes());
-        h.extend(0_u32.to_le_bytes());
-        h.extend(sector.to_le_bytes());
-        self.data(&h, 0)
-    }
-
-    fn status_buf(&mut self) -> Buf {
-        let addr = self.alloc(1, 1);
-        self.set_mem(addr, &[0xff]);
-        Buf::writable(addr, 1)
-    }
-
-    fn status_of(&mut self, q: u16, bufs: &[Buf]) -> (u32, u32) {
-        let len = self.run(q, bufs);
-        let last = bufs.last().unwrap();
-        let status = self.mem(last.addr + u64::from(last.len) - 1, 1)[0];
-        (u32::from(status), len)
-    }
-
-    fn request_on(&mut self, q: u16, ty: u32, sector: u64, data: &[Buf]) -> (u32, u32) {
-        let mut bufs = vec![self.header(ty, sector)];
-        bufs.extend(data);
-        bufs.push(self.status_buf());
-        self.status_of(q, &bufs)
-    }
-
-    fn request(&mut self, ty: u32, sector: u64, data: &[Buf]) -> (u32, u32) {
-        self.request_on(0, ty, sector, data)
-    }
-
-    fn write_on(&mut self, q: u16, sector: u64, data: &[u8]) -> u32 {
-        let buf = self.data(data, 0);
-        let (status, len) = self.request_on(q, VIRTIO_BLK_T_OUT, sector, &[buf]);
-        assert_eq!(len, 1, "only the status written");
-        status
-    }
-
-    fn write(&mut self, sector: u64, data: &[u8]) -> u32 {
-        self.write_on(0, sector, data)
-    }
-
-    fn read_on(&mut self, q: u16, sector: u64, len: usize) -> (u32, Vec<u8>) {
-        let buf = self.buffer(len, true);
-        let (status, used) = self.request_on(q, VIRTIO_BLK_T_IN, sector, &[buf]);
-        if status == VIRTIO_BLK_S_OK {
-            assert_eq!(used, len as u32 + 1, "data and status written");
-        }
-        (status, self.mem(buf.addr, len))
-    }
-
-    fn read(&mut self, sector: u64, len: usize) -> (u32, Vec<u8>) {
-        self.read_on(0, sector, len)
-    }
-}
-
 /// With every feature the device offers.
-fn ready<F: Function>(new: fn() -> F) -> Driver<F> {
-    let mut d = Driver::new(new());
+fn ready<F: Function>(disk: &Disk<F>) -> Driver<F> {
+    let mut d = Driver::new((disk.new)());
     let offered = d.device_features();
     d.start(offered);
     d
@@ -126,19 +58,19 @@ fn ready<F: Function>(new: fn() -> F) -> Driver<F> {
 /// `seg_max` leaves room for the header and status, and `num_queues`
 /// counts the request queues (5.2.2); 2.5.2: all before `FEATURES_OK`.
 /// 4.1.3.2: `capacity`'s halves read independently, in either order.
-pub fn device_configuration<F: Function>(new: fn() -> F) {
-    let mut d = Driver::new(new());
+pub fn device_configuration<F: Function>(disk: &Disk<F>) {
+    let mut d = Driver::new((disk.new)());
     let offered = d.device_features();
     assert_ne!(offered & 1 << VIRTIO_BLK_F_FLUSH, 0, "VIRTIO_BLK_F_FLUSH");
     let low = d.device_cfg(CAPACITY, 4);
     let high = d.device_cfg(CAPACITY + 4, 4);
-    assert_eq!(high << 32 | low, SECTORS, "capacity");
+    assert_eq!(high << 32 | low, disk.sectors, "capacity");
     assert_eq!(d.device_cfg(CAPACITY + 4, 4), high);
     assert_eq!(d.device_cfg(CAPACITY, 4), low);
     if offered & 1 << VIRTIO_BLK_F_SEG_MAX != 0 {
         let seg_max = d.device_cfg(SEG_MAX, 4);
         assert!(
-            (1..=u64::from(QSIZE) - 2).contains(&seg_max),
+            (1..=u64::from(d.vqs[0].size) - 2).contains(&seg_max),
             "seg_max {seg_max}"
         );
     }
@@ -161,8 +93,8 @@ pub fn device_configuration<F: Function>(new: fn() -> F) {
 
 /// 5.2.6: an OUT request writes `data` at `sector`, which an IN request
 /// reads back, writing it and the status.
-pub fn writes_read_back<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn writes_read_back<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let data = pattern(1, 8 * SECTOR);
     assert_eq!(d.write(10, &data), VIRTIO_BLK_S_OK);
     let (status, back) = d.read(10, data.len());
@@ -170,14 +102,14 @@ pub fn writes_read_back<F: Function>(new: fn() -> F) {
     assert_eq!(back, data);
 
     let last = pattern(2, SECTOR);
-    assert_eq!(d.write(SECTORS - 1, &last), VIRTIO_BLK_S_OK);
-    assert_eq!(d.read(SECTORS - 1, SECTOR).1, last);
+    assert_eq!(d.write(disk.sectors - 1, &last), VIRTIO_BLK_S_OK);
+    assert_eq!(d.read(disk.sectors - 1, SECTOR).1, last);
     assert!(d.read(10, SECTOR).1 == data[..SECTOR], "the rest untouched");
 }
 
 /// 2.7.4.1: data may come in descriptors of any length, across pages.
-pub fn data_may_span_descriptors_and_pages<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn data_may_span_descriptors_and_pages<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let data = pattern(3, 6 * SECTOR);
     d.alloc(PAGE - 0x104, 1);
     let pieces = [SECTOR, 4 * SECTOR, SECTOR];
@@ -204,8 +136,8 @@ pub fn data_may_span_descriptors_and_pages<F: Function>(new: fn() -> F) {
 /// 2.7.4.1: the header may share a descriptor with data, the status may
 /// share one with data, and either may be split; buffers may start at any
 /// byte.
-pub fn requests_may_be_framed_any_way<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn requests_may_be_framed_any_way<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let data = pattern(4, 3 * SECTOR);
     let hdr = d.header(VIRTIO_BLK_T_OUT, 20);
     let mut joined = d.mem(hdr.addr, 16);
@@ -228,8 +160,8 @@ pub fn requests_may_be_framed_any_way<F: Function>(new: fn() -> F) {
 }
 
 /// 5.2.4: a request may have `seg_max` data segments.
-pub fn seg_max_segments<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn seg_max_segments<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let segments = if d.has(VIRTIO_BLK_F_SEG_MAX) {
         d.device_cfg(SEG_MAX, 4) as usize
     } else {
@@ -247,8 +179,8 @@ pub fn seg_max_segments<F: Function>(new: fn() -> F) {
 
 /// 5.2.6: the status is the last byte of the chain, and the device
 /// writes nothing past it.
-pub fn the_status_byte_alone_is_written<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn the_status_byte_alone_is_written<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let around = d.alloc(8, 4);
     d.set_mem(around, &[0xaa; 8]);
     for at in 0..4 {
@@ -265,10 +197,10 @@ pub fn the_status_byte_alone_is_written<F: Function>(new: fn() -> F) {
 
 /// 5.2.6: `VIRTIO_BLK_T_GET_ID` fetches the device ID string, NUL-padded
 /// to 20 bytes.
-pub fn get_id_returns_the_serial<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn get_id_returns_the_serial<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let mut serial = [0; VIRTIO_BLK_ID_BYTES as usize];
-    serial[..SERIAL.len()].copy_from_slice(SERIAL);
+    serial[..disk.serial.len()].copy_from_slice(disk.serial);
     let id = d.buffer(serial.len(), true);
     d.set_mem(id.addr, &[0xff; VIRTIO_BLK_ID_BYTES as usize]);
     let want = (VIRTIO_BLK_S_OK, VIRTIO_BLK_ID_BYTES + 1);
@@ -277,8 +209,8 @@ pub fn get_id_returns_the_serial<F: Function>(new: fn() -> F) {
 }
 
 /// 5.2.6: a flush succeeds.
-pub fn flush_succeeds<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn flush_succeeds<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     assert_eq!(d.write(3, &pattern(6, SECTOR)), VIRTIO_BLK_S_OK);
     assert_eq!(d.request(VIRTIO_BLK_T_FLUSH, 0, &[]), (VIRTIO_BLK_S_OK, 1));
 }
@@ -286,8 +218,8 @@ pub fn flush_succeeds<F: Function>(new: fn() -> F) {
 /// 5.2.6: a request of a type the device does not support gets
 /// `VIRTIO_BLK_S_UNSUPP`, writing nothing else; 5.2.6.2: zoned requests
 /// must, without `VIRTIO_BLK_F_ZONED`.
-pub fn unsupported_requests<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn unsupported_requests<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let offered = d.features;
     let needs = [
         (T_GET_LIFETIME, F_LIFETIME),
@@ -320,23 +252,23 @@ pub fn unsupported_requests<F: Function>(new: fn() -> F) {
 
 /// 5.2.6: `VIRTIO_BLK_S_IOERR` is for driver errors: requests past the
 /// disk fail without writing it.
-pub fn requests_past_the_disk_fail_untouched<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn requests_past_the_disk_fail_untouched<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let last = pattern(5, SECTOR);
-    assert_eq!(d.write(SECTORS - 1, &last), VIRTIO_BLK_S_OK);
-    assert_eq!(d.read(SECTORS, SECTOR).0, VIRTIO_BLK_S_IOERR);
+    assert_eq!(d.write(disk.sectors - 1, &last), VIRTIO_BLK_S_OK);
+    assert_eq!(d.read(disk.sectors, SECTOR).0, VIRTIO_BLK_S_IOERR);
     assert_eq!(
-        d.write(SECTORS - 1, &pattern(6, 2 * SECTOR)),
+        d.write(disk.sectors - 1, &pattern(6, 2 * SECTOR)),
         VIRTIO_BLK_S_IOERR
     );
     assert_eq!(d.write(u64::MAX, &pattern(6, SECTOR)), VIRTIO_BLK_S_IOERR);
-    assert!(d.read(SECTORS - 1, SECTOR).1 == last, "untouched");
+    assert!(d.read(disk.sectors - 1, SECTOR).1 == last, "untouched");
 }
 
 /// 5.2.6: `VIRTIO_BLK_S_IOERR` for data not a whole number of sectors, or
 /// a header cut short.
-pub fn partial_sectors_fail<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn partial_sectors_fail<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let short = d.buffer(SECTOR - 4, false);
     assert_eq!(
         d.request(VIRTIO_BLK_T_OUT, 0, &[short]).0,
@@ -362,8 +294,8 @@ pub fn partial_sectors_fail<F: Function>(new: fn() -> F) {
 }
 
 /// 5.2.6: `VIRTIO_BLK_S_IOERR` for a device error: data it cannot read.
-pub fn unreadable_data_fails_the_request<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn unreadable_data_fails_the_request<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let nowhere = Buf {
         addr: NOWHERE,
         len: SECTOR as u32,
@@ -377,9 +309,9 @@ pub fn unreadable_data_fails_the_request<F: Function>(new: fn() -> F) {
 
 /// 5.2.6: requests in flight together complete, perhaps out of order,
 /// each as if alone.
-pub fn requests_in_flight_together<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
-    let n = usize::from(QSIZE) / 3;
+pub fn requests_in_flight_together<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
+    let n = usize::from(d.vqs[0].size) / 3;
     let mut writes = HashMap::new();
     for i in 0..n {
         let data = pattern(100 + i as u64, SECTOR);
@@ -421,8 +353,8 @@ pub fn requests_in_flight_together<F: Function>(new: fn() -> F) {
 }
 
 /// 2.4: a reset resets the device, not the disk.
-pub fn the_disk_survives_a_reset<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn the_disk_survives_a_reset<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     let data = pattern(9, SECTOR);
     assert_eq!(d.write(1, &data), VIRTIO_BLK_S_OK);
     d.restart();
@@ -431,8 +363,8 @@ pub fn the_disk_survives_a_reset<F: Function>(new: fn() -> F) {
 
 /// 5.2.6.2: with `VIRTIO_BLK_F_RO` offered, every write fails with
 /// `VIRTIO_BLK_S_IOERR`, writing no data; the rest works.
-pub fn a_read_only_device_refuses_writes<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn a_read_only_device_refuses_writes<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     assert!(d.has(VIRTIO_BLK_F_RO), "VIRTIO_BLK_F_RO");
     let (status, before) = d.read(4, 2 * SECTOR);
     assert_eq!(status, VIRTIO_BLK_S_OK);
@@ -445,8 +377,8 @@ pub fn a_read_only_device_refuses_writes<F: Function>(new: fn() -> F) {
 
 /// 5.2.2: with `VIRTIO_BLK_F_MQ`, each of `num_queues` request queues
 /// serves requests to the one disk.
-pub fn every_request_queue_serves_the_disk<F: Function>(new: fn() -> F) {
-    let mut d = ready(new);
+pub fn every_request_queue_serves_the_disk<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
     assert!(d.has(VIRTIO_BLK_F_MQ), "VIRTIO_BLK_F_MQ");
     let n = d.device_cfg(NUM_QUEUES, 2) as u16;
     assert!(n > 1, "num_queues {n}");
@@ -461,14 +393,14 @@ pub fn every_request_queue_serves_the_disk<F: Function>(new: fn() -> F) {
     }
 }
 
-/// The tests every block device passes, for the device `$new()` makes.
+/// The tests every block device passes, for `$disk`, a `Disk`.
 #[macro_export]
 macro_rules! virtio_blk_tests {
-    ($new:expr) => {
+    ($disk:expr) => {
         mod virtio_blk {
             use super::*;
 
-            $crate::tests!(blk, $new;
+            $crate::tests!(blk, &$disk;
                 device_configuration,
                 writes_read_back,
                 data_may_span_descriptors_and_pages,

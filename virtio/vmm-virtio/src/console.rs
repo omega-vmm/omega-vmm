@@ -18,7 +18,7 @@ const INPUT: u64 = 2;
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
-pub(crate) struct Console {
+pub struct Console {
     input: Option<Arc<PipeReader>>,
     out: Output,
 }
@@ -31,10 +31,7 @@ impl fmt::Debug for Console {
 
 impl Console {
     /// With an input, if `input`, that feeds the receive queue.
-    pub(crate) fn new(
-        out: Box<dyn Write + Send>,
-        input: bool,
-    ) -> io::Result<(Self, Option<Input>)> {
+    pub fn new(out: Box<dyn Write + Send>, input: bool) -> io::Result<(Self, Option<Input>)> {
         let (reader, writer) = if input {
             let (r, w) = io::pipe()?;
             // SAFETY: F_SETFL on a descriptor we own.
@@ -81,7 +78,7 @@ impl VirtioDevice for Console {
 
 /// Feeds the console's receive queue.
 #[derive(Debug)]
-pub(crate) struct Input(PipeWriter);
+pub struct Input(PipeWriter);
 
 struct Port {
     rx: Vq,
@@ -175,12 +172,12 @@ impl Handler for Port {
 /// Feeds stdin to the console until it closes. A terminal is raw while
 /// this lives: Ctrl-A x quits, and Ctrl-A Ctrl-A sends Ctrl-A.
 #[derive(Debug)]
-pub(crate) struct Stdin {
+pub struct Stdin {
     tty: bool,
 }
 
 impl Stdin {
-    pub(crate) fn start(input: Input) -> io::Result<Self> {
+    pub fn start(input: Input) -> io::Result<Self> {
         let tty = io::stdin().is_terminal();
         if tty {
             io::stdin().lock().set_raw_mode()?;

@@ -1,16 +1,14 @@
 use crate::boot;
 use crate::fabric::Fabric;
 use crate::layout::{self, EXIT, PCI_CONFIG_IO, RESET, RESET_VALUE, S5, SLEEP_CONTROL};
-use crate::pci::{Access, IoEvents, Irq};
 use anyhow::{Context, Result, anyhow};
 use kvm_bindings::{KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config, kvm_userspace_memory_region};
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
-use std::fs::File;
-use std::os::fd::FromRawFd;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use vm_memory::{FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vmm_pci::{Access, IoEvents, Irq, dma};
 
 const TSS: usize = 0xfffb_d000;
 const SLP_EN: u8 = 1 << 5;
@@ -38,7 +36,6 @@ impl Exit {
 pub(crate) struct Vm {
     kvm: Kvm,
     fd: Arc<VmFd>,
-    /// Backed by one memfd, so vfio-user devices can map it for DMA.
     pub mem: GuestMemoryMmap,
 }
 
@@ -57,24 +54,7 @@ impl Vm {
             ..Default::default()
         })?;
 
-        // SAFETY: memfd_create takes a NUL-terminated name and returns a new
-        // fd or -1.
-        let fd = unsafe { libc::memfd_create(c"guest-ram".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("memfd_create");
-        }
-        // SAFETY: fd is a new descriptor that nothing else owns.
-        let file = Arc::new(unsafe { File::from_raw_fd(fd) });
-        file.set_len(size)?;
-        let mut offset = 0;
-        let mut ranges = Vec::new();
-        for r in layout::ram(size) {
-            let len = r.end - r.start;
-            let at = FileOffset::from_arc(Arc::clone(&file), offset);
-            ranges.push((GuestAddress(r.start), len as usize, Some(at)));
-            offset += len;
-        }
-        let mem = GuestMemoryMmap::from_ranges_with_files(&ranges)?;
+        let mem = dma::ram(&layout::ram(size))?;
         for (slot, r) in mem.iter().enumerate() {
             let region = kvm_userspace_memory_region {
                 slot: slot as u32,

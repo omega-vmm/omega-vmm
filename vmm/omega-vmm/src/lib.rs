@@ -1,26 +1,23 @@
 //! A KVM VMM that boots Linux on a PCI Express hierarchy of vfio-user
-//! devices; `vmm --help` and `vmm-remote --help` say how to use it.
+//! devices, optionally behind a virtio-iommu; `vmm --help` and
+//! `vmm-remote --help` say how to use it.
 
 mod acpi;
-pub mod api;
+mod api;
 mod boot;
-pub mod config;
 mod fabric;
 mod layout;
-mod pci;
-mod vfio;
-mod virtio;
 mod vm;
 
 use anyhow::{Context, Result};
-use config::{ConsoleTo, Vm};
 use fabric::Fabric;
 use log::{info, warn};
+use pcie_vmm_api::config::{ConsoleTo, Vm};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use virtio::{Console, Stdin};
+use vmm_virtio::{Console, Stdin};
 
 /// Boots `config` and runs it until the guest stops it; returns the exit
 /// status for vmm.
@@ -29,7 +26,7 @@ pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Resul
     let fabric = Arc::new(Fabric::new(vm.irq(), vm.mem.clone(), vm.io_events()));
     let add_console = |out: Box<dyn Write + Send>, input: bool| {
         let (console, input) = Console::new(out, input)?;
-        fabric.add(Box::new(console)).map(|()| input)
+        fabric.add(Box::new(console)).map(|_| input)
     };
     let input = match console {
         ConsoleTo::Tty => add_console(Box::new(std::io::stdout()), true)?,
@@ -45,7 +42,7 @@ pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Resul
     }
 
     let cpus = config.cpus.get();
-    let rsdp = acpi::write(&vm.mem, cpus)?;
+    let rsdp = acpi::write(&vm.mem, cpus, fabric.viot())?;
     let entry = boot::load(&vm.mem, config, rsdp)?;
     let stdin = input.map(Stdin::start).transpose()?;
     let exit = vm.run(cpus, entry, &fabric);

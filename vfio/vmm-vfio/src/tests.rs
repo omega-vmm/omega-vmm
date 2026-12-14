@@ -1,6 +1,4 @@
 use super::*;
-use crate::pci::config_space::{ConfigSpace, PciId, PortType};
-use crate::pci::{Msis, recording_irq};
 use pcie_spec::BAR0;
 use std::fs::File;
 use std::io::{self, Write};
@@ -9,12 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
+use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
+use vmm_pci::dma::{Mapper, Mapping};
+use vmm_pci::{Msis, recording_irq};
 
 #[derive(Debug, Default)]
 struct State {
     writes: Vec<(u64, Vec<u8>)>,
     msix: Vec<File>,
     resets: u32,
+    /// Each mapping's IOVA and length.
+    dma: Vec<(u64, u64)>,
 }
 
 /// A device with a 4 KiB BAR0 holding a 2-vector MSI-X table at 0x800.
@@ -89,6 +92,30 @@ impl Vfio for Fake {
         self.state.lock().unwrap().resets += 1;
         Ok(())
     }
+
+    fn mapper(&self) -> Box<dyn Mapper> {
+        Box::new(FakeDma(Arc::clone(&self.state)))
+    }
+}
+
+#[derive(Debug)]
+struct FakeDma(Arc<Mutex<State>>);
+
+impl Mapper for FakeDma {
+    fn map(&mut self, m: &Mapping, _file: &File, _offset: u64) -> io::Result<()> {
+        self.0.lock().unwrap().dma.push((m.iova, m.len));
+        Ok(())
+    }
+
+    fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
+        self.0.lock().unwrap().dma.retain(|&m| m != (iova, len));
+        Ok(())
+    }
+}
+
+fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
+    let ram = vmm_pci::dma::ram(std::slice::from_ref(&(0..0x1_0000))).unwrap();
+    VfioDevice::new(vfio_user(), pf, vfs, irq, &ram)
 }
 
 const PF: Cfg = Cfg::Type0 { function: 0 };
@@ -133,7 +160,7 @@ fn wait_for(msis: &Msis, n: usize) -> Vec<(u64, u32)> {
 fn bars_and_msix_are_the_vmms() {
     let (irq, msis) = recording_irq();
     let (pf, state) = fake(0xbeef);
-    let mut d = VfioDevice::new(vfio_user(), pf, Vec::new(), &irq);
+    let mut d = device(pf, Vec::new(), &irq);
     assert_eq!(read(&mut d, PF, 0), Some(0xbeef_1234));
     assert_eq!(read(&mut d, Cfg::Type0 { function: 1 }, 0), None);
 
@@ -170,10 +197,18 @@ fn bars_and_msix_are_the_vmms() {
 #[test]
 fn sriov_enables_vfs_behind_the_pf() {
     let (irq, _) = recording_irq();
-    let (pf, _) = fake(0xbeef);
+    let (pf, pf_state) = fake(0xbeef);
     let (vf0, _) = fake(0xbef0);
     let (vf1, vf1_state) = fake(0xbef0);
-    let mut d = VfioDevice::new(vfio_user(), pf, vec![vf0, vf1], &irq);
+    let mut d = device(pf, vec![vf0, vf1], &irq);
+    let at = Bdf::new(2, 0, 0);
+    let rids = |d: &VfioDevice| {
+        let mut out = Vec::new();
+        d.requesters(at, &mut out);
+        out.iter().map(|(b, _)| b.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(rids(&d), ["02:00.0"]);
+    assert_eq!(pf_state.lock().unwrap().dma, [(0, 0x1_0000)], "all of RAM");
 
     let ari = read(&mut d, PF, spec::EXT_CAPS).unwrap();
     assert_eq!(ari & 0xffff, u32::from(spec::EXT_CAP_ARI));
@@ -193,6 +228,7 @@ fn sriov_enables_vfs_behind_the_pf() {
     assert_eq!(read(&mut d, VF1, BAR0), Some(0), "VF BARs are the PF's");
     assert_eq!(read(&mut d, VF1, spec::COMMAND).unwrap() & spec::CMD_MEM, 0);
     assert_eq!(read(&mut d, Cfg::Type0 { function: 3 }, 0), None);
+    assert_eq!(rids(&d), ["02:00.0", "02:00.1", "02:00.2"]);
 
     assert!(mem_write(&mut d, 0xd000_1004, &[7]));
     assert_eq!(vf1_state.lock().unwrap().writes, [(4, vec![7])]);

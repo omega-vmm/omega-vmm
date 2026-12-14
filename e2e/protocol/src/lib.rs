@@ -1,0 +1,71 @@
+//! What an end-to-end test's guest tells the host running it, a line at a
+//! time on its console: each check that passed, the failure that ended the
+//! test, and each step where it waits for the host to act.
+
+use std::fmt;
+
+const PREFIX: &str = "e2e: ";
+
+/// A line of the protocol, as `T` describes it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line<T> {
+    Ok(T),
+    Fail(T),
+    Step(T),
+}
+
+impl<'a> Line<&'a str> {
+    /// The protocol line `line` is, if any.
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let rest = line.trim_end().strip_prefix(PREFIX)?;
+        match rest.split_once(' ')? {
+            ("ok", what) => Some(Self::Ok(what.trim_start())),
+            ("FAIL:", why) => Some(Self::Fail(why)),
+            ("step", name) => Some(Self::Step(name)),
+            _ => None,
+        }
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Line<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok(what) => write!(f, "{PREFIX}ok   {what}"),
+            Self::Fail(why) => write!(f, "{PREFIX}FAIL: {why}"),
+            Self::Step(name) => write!(f, "{PREFIX}step {name}"),
+        }
+    }
+}
+
+/// The steps, by the test that asks for them.
+pub mod step {
+    /// `fabric`: the host plugs a chip into sw0.1, unplugs it, plugs into
+    /// rp1 a switch with a chip in sw1.0, plugs a chip into sw1.1, and
+    /// unplugs rp1.
+    pub const PLUG_SW0_1: &str = "plug-sw0.1";
+    pub const UNPLUG_SW0_1: &str = "unplug-sw0.1";
+    pub const PLUG_RP1: &str = "plug-rp1";
+    pub const PLUG_SW1_1: &str = "plug-sw1.1";
+    pub const UNPLUG_RP1: &str = "unplug-rp1";
+
+    /// `virtio`: the host counts the tap queues virtio-net attached, while the
+    /// guest holds them.
+    pub const PAIRS: &str = "pairs";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Line;
+
+    #[test]
+    fn lines_parse_as_they_print() {
+        for line in [
+            Line::Ok("sum = 3"),
+            Line::Fail("no"),
+            Line::Step("plug-rp1"),
+        ] {
+            assert_eq!(Line::parse(&line.to_string()), Some(line));
+        }
+        assert_eq!(Line::parse("[ 1.0] e2e: ok   x"), None);
+    }
+}

@@ -1,0 +1,318 @@
+//! Boots a guest for an end-to-end test, runs `e2e-guest` there, and exits
+//! with its status. Logs go to build/TEST/.
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use pcie_e2e_protocol::Line;
+use pcie_e2e_protocol::step::{PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const TIMEOUT: Duration = Duration::from_mins(2);
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[command(subcommand)]
+    test: Test,
+}
+
+#[derive(Subcommand, Debug)]
+enum Test {
+    /// CHIP behind root port rp0 and its IOMMU. Arguments after CHIP go to
+    /// its server: $SIM if set, else target/release/vfio-user-CHIP.
+    Chip {
+        chip: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        server_args: Vec<String>,
+    },
+    /// SR-IOV and hot-plug on accel0 chips behind switches.
+    Fabric,
+    /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
+    /// multi-queue tap pcie-mq0. With 4 queue pairs and 2 vCPUs the guest
+    /// uses 2, and only their tap queues may be attached.
+    Virtio,
+}
+
+fn main() -> ExitCode {
+    let status = match Args::parse().test {
+        Test::Chip { chip, server_args } => self::chip(&chip, &server_args),
+        Test::Fabric => fabric(),
+        Test::Virtio => virtio(),
+    };
+    match status {
+        Ok(status) => ExitCode::from(status),
+        Err(e) => {
+            eprintln!("e2e: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What the guest checks of `chip`: its class of device, and what the chip
+/// presents.
+fn guest_test(chip: &str) -> Result<&'static str> {
+    Ok(match chip {
+        "accel0" => "accel",
+        "nvme0" => "nvme --model 'pcie nvme0' --serial 0001 --sectors 2048",
+        "virtio_blk0" => "virtio-blk --serial 0001 --sectors 2048",
+        "virtio_net0" => "virtio-net",
+        _ => bail!("no guest test for {chip}"),
+    })
+}
+
+fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
+    let test = guest_test(chip)?;
+    let mut run = Run::new(chip)?;
+    let sim = std::env::var_os("SIM")
+        .map_or_else(|| release(&format!("vfio-user-{chip}")), PathBuf::from);
+    let sock = run.server(&sim, "sim", server_args)?;
+    let mut vm = run.boot(
+        &format!("e2e-guest {test}"),
+        &[
+            "--root-port",
+            "id=rp0,iommu=on",
+            "--vfio-user",
+            &format!("socket={sock},bus=rp0"),
+        ],
+    )?;
+    vm.wait()
+}
+
+/// The hierarchy `e2e-guest fabric` describes, hot-plugging at each step it
+/// asks for.
+fn fabric() -> Result<u8> {
+    let mut run = Run::new("fabric")?;
+    let accel0 = release("vfio-user-accel0");
+    let mut sock = |name| run.server(&accel0, name, &[]);
+    let (pf, vf0, vf1) = (sock("pf")?, sock("vf0")?, sock("vf1")?);
+    let (hot0, hot1, hot2) = (sock("hot0")?, sock("hot1")?, sock("hot2")?);
+    let api = run.tmp.join("vmm.sock");
+    let api = api.to_str().context("a UTF-8 path")?;
+    let mut vm = run.boot(
+        "e2e-guest fabric",
+        &[
+            "--api-socket",
+            api,
+            "--root-port",
+            "id=rp0,iommu=on",
+            "--switch",
+            "id=sw0,bus=rp0,ports=2",
+            "--vfio-user",
+            &format!("socket={pf},bus=sw0.0,vfs={vf0}:{vf1}"),
+            "--root-port",
+            "id=rp1,iommu=on",
+        ],
+    )?;
+    let steps = [
+        (
+            PLUG_SW0_1,
+            vec![format!("plug sw0.1 --vfio-user socket={hot0}")],
+        ),
+        (UNPLUG_SW0_1, vec!["unplug sw0.1".to_owned()]),
+        (
+            PLUG_RP1,
+            vec![format!(
+                "plug rp1 --switch id=sw1,ports=2 --vfio-user socket={hot1},bus=sw1.0"
+            )],
+        ),
+        (
+            PLUG_SW1_1,
+            vec![format!("plug sw1.1 --vfio-user socket={hot2}")],
+        ),
+        // The guest checks the unplug, then powers off.
+        (
+            UNPLUG_RP1,
+            vec!["ports".to_owned(), "unplug --no-wait rp1".to_owned()],
+        ),
+    ];
+    for (step, commands) in steps {
+        if !vm.step(step) {
+            break;
+        }
+        for command in commands {
+            let status = Command::new(release("vmm-remote"))
+                .args(["--api-socket", api])
+                .args(command.split(' '))
+                .status()?;
+            ensure!(status.success(), "vmm-remote {command}");
+        }
+    }
+    vm.wait()
+}
+
+fn virtio() -> Result<u8> {
+    const TAP: &str = "pcie-mq0";
+    const SERIAL: &str = "vmm0";
+    const SECTORS: u64 = 4096;
+    let run = Run::new("virtio")?;
+    let disk = run.tmp.join("disk.img");
+    File::create(&disk)?.set_len(SECTORS << 9)?;
+    let mut vm = run.boot(
+        &format!("e2e-guest virtio --serial {SERIAL} --sectors {SECTORS}"),
+        &[
+            "--cpus",
+            "2",
+            "--root-port",
+            "id=rp0,iommu=on",
+            "--root-port",
+            "id=rp1",
+            "--disk",
+            &format!("path={},serial={SERIAL},bus=rp0", disk.display()),
+            "--net",
+            &format!("tap={TAP},queues=4,bus=rp1"),
+        ],
+    )?;
+    let attached = if vm.step(PAIRS) {
+        let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
+        let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
+        names.filter(|n| n.starts_with("rx-")).count()
+    } else {
+        0
+    };
+    let status = vm.wait()?;
+    if attached != 2 {
+        let why = format!("tap queues attached: got {attached}, want 2");
+        println!("{}", Line::Fail(why));
+        return Ok(1);
+    }
+    println!("{}", Line::Ok("tap queues attached = 2"));
+    Ok(status)
+}
+
+fn release(name: &str) -> PathBuf {
+    Path::new(TOP).join("target/release").join(name)
+}
+
+/// A test's servers and files: logs in build/NAME, sockets in a temporary
+/// directory.
+struct Run {
+    out: PathBuf,
+    tmp: PathBuf,
+    servers: Vec<Child>,
+}
+
+impl Run {
+    fn new(name: &str) -> Result<Self> {
+        let out = Path::new(TOP).join("build").join(name);
+        fs::create_dir_all(&out)?;
+        let out = out.canonicalize()?;
+        let tmp = std::env::temp_dir().join(format!("pcie-{name}.{}", std::process::id()));
+        fs::create_dir_all(&tmp)?;
+        let servers = Vec::new();
+        Ok(Self { out, tmp, servers })
+    }
+
+    /// Starts the chip server `program` on NAME.sock, which it returns, and
+    /// logs to NAME.log.
+    fn server(&mut self, program: &Path, name: &str, args: &[String]) -> Result<String> {
+        let sock = self.tmp.join(format!("{name}.sock"));
+        let log = File::create(self.out.join(format!("{name}.log")))?;
+        let child = Command::new(program)
+            .arg("--socket")
+            .arg(&sock)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .with_context(|| program.display().to_string())?;
+        self.servers.push(child);
+        Ok(sock.to_str().context("a UTF-8 path")?.to_owned())
+    }
+
+    /// Boots a guest that runs `command`, with `args` for vmm, its console
+    /// echoed and kept in console.log.
+    fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
+        let build = Path::new(TOP).join("build");
+        let mut child = Command::new(release("vmm"))
+            .arg("--kernel")
+            .arg(build.join("vmlinuz"))
+            .arg("--initramfs")
+            .arg(build.join("guest.cpio"))
+            .arg("--cmdline")
+            .arg(format!("console=hvc0 panic=-1 run=\"{command}\""))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("vmm")?;
+        let stdout = child.stdout.take().context("vmm's output")?;
+        let mut console = File::create(self.out.join("console.log"))?;
+        let (lines, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let echoed = std::io::stdout().write_all(&line);
+                if echoed.and_then(|()| console.write_all(&line)).is_err() {
+                    break;
+                }
+                // Nobody listens once the steps are done.
+                drop(lines.send(String::from_utf8_lossy(&line).into_owned()));
+                line.clear();
+            }
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        Ok(Vm {
+            child,
+            lines: rx,
+            deadline,
+        })
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        for s in &mut self.servers {
+            drop(s.kill());
+            drop(s.wait());
+        }
+        drop(fs::remove_dir_all(&self.tmp));
+        eprintln!("logs: {}", self.out.display());
+    }
+}
+
+struct Vm {
+    child: Child,
+    lines: Receiver<String>,
+    deadline: Instant,
+}
+
+impl Vm {
+    /// Waits for the guest to ask for step `name`; false if it stopped
+    /// first.
+    fn step(&self, name: &str) -> bool {
+        while let Some(left) = self.deadline.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(line) if Line::parse(&line) == Some(Line::Step(name)) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// The guest's exit status.
+    fn wait(&mut self) -> Result<u8> {
+        while Instant::now() < self.deadline {
+            if let Some(status) = self.child.try_wait()? {
+                let code = status.code().and_then(|c| u8::try_from(c).ok());
+                return code.with_context(|| format!("vmm: {status}"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        bail!("timed out")
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
