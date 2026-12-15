@@ -6,23 +6,27 @@
 //! those of the VFs the PF has enabled. A function the IOMMU lets use
 //! Address Translation Services has its Translation Requests answered from
 //! its mappings, and its translated requests reach guest RAM; the IOMMU's
-//! Device-TLB invalidations go down the link as Invalidate Requests. If the
-//! link goes down, the device is gone.
+//! Device-TLB invalidations go down the link as Invalidate Requests. The
+//! hierarchy routes the device's requests for its peers' memory to them,
+//! and their completions back. If the link goes down, the device is gone.
 
 use anyhow::Context;
 use log::warn;
 use pci_spec::{self as spec, sriov};
 use pcie_link::ats::Translation;
-use pcie_link::tlp::{self, Completion, CplStatus, Request};
-use pcie_link::{DownstreamPort, Host};
+use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
+use pcie_link::{DownstreamPort, Host, Route};
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, IommuMemory, Permissions};
+use vm_memory::{
+    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, IommuMemory, Permissions,
+};
 use vmm_api::config::{self, PcieLink};
 use vmm_pci::dma::{self, DeviceTlb, Requester};
+use vmm_pci::routing::{self, AcsViolation, Destination, Routing};
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 
 /// How long a device that is still starting has to listen.
@@ -63,14 +67,27 @@ impl DeviceTlb for Atc {
 }
 
 /// What the device's requests reach: guest memory through the requester's
-/// IOMMU mappings, or at the addresses they translate to, and the MSI
-/// window.
+/// IOMMU mappings, or at the addresses they translate to, the MSI window,
+/// and the devices on its peers' links.
 struct Upward {
+    /// The link the device's requests come up.
+    link: Arc<OnceLock<Weak<DownstreamPort>>>,
+    routing: Arc<RwLock<Routing>>,
     functions: Arc<Functions>,
     ram: GuestMemoryMmap,
     irq: Irq,
     msi: RangeInclusive<u64>,
-    gone: Box<dyn Fn() + Send>,
+    events: Box<dyn Fn(Event) + Send>,
+}
+
+/// What the link tells the VMM, from a thread that cannot lock the
+/// hierarchy.
+#[derive(Debug)]
+pub enum Event {
+    /// The far end closed the link: the device may be gone.
+    Gone,
+    /// A port blocked a request from the device.
+    AcsViolation(AcsViolation),
 }
 
 impl Upward {
@@ -93,7 +110,145 @@ impl Upward {
     }
 }
 
+impl Upward {
+    /// Where the Root Complex sends a request from `requester` for `addr`
+    /// that is not for memory or an interrupt: the peer that claims the
+    /// address the IOMMU translates it to, unless `translated` already.
+    fn root_complex(
+        &self,
+        routing: &Routing,
+        requester: Bdf,
+        addr: u64,
+        translated: bool,
+        iommu: bool,
+        write: bool,
+    ) -> Option<(Arc<DownstreamPort>, u64)> {
+        if !translated && self.msi.contains(&addr) {
+            return None;
+        }
+        let at = if translated || !iommu {
+            addr
+        } else {
+            let mem = self.memory(requester)?;
+            let (page, perm) = mem.iommu().translation(addr)?;
+            let needed = if write {
+                Permissions::Write
+            } else {
+                Permissions::Read
+            };
+            if !perm.allow(needed) {
+                return None;
+            }
+            page | addr & 0xfff
+        };
+        if self.ram.address_in_range(GuestAddress(at)) {
+            return None;
+        }
+        let peer = routing.downstream(at)?;
+        (!translated || self.translates(requester)).then_some((peer, at))
+    }
+}
+
+/// `req` sent on at `addr`, untranslated.
+fn at(req: &DeviceRequest, addr: u64) -> DeviceRequest {
+    match req.clone() {
+        DeviceRequest::Read {
+            requester,
+            tag,
+            len,
+            ..
+        } => DeviceRequest::Read {
+            requester,
+            tag,
+            addr,
+            len,
+            translated: false,
+        },
+        DeviceRequest::Write {
+            requester, data, ..
+        } => DeviceRequest::Write {
+            requester,
+            addr,
+            data,
+            translated: false,
+        },
+        other @ (DeviceRequest::Translate { .. } | DeviceRequest::InvalidateCompletion { .. }) => {
+            other
+        }
+    }
+}
+
+/// Sends `req`, as `sent`, down `peer`'s link.
+fn forward(peer: &DownstreamPort, req: &DeviceRequest, sent: &DeviceRequest) -> Route {
+    log::debug!("{req} -> peer");
+    match peer.forward(sent.encode()) {
+        Ok(()) => Route::Forwarded,
+        Err(e) => {
+            warn!("{req} to a peer: {e}");
+            Route::Rejected(CplStatus::UnsupportedRequest)
+        }
+    }
+}
+
 impl Host for Upward {
+    fn route(&mut self, req: &DeviceRequest) -> Route {
+        let (requester, addr, translated, write) = match *req {
+            DeviceRequest::Read {
+                requester,
+                addr,
+                translated,
+                ..
+            } => (requester, addr, translated, false),
+            DeviceRequest::Write {
+                requester,
+                addr,
+                translated,
+                ..
+            } => (requester, addr, translated, true),
+            DeviceRequest::Translate { .. } | DeviceRequest::InvalidateCompletion { .. } => {
+                return Route::RootComplex;
+            }
+        };
+        let Some(link) = self.link.get().and_then(Weak::upgrade) else {
+            return Route::RootComplex;
+        };
+        let routing = self.routing.read().unwrap();
+        match routing.upstream(&link, requester, addr, translated) {
+            Destination::Peer(peer) => forward(&peer, req, req),
+            Destination::Rejected(status) => Route::Rejected(status),
+            Destination::AcsViolation { port } => {
+                let mut header = [0; 4];
+                let tlp = req.encode();
+                let logged = tlp::header(&tlp);
+                header[..logged.len()].copy_from_slice(logged);
+                let completed = matches!(req, DeviceRequest::Read { .. });
+                (self.events)(Event::AcsViolation(AcsViolation {
+                    port,
+                    header,
+                    completed,
+                }));
+                Route::Rejected(CplStatus::CompleterAbort)
+            }
+            Destination::RootComplex { iommu } => {
+                match self.root_complex(&routing, requester, addr, translated, iommu, write) {
+                    Some((peer, at_addr)) => forward(&peer, req, &at(req, at_addr)),
+                    None => Route::RootComplex,
+                }
+            }
+        }
+    }
+
+    fn route_completion(&mut self, cpl: Completion) {
+        let link = self.routing.read().unwrap().requester(cpl.requester);
+        let sent = link.map_or_else(
+            || Err(io::ErrorKind::NotFound.into()),
+            |link| link.forward(cpl.encode()),
+        );
+        if let Err(e) = sent {
+            warn!("{cpl} for {}: {e}", cpl.requester);
+        }
+    }
+
     fn read(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
         let mem = self.memory(requester);
         mem.is_some_and(|m| m.read_slice(data, GuestAddress(addr)).is_ok())
@@ -147,31 +302,37 @@ impl Host for Upward {
     }
 
     fn link_down(&mut self) {
-        (self.gone)();
+        (self.events)(Event::Gone);
     }
 }
 
 impl LinkDevice {
-    /// A write to `msi` is an interrupt. Calls `gone` if the far end
-    /// closes the link, from another thread.
+    /// A write to `msi` is an interrupt. Calls `events`, from another
+    /// thread, if the far end closes the link or a port blocks a request.
+    /// The device's requests for its peers route as `routing` says.
     pub fn connect(
         config: PcieLink,
         irq: Irq,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
-        gone: Box<dyn Fn() + Send>,
+        routing: Arc<RwLock<Routing>>,
+        events: Box<dyn Fn(Event) + Send>,
     ) -> anyhow::Result<Self> {
         let functions = Arc::new(Functions(RwLock::default()));
+        let this = Arc::new(OnceLock::new());
         let up = Upward {
+            link: Arc::clone(&this),
+            routing,
             functions: Arc::clone(&functions),
             ram: ram.clone(),
             irq,
             msi,
-            gone,
+            events,
         };
         let link = DownstreamPort::connect(&config.addr, CONNECT_TIMEOUT, up)
             .with_context(|| config.addr.to_string())?;
         let link = Arc::new(link);
+        this.set(Arc::downgrade(&link)).expect("a new link");
         (functions.0.write().unwrap()).insert(0, memory(ram, &link));
         Ok(Self {
             config,
@@ -300,6 +461,10 @@ impl PciDevice for LinkDevice {
 
     fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::PcieLink(self.config.clone()))
+    }
+
+    fn routing(&self) -> Option<routing::Node> {
+        Some(routing::Node::Link(Arc::clone(&self.link)))
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {

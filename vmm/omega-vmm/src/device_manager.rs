@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
@@ -15,9 +15,10 @@ use vmm_api::config::{self, Device, PortError, Status};
 use vmm_pci::config_space::PortType;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
+use vmm_pci::routing::{AcsViolation, Routing};
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
-use vmm_pcie_link::LinkDevice;
+use vmm_pcie_link::{Event, LinkDevice};
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 use vmm_vtd::RemappingUnit;
@@ -70,20 +71,28 @@ pub(crate) struct DeviceManager {
     doorbells: Mutex<Vec<Doorbell>>,
     /// The IOMMU, if a root port has one.
     iommu: OnceLock<Iommu>,
-    /// Signals that a device may be gone without being unplugged.
-    gone: Sender<()>,
+    /// How requests from the devices on links route, for their links.
+    routing: Arc<RwLock<Routing>>,
+    /// What devices on links signal: one may be gone without being
+    /// unplugged, or a port blocked its request.
+    events: Sender<Event>,
 }
 
 impl DeviceManager {
-    /// With a thread that empties the slots of devices that are gone.
+    /// With a thread that empties the slots of devices that are gone, and
+    /// has ports log the ACS Violations they detect.
     pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Arc<Self> {
-        let (gone, rx) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
         Arc::new_cyclic(|dm: &Weak<Self>| {
             let dm = Weak::clone(dm);
             thread::spawn(move || {
-                while rx.recv().is_ok() {
-                    if let Some(dm) = dm.upgrade() {
-                        dm.detect_removals();
+                while let Ok(event) = rx.recv() {
+                    let Some(dm) = dm.upgrade() else {
+                        continue;
+                    };
+                    match event {
+                        Event::Gone => dm.detect_removals(),
+                        Event::AcsViolation(v) => dm.acs_violation(&v),
                     }
                 }
             });
@@ -95,7 +104,8 @@ impl DeviceManager {
                 io_events,
                 doorbells: Mutex::default(),
                 iommu: OnceLock::new(),
-                gone,
+                routing: Arc::default(),
+                events,
             }
         })
     }
@@ -109,6 +119,14 @@ impl DeviceManager {
         }
         root.route_errors();
         self.sync(&root);
+    }
+
+    fn acs_violation(&self, v: &AcsViolation) {
+        let mut root = self.root.lock().unwrap();
+        if let Some(port) = root.port(&v.port) {
+            port.acs_violation(v.header, v.completed);
+            root.route_errors();
+        }
     }
 
     /// Puts a virtio device the VMM makes itself in the next slot of bus 0;
@@ -136,9 +154,11 @@ impl DeviceManager {
         }
     }
 
-    /// Tells the hypervisor and the IOMMU what `root` now reaches.
+    /// Tells the hypervisor, the IOMMU and the links what `root` now
+    /// reaches.
     fn sync(&self, root: &RootComplex) {
         self.sync_doorbells(root);
+        *self.routing.write().unwrap() = root.routing();
         match self.iommu.get() {
             Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(root.translated()),
             Some(Iommu::Intel(unit)) => unit.sync(root.translated()),
@@ -323,9 +343,16 @@ impl DeviceManager {
             }
             Device::PcieLink(l) => {
                 ensure!(!on_bus0, "PCIe link {}: a link goes in a port", l.addr);
-                let gone = self.gone.clone();
-                let gone = Box::new(move || _ = gone.send(()));
-                let dev = LinkDevice::connect(l.clone(), self.irq.clone(), &self.mem, MSI, gone)?;
+                let events = self.events.clone();
+                let events = Box::new(move |e| drop(events.send(e)));
+                let dev = LinkDevice::connect(
+                    l.clone(),
+                    self.irq.clone(),
+                    &self.mem,
+                    MSI,
+                    Arc::clone(&self.routing),
+                    events,
+                )?;
                 Box::new(dev)
             }
             Device::VfioUser(v) => {

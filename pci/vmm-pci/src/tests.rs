@@ -567,3 +567,80 @@ fn a_root_port_logs_its_own_uncorrectable_errors() {
     );
     assert_eq!(msis.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn an_acs_violation_is_logged_as_section_6_12_5_says() {
+    let (irq, _) = recording_irq();
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+        .unwrap();
+    let root = Bdf::new(0, 1, 0);
+    let header = [0x0000_0001, 0x0300_07ff, 0xc010_0000, 0];
+    let violate = |rc: &mut RootComplex, completed| {
+        rc.port("rp0").unwrap().acs_violation(header, completed);
+        rc.route_errors();
+        read(rc, root, AER + aer::ROOT_STATUS)
+    };
+    let at = devctl(&mut rc, root);
+    let status = |rc: &mut RootComplex| {
+        let cor = read(rc, root, AER + aer::COR_STATUS);
+        let uncor = read(rc, root, AER + aer::UNCOR_STATUS);
+        let devctl = read(rc, root, at);
+        write(rc, root, AER + aer::COR_STATUS, cor);
+        write(rc, root, AER + aer::UNCOR_STATUS, uncor);
+        write(rc, root, at, devctl);
+        (cor, uncor, devctl >> 16)
+    };
+    let header_log = |rc: &mut RootComplex| {
+        (0..4)
+            .map(|i| read(rc, root, AER + aer::HEADER_LOG + 4 * i))
+            .collect::<Vec<_>>()
+    };
+    report_errors(
+        &mut rc,
+        root,
+        pcie::COR_ERR | pcie::NONFATAL_ERR | pcie::FATAL_ERR,
+    );
+
+    // Completed with CA, it is an Advisory Non-Fatal Error, masked at reset.
+    assert_eq!(violate(&mut rc, true), 0);
+    assert_eq!(
+        status(&mut rc),
+        (1 << 13, 0, 0b0001),
+        "Correctable Error Detected"
+    );
+    let abort = spec::STATUS_SIGNALED_TARGET_ABORT;
+    assert_ne!(read(&mut rc, root, spec::SECONDARY_STATUS) & abort, 0);
+    write(&mut rc, root, spec::SECONDARY_STATUS, abort);
+    assert_eq!(
+        read(&mut rc, root, spec::SECONDARY_STATUS) & abort,
+        0,
+        "RW1C"
+    );
+
+    write(&mut rc, root, AER + aer::COR_MASK, 1 << 14);
+    assert_eq!(violate(&mut rc, true), aer::ROOT_COR, "ERR_COR");
+    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 21);
+    assert_eq!(header_log(&mut rc), header);
+    assert_eq!(status(&mut rc), (1 << 13, 1 << 21, 0b0001));
+    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+
+    // A posted request is no advisory case: ERR_NONFATAL, or as its
+    // severity says.
+    assert_eq!(
+        violate(&mut rc, false),
+        aer::ROOT_UNCOR | aer::ROOT_NONFATAL
+    );
+    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0010));
+    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    write(&mut rc, root, AER + aer::UNCOR_SEVERITY, 1 << 21);
+    let fatal = aer::ROOT_UNCOR | aer::ROOT_FIRST_FATAL | aer::ROOT_FATAL;
+    assert_eq!(violate(&mut rc, true), fatal, "fatal, so not advisory");
+    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
+    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+
+    // Masked, it is still logged, and Device Status still says so.
+    write(&mut rc, root, AER + aer::UNCOR_MASK, 1 << 21);
+    assert_eq!(violate(&mut rc, false), 0);
+    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
+}

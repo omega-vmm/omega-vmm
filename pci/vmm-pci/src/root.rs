@@ -1,5 +1,6 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
+use super::routing::Routing;
 use super::{Access, Bdf, Bus, ConfigRequest, Doorbell, HOST_BRIDGE, PciDevice};
 use crate::dma::Requester;
 use anyhow::{Context, Result, ensure};
@@ -205,6 +206,11 @@ impl RootComplex {
             }
         }
         out
+    }
+
+    /// How requests and completions from below the root ports route.
+    pub fn routing(&self) -> Routing {
+        Routing::new(self.devices().filter_map(PciDevice::routing).collect())
     }
 
     pub fn ports(&self) -> Vec<Status> {

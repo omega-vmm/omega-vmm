@@ -45,6 +45,16 @@ pub enum Request {
 
 const FMT_4DW: u32 = 0b001;
 const FMT_DATA: u32 = 0b010;
+
+/// The header of `tlp`: 4 DWs if its Fmt says so, else 3.
+///
+/// # Panics
+///
+/// If `tlp` is shorter than its header.
+pub fn header(tlp: &[u32]) -> &[u32] {
+    let fmt = tlp[0] >> 29;
+    &tlp[..if fmt & FMT_4DW != 0 { 4 } else { 3 }]
+}
 const TYPE_MEM: u32 = 0b00000;
 const TYPE_CFG0: u32 = 0b00100;
 const TYPE_CPL: u32 = 0b01010;
@@ -453,6 +463,63 @@ impl DeviceRequest {
     }
 }
 
+impl DeviceRequest {
+    /// The TLP, as the hierarchy routes it on to the completer; an Invalidate
+    /// Completion goes to the Root Complex.
+    pub fn encode(&self) -> Vec<u32> {
+        match *self {
+            Self::Read {
+                requester,
+                tag,
+                addr,
+                len,
+                translated,
+            } => at(Request::read(addr, len).encode(requester, tag), translated),
+            Self::Write {
+                requester,
+                addr,
+                ref data,
+                translated,
+            } => at(Request::write(addr, data).encode(requester, 0), translated),
+            Self::Translate {
+                requester,
+                tag,
+                addr,
+                write,
+            } => {
+                let req = Request::MemRd {
+                    addr,
+                    len: 2,
+                    first_be: 0xf,
+                    last_be: 0xf,
+                };
+                let mut tlp = req.encode(requester, tag);
+                tlp[0] |= AT_TRANSLATION_REQUEST << 10;
+                *tlp.last_mut().unwrap() |= if write { 0 } else { NW };
+                tlp
+            }
+            Self::InvalidateCompletion {
+                requester,
+                itags,
+                count,
+            } => vec![
+                FMT_4DW << 29 | TYPE_MSG_ID << 24,
+                u32::from(requester.id()) << 16 | INVALIDATE_COMPLETION,
+                u32::from(crate::ROOT.id()) << 16 | u32::from(count & 7),
+                itags,
+            ],
+        }
+    }
+}
+
+/// `tlp`, a memory request, with a translated address if `translated`.
+fn at(mut tlp: Vec<u32>, translated: bool) -> Vec<u32> {
+    if translated {
+        tlp[0] |= AT_TRANSLATED << 10;
+    }
+    tlp
+}
+
 impl fmt::Display for DeviceRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = |translated: bool| if translated { " translated" } else { "" };
@@ -850,6 +917,40 @@ mod tests {
             })
         );
         assert!(DeviceRequest::decode(&[0x2000_0c01, 0x0201_000f, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn device_requests_route_on_as_they_came() {
+        let requester = Bdf::new(2, 0, 1);
+        let reqs = [
+            DeviceRequest::Read {
+                requester,
+                tag: 9,
+                addr: 0x1_2345_6780,
+                len: 128,
+                translated: true,
+            },
+            DeviceRequest::Write {
+                requester,
+                addr: 0x8000_0003,
+                data: vec![1, 2, 3, 4, 5, 6],
+                translated: false,
+            },
+            DeviceRequest::Translate {
+                requester,
+                tag: 1,
+                addr: 0x4000,
+                write: false,
+            },
+            DeviceRequest::InvalidateCompletion {
+                requester,
+                itags: 0x30,
+                count: 2,
+            },
+        ];
+        for req in reqs {
+            assert_eq!(DeviceRequest::decode(&req.encode()), Ok(req));
+        }
     }
 
     #[test]

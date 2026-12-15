@@ -1,6 +1,6 @@
 use crate::ats::Translation;
-use crate::tlp::{self, Completion, Request};
-use crate::{Addr, Host, Message, ROOT, Stream};
+use crate::tlp::{self, Completion, DeviceRequest, Request};
+use crate::{Addr, Host, Message, ROOT, Route, Stream};
 use log::{debug, warn};
 use pci_spec::Bdf;
 use std::collections::BTreeMap;
@@ -14,20 +14,27 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The downstream port above a device: requests go down to it, and its own
 /// requests are served, on a thread of their own, until the link closes.
+///
+/// What the hierarchy routes to the device from its peers goes down too.
 #[derive(Debug)]
 pub struct DownstreamPort {
-    tx: Mutex<Stream>,
     shared: Arc<Shared>,
     reader: Option<JoinHandle<()>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
+    /// Whole messages, whichever thread sends them.
+    tx: Mutex<Stream>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Shared {
+    fn send(&self, m: &Message) -> io::Result<()> {
+        m.write(&mut self.tx.lock().unwrap())
+    }
+
     fn update(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
         self.changed.notify_all();
@@ -98,17 +105,17 @@ impl DownstreamPort {
                 s => break s?,
             }
         };
-        let shared = Arc::<Shared>::default();
+        let rx = stream.try_clone()?;
+        let shared = Arc::new(Shared {
+            tx: Mutex::new(stream),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
         let reader = {
-            let (rx, tx, shared) = (
-                stream.try_clone()?,
-                stream.try_clone()?,
-                Arc::clone(&shared),
-            );
-            std::thread::spawn(move || serve(rx, tx, &shared, host))
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || serve(rx, &shared, host))
         };
         Ok(Self {
-            tx: Mutex::new(stream),
             shared,
             reader: Some(reader),
         })
@@ -124,7 +131,13 @@ impl DownstreamPort {
     }
 
     fn send(&self, m: &Message) -> io::Result<()> {
-        m.write(&mut self.tx.lock().unwrap())
+        self.shared.send(m)
+    }
+
+    /// Sends `tlp` down the link as the hierarchy routes it there from a
+    /// peer: a request for the device, or a completion of one of its own.
+    pub fn forward(&self, tlp: Vec<u32>) -> io::Result<()> {
+        self.send(&Message::Tlp(tlp))
     }
 
     pub fn post(&self, req: &Request) -> io::Result<()> {
@@ -203,7 +216,7 @@ impl DownstreamPort {
 impl Drop for DownstreamPort {
     fn drop(&mut self) {
         self.state().closing = true;
-        drop(self.tx.lock().unwrap().shutdown());
+        drop(self.shared.tx.lock().unwrap().shutdown());
         if let Some(reader) = self.reader.take() {
             drop(reader.join());
         }
@@ -245,6 +258,14 @@ impl<H: Host> Host for Upstream<'_, H> {
         self.host.write_translated(requester, addr, data);
     }
 
+    fn route(&mut self, req: &DeviceRequest) -> Route {
+        self.host.route(req)
+    }
+
+    fn route_completion(&mut self, cpl: Completion) {
+        self.host.route_completion(cpl);
+    }
+
     fn invalidated(&mut self, _: Bdf, itags: u32) {
         self.shared.update(|s| s.invalidated |= itags);
     }
@@ -256,7 +277,7 @@ impl<H: Host> Host for Upstream<'_, H> {
 
 /// Collects the device's completions and serves its requests, until the
 /// link goes down.
-fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, host: H) {
+fn serve<H: Host>(mut rx: Stream, shared: &Shared, host: H) {
     let mut host = Upstream { host, shared };
     loop {
         let tlp = match Message::read(&mut rx) {
@@ -274,7 +295,7 @@ fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, host: H) {
         if !tlp::is_completion(&tlp) {
             let sent = crate::serve(&mut host, &tlp)
                 .into_iter()
-                .try_for_each(|cpl| Message::Tlp(cpl).write(&mut tx));
+                .try_for_each(|cpl| shared.send(&Message::Tlp(cpl)));
             if let Err(e) = sent {
                 warn!("link: {e}");
                 break;
@@ -282,7 +303,8 @@ fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, host: H) {
             continue;
         }
         match Completion::decode(&tlp) {
-            Ok(cpl) => shared.update(|s| s.receive(cpl)),
+            Ok(cpl) if cpl.requester == ROOT => shared.update(|s| s.receive(cpl)),
+            Ok(cpl) => host.route_completion(cpl),
             Err(e) => warn!("dropped: {e}"),
         }
     }

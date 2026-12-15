@@ -29,6 +29,8 @@ pub const CMD_MEM: u32 = 1 << 1;
 pub const CMD_BUS_MASTER: u32 = 1 << 2;
 pub const CMD_SERR: u32 = 1 << 8;
 pub const STATUS_CAP_LIST: u32 = 1 << 20;
+/// Signaled Target Abort, in Status and in Secondary Status.
+pub const STATUS_SIGNALED_TARGET_ABORT: u32 = 1 << 27;
 /// Signaled System Error in Status; Received System Error in Secondary
 /// Status.
 pub const STATUS_SYSTEM_ERROR: u32 = 1 << 30;
@@ -119,6 +121,9 @@ pub mod aer {
     pub const COR_MASK: u16 = 0x14;
     /// Advanced Error Capabilities and Control: the First Error Pointer.
     pub const CAP_CTRL: u16 = 0x18;
+    /// The header of the TLP of the error the First Error Pointer points
+    /// to, 4 DWs.
+    pub const HEADER_LOG: u16 = 0x1c;
     pub const ROOT_COMMAND: u16 = 0x2c;
     pub const ROOT_STATUS: u16 = 0x30;
     /// The first `ERR_COR`'s Requester ID, and in the upper half the first
@@ -144,9 +149,21 @@ pub mod acs {
     pub const CAP: u16 = 0x04;
     pub const LEN: u16 = 0x08;
 
-    /// Source Validation, Translation Blocking, P2P Request Redirect, P2P
-    /// Completion Redirect, Upstream Forwarding.
-    pub const PORT: u32 = 0x1f;
+    /// ACS Capability, and in its upper half the same bits of ACS Control.
+    pub const SOURCE_VALIDATION: u32 = 1 << 0;
+    pub const TRANSLATION_BLOCKING: u32 = 1 << 1;
+    pub const P2P_REQUEST_REDIRECT: u32 = 1 << 2;
+    pub const P2P_COMPLETION_REDIRECT: u32 = 1 << 3;
+    pub const UPSTREAM_FORWARDING: u32 = 1 << 4;
+    pub const DIRECT_TRANSLATED_P2P: u32 = 1 << 6;
+    /// What a Switch Downstream Port must implement, or a Root Port with
+    /// peer-to-peer traffic and ATS.
+    pub const PORT: u32 = SOURCE_VALIDATION
+        | TRANSLATION_BLOCKING
+        | P2P_REQUEST_REDIRECT
+        | P2P_COMPLETION_REDIRECT
+        | UPSTREAM_FORWARDING
+        | DIRECT_TRANSLATED_P2P;
 }
 
 /// The ATS Extended Capability: ATS Capability, and in its upper half ATS

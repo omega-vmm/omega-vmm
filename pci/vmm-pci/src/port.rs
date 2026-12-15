@@ -1,6 +1,8 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
-use super::{Access, Bdf, ConfigRequest, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT};
+use super::{
+    Access, Bdf, ConfigRequest, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, routing,
+};
 use crate::dma::Requester;
 use log::info;
 use pci_spec::{self as spec, acs, pcie};
@@ -26,11 +28,13 @@ pub struct Port {
     iommu: bool,
     /// A root port's NUMA node.
     numa: u8,
+    /// The ACS Extended Capability.
+    acs: u16,
 }
 
 impl Port {
-    /// With ACS, which isolates the slot's functions from their peers: the
-    /// VMM routes no DMA between devices.
+    /// With ACS, which can keep the slot's functions from reaching their
+    /// peers but through the Root Complex.
     pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
         let mut bridge = Bridge::new(pci, kind, port, Some(slot));
         let msi = bridge.cfg.msi_cap();
@@ -46,6 +50,7 @@ impl Port {
             asserted: false,
             iommu: false,
             numa: 0,
+            acs: cap,
         }
     }
 
@@ -135,6 +140,15 @@ impl Port {
     pub fn detect(&mut self, error: PortError) -> bool {
         info!("{}: {error}", self.id);
         self.bridge.detect(error)
+    }
+
+    /// Logs and signals an ACS Violation by a request from below with
+    /// `header`, which the port completed with CA if `completed`
+    /// (§6.12.5). The Root Complex's `route_errors` delivers the message
+    /// it sends.
+    pub fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
+        info!("{}: ACS Violation", self.id);
+        self.bridge.acs_violation(header, completed);
     }
 
     fn remove(&mut self) {
@@ -294,6 +308,17 @@ impl PciDevice for Port {
 
     fn iommu(&self) -> bool {
         self.iommu
+    }
+
+    fn routing(&self) -> Option<routing::Node> {
+        let below = self.link.as_ref().filter(|_| self.link_up());
+        Some(routing::Node::Port {
+            id: self.id.clone(),
+            bridge: self.bridge.routing(),
+            acs: self.bridge.cfg.u32(self.acs + acs::CAP) >> 16,
+            iommu: self.iommu,
+            below: below.and_then(|d| d.routing()).map(Box::new),
+        })
     }
 
     fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {

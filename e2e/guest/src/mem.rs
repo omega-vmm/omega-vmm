@@ -1,15 +1,17 @@
-//! Memory for a device to reach by DMA.
+//! Memory for a device to reach by DMA: anonymous pages, or a device's own,
+//! such as p2pmem.
 
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
 use vfio_ioctls::{DmaMapFlags, VfioIommufd};
 
 pub(crate) const PAGE: usize = 4096;
 
-/// Anonymous pages, present from the start.
+/// Pages mapped into this process, present from the start.
 #[derive(Debug)]
 pub(crate) struct Pages {
     ptr: NonNull<u8>,
@@ -17,12 +19,30 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    /// `n` anonymous pages.
     pub(crate) fn new(n: usize) -> Result<Self> {
+        Self::map_pages(n, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1)
+    }
+
+    /// `n` pages of `file`, shared with whatever else maps it.
+    pub(crate) fn of(file: &File, n: usize) -> Result<Self> {
+        Self::map_pages(n, libc::MAP_SHARED, file.as_raw_fd())
+    }
+
+    fn map_pages(n: usize, flags: i32, fd: i32) -> Result<Self> {
         let len = n * PAGE;
         let prot = libc::PROT_READ | libc::PROT_WRITE;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE;
         // SAFETY: a new mapping, overlapping nothing.
-        let p = unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) };
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                prot,
+                flags | libc::MAP_POPULATE,
+                fd,
+                0,
+            )
+        };
         ensure!(
             p != libc::MAP_FAILED,
             "mmap: {}",
@@ -34,6 +54,14 @@ impl Pages {
 
     pub(crate) fn addr(&self) -> u64 {
         self.ptr.as_ptr() as u64
+    }
+
+    /// The pages as a buffer for a system call to fill or take from, such as
+    /// `O_DIRECT` I/O, which a device then reaches by DMA.
+    pub(crate) const fn io_buf(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping, which lives as long as the borrow of `self`,
+        // and which the caller only hands to the kernel.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
     /// Lets the devices in `ioas` read and write these pages at `iova`.
@@ -51,12 +79,23 @@ impl Pages {
     }
 
     /// The device writes these behind the compiler's back, so every access
-    /// is volatile.
+    /// is volatile; and 8 bytes wide where it can be, since each access to a
+    /// device's own memory is a transaction.
     pub(crate) fn read(&self, at: usize, len: usize) -> Vec<u8> {
         assert!(at + len <= self.len);
-        // SAFETY: within the mapping, which lives as long as `self`.
-        (at..at + len)
-            .map(|i| unsafe { self.ptr.as_ptr().wrapping_add(i).read_volatile() })
+        let base = self.ptr.as_ptr().wrapping_add(at);
+        #[expect(clippy::cast_ptr_alignment, reason = "read so only if aligned")]
+        let words = base.cast::<u64>();
+        if !words.is_aligned() || !len.is_multiple_of(8) {
+            // SAFETY: within the mapping, which lives as long as `self`.
+            return (0..len)
+                .map(|i| unsafe { base.wrapping_add(i).read_volatile() })
+                .collect();
+        }
+        // SAFETY: aligned and within the mapping, which lives as long as
+        // `self`.
+        (0..len / 8)
+            .flat_map(|i| unsafe { words.wrapping_add(i).read_volatile() }.to_ne_bytes())
             .collect()
     }
 

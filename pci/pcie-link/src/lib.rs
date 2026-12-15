@@ -12,7 +12,7 @@ mod host;
 pub mod tlp;
 
 pub use downstream_port::DownstreamPort;
-pub use host::{Host, serve};
+pub use host::{Host, Route, serve};
 
 use pci_spec::Bdf;
 use serde::{Deserialize, Serialize};

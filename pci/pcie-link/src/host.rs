@@ -4,9 +4,35 @@ use crate::tlp::{self, Completion, CplStatus, DeviceRequest};
 use log::{debug, warn};
 use pci_spec::Bdf;
 
+/// Where the hierarchy above a link sends a memory request from below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// To the Root Complex, which completes it as `read`, `write` and their
+    /// translated forms do.
+    RootComplex,
+    /// The hierarchy sent it on to the peer it is for, which completes it.
+    Forwarded,
+    /// It goes nowhere: a read completes with this status.
+    Rejected(CplStatus),
+}
+
 /// What a device's requests reach: memory, and an MSI window among it; and
 /// if it is a Translation Agent, the translations it gives.
+///
+/// A hierarchy with peers below it also routes requests to them, and their
+/// completions back.
 pub trait Host {
+    /// Where `req`, a memory read or write, goes; by default to the Root
+    /// Complex.
+    fn route(&mut self, req: &DeviceRequest) -> Route {
+        _ = req;
+        Route::RootComplex
+    }
+    /// Routes `cpl`, for a peer's request, by its Requester ID; by default
+    /// it reaches no one.
+    fn route_completion(&mut self, cpl: Completion) {
+        warn!("dropped: {cpl} for {}", cpl.requester);
+    }
     /// False if `requester` cannot read all of it.
     fn read(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool;
     fn write(&mut self, requester: Bdf, addr: u64, data: &[u8]);
@@ -51,6 +77,13 @@ pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
         }
     };
     debug!("<- {req}");
+    if let DeviceRequest::Read { .. } | DeviceRequest::Write { .. } = req {
+        match host.route(&req) {
+            Route::RootComplex => {}
+            Route::Forwarded => return Vec::new(),
+            Route::Rejected(status) => return rejected(&req, status),
+        }
+    }
     match req {
         DeviceRequest::Write {
             requester,
@@ -95,16 +128,7 @@ pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
             if done {
                 tlp::read_completions(ROOT, requester, tag, addr, &data)
             } else {
-                let ur = Completion {
-                    completer: ROOT,
-                    status: CplStatus::UnsupportedRequest,
-                    byte_count: len as u16,
-                    requester,
-                    tag,
-                    lower_addr: addr as u8,
-                    data: Vec::new(),
-                };
-                vec![ur.encode()]
+                vec![failed(requester, tag, addr, len, CplStatus::UnsupportedRequest)]
             }
         }
         DeviceRequest::Translate {
@@ -128,4 +152,36 @@ pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
             Vec::new()
         }
     }
+}
+
+/// What becomes of `req` that goes nowhere: a read completes with `status`,
+/// and a write is dropped.
+fn rejected(req: &DeviceRequest, status: CplStatus) -> Vec<Vec<u32>> {
+    warn!("{status:?}: {req}");
+    match *req {
+        DeviceRequest::Read {
+            requester,
+            tag,
+            addr,
+            len,
+            ..
+        } => vec![failed(requester, tag, addr, len, status)],
+        DeviceRequest::Write { .. }
+        | DeviceRequest::Translate { .. }
+        | DeviceRequest::InvalidateCompletion { .. } => Vec::new(),
+    }
+}
+
+/// The completion of a read of `len` bytes at `addr` that failed with `status`.
+fn failed(requester: Bdf, tag: u8, addr: u64, len: usize, status: CplStatus) -> Vec<u32> {
+    let cpl = Completion {
+        completer: ROOT,
+        status,
+        byte_count: len as u16,
+        requester,
+        tag,
+        lower_addr: addr as u8,
+        data: Vec::new(),
+    };
+    cpl.encode()
 }

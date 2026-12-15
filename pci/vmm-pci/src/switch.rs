@@ -3,7 +3,7 @@ use super::config_space::PortType;
 use super::port::{self, Port};
 use super::{
     Access, Bdf, Bus, ConfigRequest, DOWNSTREAM_PORT, Doorbell, ErrorMessage, Irq, PciDevice,
-    UPSTREAM_PORT,
+    UPSTREAM_PORT, routing,
 };
 use crate::dma::Requester;
 use std::sync::Arc;
@@ -97,6 +97,14 @@ impl PciDevice for Switch {
         if let Some(bus) = self.upstream.secondary() {
             self.ports.requesters(bus, out);
         }
+    }
+
+    fn routing(&self) -> Option<routing::Node> {
+        let ports = self.ports.0.iter().filter_map(|p| p.routing());
+        Some(routing::Node::Switch {
+            upstream: self.upstream.routing(),
+            ports: ports.collect(),
+        })
     }
 
     fn ports(&self, _at: Option<Bdf>, out: &mut Vec<Status>) {

@@ -1,6 +1,6 @@
 use super::aer::{Aer, ErrorMessage};
 use super::config_space::{ConfigSpace, PciId, PortType};
-use super::{Access, Bdf, ConfigRequest};
+use super::{Access, Bdf, ConfigRequest, routing};
 use log::warn;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
@@ -31,6 +31,14 @@ impl Bridge {
     /// False if the port cannot detect `error`.
     pub(super) fn detect(&mut self, error: PortError) -> bool {
         self.aer.detect(&mut self.cfg, error)
+    }
+
+    /// An ACS Violation by a request from below with `header`, completed
+    /// with CA if `completed`.
+    pub(super) fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
+        let abort = spec::STATUS_SIGNALED_TARGET_ABORT;
+        self.cfg.update(spec::SECONDARY_STATUS, abort, true);
+        self.aer.acs_violation(&mut self.cfg, header, completed);
     }
 
     /// Routes Error Messages: this bridge's, at `at`, and those `received`
@@ -81,8 +89,13 @@ impl Bridge {
     }
 
     pub(super) fn forwards(&self, addr: u64) -> bool {
+        self.windows().iter().any(|w| w.contains(&addr))
+    }
+
+    /// The memory and prefetchable memory windows, if memory space is on.
+    fn windows(&self) -> Vec<RangeInclusive<u64>> {
         if !self.cfg.mem_enabled() {
-            return false;
+            return Vec::new();
         }
         let window = |lo: u32, hi_base: u32, hi_limit: u32| {
             let base = u64::from(hi_base) << 32 | u64::from(lo & 0xfff0) << 16;
@@ -95,7 +108,16 @@ impl Bridge {
             self.cfg.u32(spec::PREF_BASE_HI),
             self.cfg.u32(spec::PREF_LIMIT_HI),
         );
-        mem.contains(&addr) || pref.contains(&addr)
+        vec![mem, pref]
+    }
+
+    /// What the bridge forwards, to routing.
+    pub(super) fn routing(&self) -> routing::Bridge {
+        routing::Bridge {
+            windows: self.windows(),
+            buses: self.buses(),
+            master: self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0,
+        }
     }
 
     /// A register of the PCI Express Capability.

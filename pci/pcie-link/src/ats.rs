@@ -32,7 +32,7 @@ impl Translation {
     };
 
     /// The Translation Completion Data Entry, DWs as drawn (§ Figure
-    /// 10-14): Translated Address[63:32], then [31:12] with S, U, W and R.
+    /// 10-14): Translated Address bits 63:32, then 31:12 with S, U, W and R.
     pub fn entry(&self) -> [u32; 2] {
         let range = encode_range(self.addr, self.size);
         let flags = if self.read { R } else { 0 }

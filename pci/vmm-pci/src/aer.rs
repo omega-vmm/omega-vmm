@@ -6,7 +6,7 @@ use super::Bdf;
 use super::config_space::{ConfigSpace, PortType};
 use pci_spec::{
     self as spec, BRIDGE_CONTROL, BRIDGE_SERR, CMD_SERR, COMMAND, SECONDARY_STATUS,
-    STATUS_SYSTEM_ERROR, aer, pcie,
+    STATUS_SIGNALED_TARGET_ABORT, STATUS_SYSTEM_ERROR, aer, pcie,
 };
 use vmm_api::config::PortError;
 
@@ -35,9 +35,10 @@ const UNCORRECTABLE: u32 = 0x0077_f030;
 /// Protocol, Receiver Overflow, Malformed TLP and Uncorrectable Internal
 /// errors are fatal.
 const FATAL: u32 = 0x0046_2030;
+const ADVISORY_NONFATAL: u32 = 1 << 13;
 const CORRECTED_INTERNAL: u32 = 1 << 14;
-/// Every correctable error of `PortError`.
-const CORRECTABLE: u32 = 0x51c1;
+/// Every correctable error of `PortError`, and Advisory Non-Fatal.
+const CORRECTABLE: u32 = 0x71c1;
 
 /// Which status register `error` sets, and its bit there.
 const fn status(error: PortError) -> (bool, u32) {
@@ -101,9 +102,13 @@ impl Aer {
             uncorrectable,
         );
         cfg.w1c(cap + aer::COR_STATUS, CORRECTABLE);
-        cfg.reg(cap + aer::COR_MASK, CORRECTED_INTERNAL, CORRECTABLE);
+        let masked = CORRECTED_INTERNAL | ADVISORY_NONFATAL;
+        cfg.reg(cap + aer::COR_MASK, masked, CORRECTABLE);
         cfg.w1c(COMMAND, STATUS_SYSTEM_ERROR);
-        cfg.w1c(SECONDARY_STATUS, STATUS_SYSTEM_ERROR);
+        cfg.w1c(
+            SECONDARY_STATUS,
+            STATUS_SYSTEM_ERROR | STATUS_SIGNALED_TARGET_ABORT,
+        );
         if root {
             cfg.reg(cap + aer::ROOT_COMMAND, 0, 0x7);
             cfg.w1c(cap + aer::ROOT_STATUS, 0x7f);
@@ -121,6 +126,41 @@ impl Aer {
     /// Logs `error`, and unless masked or disabled, sends a message of
     /// its severity. False if this port cannot detect it.
     pub(super) fn detect(&mut self, cfg: &mut ConfigSpace, error: PortError) -> bool {
+        self.log(cfg, error, None)
+    }
+
+    /// Logs an ACS Violation by a request with `header`, as its Completer,
+    /// which sent a Completion with CA if `completed` (§6.12.5): if the
+    /// violation is non-fatal, then an Advisory Non-Fatal Error (§6.2.4.3).
+    pub(super) fn acs_violation(
+        &mut self,
+        cfg: &mut ConfigSpace,
+        header: [u32; 4],
+        completed: bool,
+    ) {
+        let fatal = cfg.u32(self.cap + aer::UNCOR_SEVERITY) & ACS_VIOLATION != 0;
+        if fatal || !completed {
+            self.log(cfg, PortError::AcsViolation, Some(header));
+            return;
+        }
+        let devctl = self.pcie + pcie::DEVCTL;
+        cfg.update(devctl, pcie::COR_ERR << pcie::DETECTED_SHIFT, true);
+        self.set(cfg, aer::COR_STATUS, ADVISORY_NONFATAL);
+        if cfg.u32(self.cap + aer::COR_MASK) & ADVISORY_NONFATAL != 0 {
+            return;
+        }
+        let logged = self.set(cfg, aer::UNCOR_STATUS, ACS_VIOLATION);
+        if cfg.u32(self.cap + aer::UNCOR_MASK) & ACS_VIOLATION == 0 {
+            self.first_error(cfg, logged, ACS_VIOLATION, Some(header));
+        }
+        if cfg.u32(devctl) & pcie::COR_ERR != 0 {
+            self.unsent.push(Severity::Correctable);
+        }
+    }
+
+    /// Logs `error`, of the TLP with `header` if it logs one, as Figure 6-2
+    /// has it. False if this port cannot detect it.
+    fn log(&mut self, cfg: &mut ConfigSpace, error: PortError, header: Option<[u32; 4]>) -> bool {
         let (correctable, bit) = status(error);
         let (status, mask, supported) = if correctable {
             (aer::COR_STATUS, aer::COR_MASK, CORRECTABLE)
@@ -130,34 +170,31 @@ impl Aer {
         if supported & bit == 0 {
             return false;
         }
-        let logged = cfg.u32(self.cap + status);
-        cfg.set_u32(self.cap + status, logged | bit);
+        let logged = self.set(cfg, status, bit);
         let devctl = self.pcie + pcie::DEVCTL;
         if bit == UNSUPPORTED_REQUEST {
             cfg.update(devctl, pcie::UR_DETECTED, true);
         }
-        if cfg.u32(self.cap + mask) & bit != 0 {
-            return true;
-        }
         let severity = if correctable {
             Severity::Correctable
+        } else if cfg.u32(self.cap + aer::UNCOR_SEVERITY) & bit == 0 {
+            Severity::NonFatal
         } else {
-            let first = self.cap + aer::CAP_CTRL;
-            if logged & 1 << (cfg.u32(first) & 0x1f) == 0 {
-                cfg.set_u32(first, bit.trailing_zeros());
-            }
-            if cfg.u32(self.cap + aer::UNCOR_SEVERITY) & bit == 0 {
-                Severity::NonFatal
-            } else {
-                Severity::Fatal
-            }
+            Severity::Fatal
         };
         let (enable, serr) = match severity {
             Severity::Correctable => (pcie::COR_ERR, false),
             Severity::NonFatal => (pcie::NONFATAL_ERR, cfg.u32(COMMAND) & CMD_SERR != 0),
             Severity::Fatal => (pcie::FATAL_ERR, cfg.u32(COMMAND) & CMD_SERR != 0),
         };
+        // Device Status logs it whatever the masks say.
         cfg.update(devctl, enable << pcie::DETECTED_SHIFT, true);
+        if cfg.u32(self.cap + mask) & bit != 0 {
+            return true;
+        }
+        if !correctable {
+            self.first_error(cfg, logged, bit, header);
+        }
         if cfg.u32(devctl) & enable != 0 || serr {
             self.unsent.push(severity);
         }
@@ -165,6 +202,26 @@ impl Aer {
             cfg.update(COMMAND, STATUS_SYSTEM_ERROR, true);
         }
         true
+    }
+
+    /// Sets `bit` in the status register at `status`; what it held before.
+    fn set(&self, cfg: &mut ConfigSpace, status: u16, bit: u32) -> u32 {
+        let logged = cfg.u32(self.cap + status);
+        cfg.set_u32(self.cap + status, logged | bit);
+        logged
+    }
+
+    /// Points the First Error Pointer at the uncorrectable error `bit`, and
+    /// logs `header`, unless it points at one still logged in `logged`.
+    fn first_error(&self, cfg: &mut ConfigSpace, logged: u32, bit: u32, header: Option<[u32; 4]>) {
+        let first = self.cap + aer::CAP_CTRL;
+        if logged & 1 << (cfg.u32(first) & 0x1f) != 0 {
+            return;
+        }
+        cfg.set_u32(first, bit.trailing_zeros());
+        for (i, dw) in (0..).zip(header.into_iter().flatten()) {
+            cfg.set_u32(self.cap + aer::HEADER_LOG + 4 * i, dw);
+        }
     }
 
     /// Sends the messages this port, at `at`, has yet to send, and

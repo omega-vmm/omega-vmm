@@ -1,7 +1,7 @@
 //! The end-to-end tests the guest runs, `e2e-guest TEST`: a check for each
 //! class of device, told what the device should present, which the chips
-//! and the VMM's own devices share; `fabric` for the VMM's PCI Express
-//! hierarchy; and `virtio` for its virtio devices. Each check prints a
+//! and the VMM's own devices share; `fabric` and `p2p` for the VMM's PCI
+//! Express hierarchy; and `virtio` for its virtio devices. Each check prints a
 //! `e2e_protocol` line. `topology` checks the CPU topology and NUMA nodes.
 
 mod accel;
@@ -11,6 +11,7 @@ mod fabric;
 mod mem;
 mod nvidia;
 mod nvme;
+mod p2p;
 mod pci;
 mod sys;
 mod topology;
@@ -62,6 +63,13 @@ enum Test {
     VirtioNet,
     /// SR-IOV and hot-plug on accel0s behind switches.
     Fabric,
+    /// Peer-to-peer DMA between two NVM Express controllers' namespaces and
+    /// Controller Memory Buffers.
+    P2p {
+        /// The controllers have ATS on: an IOMMU translates for them.
+        #[arg(long)]
+        ats: bool,
+    },
     /// The CPU topology, a NUMA node per socket, and virtio-blk on the
     /// last node.
     Topology {
@@ -87,6 +95,7 @@ fn main() -> ExitCode {
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Fabric => fabric::run(),
+        Test::P2p { ats } => p2p::run(ats),
         Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Virtio { disk } => virtio(&disk),
     };

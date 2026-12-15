@@ -43,6 +43,11 @@ enum Test {
     /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
     /// and PCI Express links on Unix sockets and TCP, behind VT-d.
     Fabric,
+    /// Two nvme0 chips under a switch, each moving data between its
+    /// namespace and the other's Controller Memory Buffer: peer to peer
+    /// through the switch; then behind VT-d, with ATS, where ACS redirects
+    /// them through the Root Complex.
+    P2p,
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
     /// and build/nvidia.cpio, behind an IOMMU.
     Vfio { device: String },
@@ -65,6 +70,7 @@ fn main() -> ExitCode {
     let status = match Args::parse().test {
         Test::Chip { chip, server_args } => self::chip(&chip, &server_args),
         Test::Fabric => fabric(),
+        Test::P2p => p2p(),
         Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
@@ -203,6 +209,48 @@ fn fabric() -> Result<u8> {
         }
     }
     vm.wait()
+}
+
+fn p2p() -> Result<u8> {
+    let nvme0 = release("omega-nvme0");
+    for iommu in [None, Some("intel")] {
+        let mut run = Run::new(if iommu.is_some() { "p2p-vt-d" } else { "p2p" })?;
+        let root_port = if iommu.is_some() {
+            "id=rp0,iommu=on"
+        } else {
+            "id=rp0"
+        };
+        let mut args = vec![
+            "--root-port".to_owned(),
+            root_port.to_owned(),
+            "--switch".to_owned(),
+            "id=sw0,bus=rp0,ports=2".to_owned(),
+        ];
+        for port in 0..2 {
+            let name = format!("nvme{port}");
+            let addr = format!("unix:{}", run.socket(&name)?);
+            let serial = format!("+serial={:04}", port + 1);
+            run.server(&nvme0, &name, "--pcie-link", &addr, &[serial])?;
+            args.extend([
+                "--pcie-link".to_owned(),
+                format!("addr={addr},bus=sw0.{port}"),
+            ]);
+        }
+        if let Some(iommu) = iommu {
+            args.extend(["--iommu".to_owned(), iommu.to_owned()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let test = if iommu.is_some() {
+            "e2e-guest p2p --ats"
+        } else {
+            "e2e-guest p2p"
+        };
+        let status = run.boot(test, &args)?.wait()?;
+        if status != 0 {
+            return Ok(status);
+        }
+    }
+    Ok(0)
 }
 
 fn vfio(device: &str) -> Result<u8> {

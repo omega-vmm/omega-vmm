@@ -10,6 +10,7 @@ pub mod config_space;
 pub mod dma;
 pub mod port;
 pub mod root;
+pub mod routing;
 pub mod switch;
 
 pub use aer::{ErrorMessage, Severity};
@@ -98,6 +99,11 @@ pub trait PciDevice: Send + fmt::Debug {
     /// Whether an IOMMU translates the requests of everything below.
     fn iommu(&self) -> bool {
         false
+    }
+    /// What this device is to the routing of requests and completions from
+    /// below the root ports; None if it routes none, as by default.
+    fn routing(&self) -> Option<routing::Node> {
+        None
     }
     /// Routes the Error Messages at or below this device, which is at
     /// `at`, toward the Root Complex: appends those it sends upstream.

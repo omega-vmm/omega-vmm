@@ -1,10 +1,12 @@
 use super::*;
+use pci_spec::acs;
 use pcie_link::{Addr, Message, ROOT};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use vmm_pci::dma::Mapping;
 use vmm_pci::recording_irq;
+use vmm_pci::routing::{AcsViolation, Bridge, Node};
 
 const DATA: u32 = 0x4433_2211;
 /// A write here has the device write `DATA` to `DMA` and send an MSI.
@@ -114,11 +116,42 @@ fn ram() -> GuestMemoryMmap {
     GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
 }
 
+/// A root port, for buses `buses` and the memory in `windows`, above `below`.
+fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below: Node) -> Node {
+    Node::Port {
+        id: "rp0".to_owned(),
+        bridge: Bridge {
+            windows,
+            buses: Some(buses),
+            master: true,
+        },
+        acs: 0,
+        iommu: false,
+        below: Some(Box::new(below)),
+    }
+}
+
+/// Connects to the device at `addr`, below a root port of its own.
+fn link_device(addr: Addr, ram: &GuestMemoryMmap, irq: Irq) -> LinkDevice {
+    let routing = Arc::default();
+    let d = LinkDevice::connect(
+        PcieLink { addr },
+        irq,
+        ram,
+        MSI,
+        Arc::clone(&routing),
+        Box::new(|_| ()),
+    )
+    .unwrap();
+    let below = d.routing().unwrap();
+    *routing.write().unwrap() = Routing::new(vec![root_port(1..=1, Vec::new(), below)]);
+    d
+}
+
 fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, vmm_pci::Msis) {
     let (addr, sent) = device();
     let (irq, msis) = recording_irq();
-    let d = LinkDevice::connect(PcieLink { addr }, irq, ram, MSI, Box::new(|| ())).unwrap();
-    (d, sent, msis)
+    (link_device(addr, ram, irq), sent, msis)
 }
 
 fn received(sent: &Receiver<Request>, n: usize) -> Vec<Request> {
@@ -231,13 +264,14 @@ fn enabled_vfs_are_requesters_of_their_own() {
     assert_eq!(functions(&d), [0], "reset disables the VFs");
 }
 
-/// A link to `addr` that signals when it is gone.
-fn watched(addr: Addr) -> (LinkDevice, Receiver<()>) {
-    let (tx, gone) = mpsc::channel();
+/// A link to `addr`, and what it signals.
+fn watched(addr: Addr) -> (LinkDevice, Receiver<Event>) {
+    let (tx, events) = mpsc::channel();
     let (irq, _) = recording_irq();
-    let on_gone = Box::new(move || tx.send(()).unwrap());
-    let d = LinkDevice::connect(PcieLink { addr }, irq, &ram(), MSI, on_gone).unwrap();
-    (d, gone)
+    let send = Box::new(move |e| tx.send(e).unwrap());
+    let routing = Arc::default();
+    let d = LinkDevice::connect(PcieLink { addr }, irq, &ram(), MSI, routing, send).unwrap();
+    (d, events)
 }
 
 #[test]
@@ -248,17 +282,18 @@ fn a_device_that_closes_its_link_is_gone() {
         drop(listener.accept().unwrap());
         drop(std::fs::remove_file(sock));
     });
-    let (d, gone) = watched(addr);
-    gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (d, events) = watched(addr);
+    let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(event, Event::Gone));
     assert!(!d.present());
 }
 
 #[test]
 fn a_link_the_port_closes_is_not_a_removal() {
-    let (d, gone) = watched(device().0);
+    let (d, events) = watched(device().0);
     assert!(d.present());
     drop(d);
-    assert!(gone.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
 }
 
 #[test]
@@ -295,11 +330,13 @@ fn translations_come_from_the_functions_mappings() {
     }]);
     let (irq, _) = recording_irq();
     let mut up = Upward {
+        link: Arc::default(),
+        routing: Arc::default(),
         functions: Arc::new(Functions(RwLock::new(BTreeMap::from([(0, mem)])))),
         ram: ram.clone(),
         irq,
         msi: MSI,
-        gone: Box::new(|| ()),
+        events: Box::new(|_| ()),
     };
     let mut b = [0; 4];
     assert_eq!(up.translate(EP, 0x10_1000, true), None, "no ATS");
@@ -323,4 +360,233 @@ fn translations_come_from_the_functions_mappings() {
         ram.read_obj::<u32>(GuestAddress(0x5000)).unwrap(),
         0x0101_0101
     );
+}
+
+/// A device that sends what the test gives it, and passes on what it
+/// receives; it completes a read with `DATA`.
+fn peer() -> (Addr, mpsc::Sender<Vec<u32>>, Receiver<Vec<u32>>) {
+    let (addr, sock) = socket();
+    let listener = addr.listen().unwrap();
+    let (to_send, send) = mpsc::channel::<Vec<u32>>();
+    let (got, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut link = listener.accept().unwrap();
+        drop(std::fs::remove_file(&sock));
+        let mut tx = link.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for tlp in send {
+                Message::Tlp(tlp).write(&mut tx).unwrap();
+            }
+        });
+        let mut tx = link.try_clone().unwrap();
+        while let Ok(Some(m)) = Message::read(&mut link) {
+            let Message::Tlp(tlp) = m else {
+                Message::Reset.write(&mut tx).unwrap();
+                continue;
+            };
+            if let Ok((Request::MemRd { addr, .. }, requester, tag)) = Request::decode(&tlp) {
+                let data = DATA.to_le_bytes();
+                for cpl in tlp::read_completions(EP, requester, tag, addr, &data) {
+                    Message::Tlp(cpl).write(&mut tx).unwrap();
+                }
+            }
+            got.send(tlp).unwrap();
+        }
+    });
+    (addr, to_send, received)
+}
+
+const A: Bdf = Bdf::new(2, 0, 0);
+const B_BAR: u64 = 0xc010_0000;
+const WAIT: Duration = Duration::from_secs(5);
+
+/// Devices A and B, on links below one switch.
+struct Peers {
+    routing: Arc<RwLock<Routing>>,
+    a: LinkDevice,
+    b: LinkDevice,
+    /// What A sends up its link.
+    a_send: mpsc::Sender<Vec<u32>>,
+    /// What comes down A's link, and B's.
+    a_got: Receiver<Vec<u32>>,
+    b_got: Receiver<Vec<u32>>,
+    /// What both links signal.
+    events: Receiver<Event>,
+}
+
+impl Peers {
+    fn new(ram: &GuestMemoryMmap) -> Self {
+        let ((a_addr, a_send, a_got), (b_addr, _, b_got)) = (peer(), peer());
+        let routing = Arc::new(RwLock::new(Routing::default()));
+        let (tx, events) = mpsc::channel();
+        let connect = |addr| {
+            let (irq, _) = recording_irq();
+            let routing = Arc::clone(&routing);
+            let tx = tx.clone();
+            let send = Box::new(move |e| tx.send(e).unwrap());
+            LinkDevice::connect(PcieLink { addr }, irq, ram, MSI, routing, send).unwrap()
+        };
+        let (a, b) = (connect(a_addr), connect(b_addr));
+        Self {
+            routing,
+            a,
+            b,
+            a_send,
+            a_got,
+            b_got,
+            events,
+        }
+    }
+
+    /// Routes as if the switch's ports had `acs` on, and the root port an
+    /// IOMMU if `iommu`.
+    fn route(&self, acs: u32, iommu: bool) {
+        let port = |id: &str, bus, window: RangeInclusive<u64>, d: &LinkDevice| Node::Port {
+            id: id.to_owned(),
+            bridge: Bridge {
+                windows: vec![window],
+                buses: Some(bus..=bus),
+                master: true,
+            },
+            acs,
+            iommu: false,
+            below: Some(Box::new(d.routing().unwrap())),
+        };
+        let switch = Node::Switch {
+            upstream: Bridge {
+                windows: vec![0xc000_0000..=0xc01f_ffff],
+                buses: Some(1..=3),
+                master: true,
+            },
+            ports: vec![
+                port("sw0.0", 2, 0xc000_0000..=0xc00f_ffff, &self.a),
+                port("sw0.1", 3, B_BAR..=0xc01f_ffff, &self.b),
+            ],
+        };
+        let mut root = root_port(0..=3, vec![0xc000_0000..=0xc01f_ffff], switch);
+        if let Node::Port { iommu: i, .. } = &mut root {
+            *i = iommu;
+        }
+        *self.routing.write().unwrap() = Routing::new(vec![root]);
+    }
+
+    /// Sends `req` up A's link.
+    fn send(&self, req: &DeviceRequest) {
+        self.a_send.send(req.encode()).unwrap();
+    }
+
+    /// The request that reaches B.
+    fn at_b(&self) -> DeviceRequest {
+        DeviceRequest::decode(&self.b_got.recv_timeout(WAIT).unwrap()).unwrap()
+    }
+
+    /// The completion that reaches A.
+    fn at_a(&self) -> Completion {
+        Completion::decode(&self.a_got.recv_timeout(WAIT).unwrap()).unwrap()
+    }
+}
+
+/// A write of `data` from A at `addr`, `translated` or not.
+fn write(addr: u64, data: u8, translated: bool) -> DeviceRequest {
+    DeviceRequest::Write {
+        requester: A,
+        addr,
+        data: vec![data; 4],
+        translated,
+    }
+}
+
+#[test]
+fn a_switch_routes_requests_between_peers_and_completions_back() {
+    let p = Peers::new(&ram());
+    p.route(0, false);
+    p.send(&write(B_BAR + 0x10, 1, false));
+    assert_eq!(p.at_b(), write(B_BAR + 0x10, 1, false));
+
+    let read = DeviceRequest::Read {
+        requester: A,
+        tag: 5,
+        addr: B_BAR,
+        len: 4,
+        translated: false,
+    };
+    p.send(&read);
+    assert_eq!(p.at_b(), read);
+    let cpl = p.at_a();
+    assert_eq!((cpl.requester, cpl.tag, cpl.data), (A, 5, vec![DATA]));
+}
+
+#[test]
+fn redirected_requests_reach_peers_through_the_root_complex() {
+    let p = Peers::new(&ram());
+    p.route(acs::P2P_REQUEST_REDIRECT, true);
+    let mut requesters = Vec::new();
+    p.a.requesters(A, &mut requesters);
+    requesters[0].1.set([Mapping {
+        iova: 0x10_0000,
+        len: 0x1000,
+        gpa: B_BAR,
+        perm: Permissions::ReadWrite,
+    }]);
+    p.send(&write(0x10_0020, 5, false));
+    assert_eq!(
+        p.at_b(),
+        write(B_BAR + 0x20, 5, false),
+        "translated by the IOMMU"
+    );
+
+    // Translated already: on untranslated, if A may use ATS.
+    p.send(&write(B_BAR + 0x30, 6, true));
+    let none = p.b_got.recv_timeout(Duration::from_millis(200));
+    assert!(none.is_err(), "a translated request without ATS");
+    requesters[0].1.set_ats(true);
+    p.send(&write(B_BAR + 0x30, 6, true));
+    assert_eq!(p.at_b(), write(B_BAR + 0x30, 6, false));
+
+    // Direct Translated P2P: straight across the switch, as it was sent.
+    p.route(acs::P2P_REQUEST_REDIRECT | acs::DIRECT_TRANSLATED_P2P, true);
+    p.send(&write(B_BAR + 0x40, 7, true));
+    assert_eq!(p.at_b(), write(B_BAR + 0x40, 7, true));
+}
+
+#[test]
+fn the_port_an_acs_violation_came_in_on_completes_it_with_ca() {
+    let p = Peers::new(&ram());
+    p.route(acs::SOURCE_VALIDATION, false);
+    let spoofed = Bdf::new(3, 0, 0);
+    let read = DeviceRequest::Read {
+        requester: spoofed,
+        tag: 7,
+        addr: B_BAR,
+        len: 4,
+        translated: false,
+    };
+    p.send(&read);
+    let cpl = p.at_a();
+    let ca = CplStatus::CompleterAbort;
+    assert_eq!((cpl.requester, cpl.tag, cpl.status), (spoofed, 7, ca));
+    let mut header = [0; 4];
+    header[..3].copy_from_slice(&read.encode()[..3]);
+    let violation = AcsViolation {
+        port: "sw0.0".to_owned(),
+        header,
+        completed: true,
+    };
+    let Ok(Event::AcsViolation(got)) = p.events.recv_timeout(WAIT) else {
+        panic!("no ACS Violation");
+    };
+    assert_eq!(got, violation);
+
+    p.send(&DeviceRequest::Write {
+        requester: spoofed,
+        addr: B_BAR,
+        data: vec![0; 4],
+        translated: false,
+    });
+    let Ok(Event::AcsViolation(got)) = p.events.recv_timeout(WAIT) else {
+        panic!("no ACS Violation");
+    };
+    assert!(!got.completed, "a posted request");
+    assert!(p.b_got.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(p.a_got.recv_timeout(Duration::from_millis(200)).is_err());
 }
