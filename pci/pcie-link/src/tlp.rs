@@ -1,7 +1,11 @@
 use pci_spec::Bdf;
 use std::fmt;
+use std::ops::Range;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A request from the root complex. A memory request is of `len` DWs from
+/// DW address `addr`, `first_be` and `last_be` enabling bytes of the first
+/// and last; `last_be` is 0 for one DW.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     CfgRd {
         bdf: Bdf,
@@ -16,12 +20,16 @@ pub enum Request {
     },
     MemRd {
         addr: u64,
-        be: u8,
+        len: u16,
+        first_be: u8,
+        last_be: u8,
     },
+    /// Each DW of `data` as software sees it, byte 0 lowest.
     MemWr {
         addr: u64,
-        be: u8,
-        data: u32,
+        first_be: u8,
+        last_be: u8,
+        data: Vec<u32>,
     },
 }
 
@@ -37,24 +45,85 @@ const fn payload(data: u32) -> u32 {
 }
 
 impl Request {
+    /// A memory read of the bytes `be` enables in the DW at `addr`.
+    pub const fn mem_rd(addr: u64, be: u8) -> Self {
+        Self::MemRd {
+            addr,
+            len: 1,
+            first_be: be,
+            last_be: 0,
+        }
+    }
+
+    /// A memory write of the bytes `be` enables in the DW at `addr`.
+    pub fn mem_wr(addr: u64, be: u8, data: u32) -> Self {
+        Self::MemWr {
+            addr,
+            first_be: be,
+            last_be: 0,
+            data: vec![data],
+        }
+    }
+
+    /// A memory read of `len` bytes from `addr`, 1 to 4096 within a 4 KiB
+    /// page, in one TLP.
+    pub fn read(addr: u64, len: usize) -> Self {
+        let (first_be, last_be, dws) = span(addr, len);
+        Self::MemRd {
+            addr: addr & !3,
+            len: dws.len() as u16,
+            first_be,
+            last_be,
+        }
+    }
+
+    /// A memory write of `data` at `addr`, within a 4 KiB page, in one TLP.
+    pub fn write(addr: u64, data: &[u8]) -> Self {
+        let (first_be, last_be, dws) = span(addr, data.len());
+        let mut bytes = vec![0; 4 * dws.len()];
+        let at = (addr & 3) as usize;
+        bytes[at..at + data.len()].copy_from_slice(data);
+        Self::MemWr {
+            addr: addr & !3,
+            first_be,
+            last_be,
+            data: (bytes.chunks_exact(4))
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect(),
+        }
+    }
+
     pub const fn is_posted(&self) -> bool {
         matches!(self, Self::MemWr { .. })
     }
 
     pub fn encode(&self, requester: Bdf, tag: u8) -> Vec<u32> {
-        let (ty, be, data) = match *self {
-            Self::CfgRd { be, .. } => (TYPE_CFG0, be, None),
-            Self::CfgWr { be, data, .. } => (TYPE_CFG0, be, Some(data)),
-            Self::MemRd { be, .. } => (TYPE_MEM, be, None),
-            Self::MemWr { be, data, .. } => (TYPE_MEM, be, Some(data)),
+        let (ty, len, first_be, last_be, data): (_, _, _, _, &[u32]) = match self {
+            Self::CfgRd { be, .. } => (TYPE_CFG0, 1, *be, 0, &[]),
+            Self::CfgWr { be, data, .. } => (TYPE_CFG0, 1, *be, 0, std::slice::from_ref(data)),
+            Self::MemRd {
+                len,
+                first_be,
+                last_be,
+                ..
+            } => (TYPE_MEM, *len, *first_be, *last_be, &[]),
+            Self::MemWr {
+                first_be,
+                last_be,
+                data,
+                ..
+            } => (TYPE_MEM, data.len() as u16, *first_be, *last_be, data),
         };
         let addr64 = matches!(*self, Self::MemRd { addr, .. } | Self::MemWr { addr, .. }
             if addr >> 32 != 0);
-        let fmt = if addr64 { FMT_4DW } else { 0 } | if data.is_some() { FMT_DATA } else { 0 };
+        let fmt = if addr64 { FMT_4DW } else { 0 } | if data.is_empty() { 0 } else { FMT_DATA };
 
         let mut tlp = vec![
-            fmt << 29 | ty << 24 | 1,
-            u32::from(requester.id()) << 16 | u32::from(tag) << 8 | u32::from(be & 0xf),
+            fmt << 29 | ty << 24 | u32::from(len) & 0x3ff,
+            u32::from(requester.id()) << 16
+                | u32::from(tag) << 8
+                | u32::from(last_be & 0xf) << 4
+                | u32::from(first_be & 0xf),
         ];
         match *self {
             Self::CfgRd { bdf, reg, .. } | Self::CfgWr { bdf, reg, .. } => {
@@ -67,9 +136,27 @@ impl Request {
                 tlp.push(addr as u32 & !3);
             }
         }
-        tlp.extend(data.map(payload));
+        tlp.extend(data.iter().map(|&d| payload(d)));
         tlp
     }
+}
+
+/// The byte enables of the first and last DW of `len` bytes at `addr`, and
+/// the DWs.
+fn span(addr: u64, len: usize) -> (u8, u8, Vec<(u64, usize, usize)>) {
+    assert!(
+        (1..=4096).contains(&len) && (addr & 0xfff) + len as u64 <= 4096,
+        "{len} bytes at {addr:#x} is not within a page"
+    );
+    let dws: Vec<_> = dws(addr, len).collect();
+    let be = |&(_, at, n): &(u64, usize, usize)| byte_enables(at, n);
+    let first = be(&dws[0]);
+    let last = if dws.len() == 1 {
+        0
+    } else {
+        be(&dws[dws.len() - 1])
+    };
+    (first, last, dws)
 }
 
 impl Request {
@@ -81,23 +168,50 @@ impl Request {
         };
         let fmt = dw0 >> 29;
         let hdr = if fmt & FMT_4DW != 0 { 4 } else { 3 };
-        let data = fmt & FMT_DATA != 0;
-        if dw0 & 0x3ff != 1 || dws.len() != hdr + usize::from(data) {
+        let len = match dw0 & 0x3ff {
+            0 => 1024,
+            n => n as u16,
+        };
+        let (first_be, last_be) = ((dw1 & 0xf) as u8, (dw1 >> 4 & 0xf) as u8);
+        let data: Vec<u32> = dws
+            .get(hdr..)
+            .unwrap_or_default()
+            .iter()
+            .map(|&d| payload(d))
+            .collect();
+        let with_data = fmt & FMT_DATA != 0;
+        if (len == 1) != (last_be == 0)
+            || data.len() != if with_data { usize::from(len) } else { 0 }
+        {
             return Err(malformed());
         }
-        let be = (dw1 & 0xf) as u8;
-        let data = data.then(|| payload(dws[hdr]));
         let (bdf, reg) = (Bdf::from_id((dw2 >> 16) as u16), (dw2 & 0xffc) as u16);
         let addr = if hdr == 4 {
             u64::from(dw2) << 32 | u64::from(dws[3])
         } else {
             u64::from(dw2)
         } & !3;
-        let req = match (dw0 >> 24 & 0x1f, data) {
-            (TYPE_CFG0, None) if hdr == 3 => Self::CfgRd { bdf, reg, be },
-            (TYPE_CFG0, Some(data)) if hdr == 3 => Self::CfgWr { bdf, reg, be, data },
-            (TYPE_MEM, None) => Self::MemRd { addr, be },
-            (TYPE_MEM, Some(data)) => Self::MemWr { addr, be, data },
+        let be = first_be;
+        let req = match (dw0 >> 24 & 0x1f, with_data) {
+            (TYPE_CFG0, false) if hdr == 3 && len == 1 => Self::CfgRd { bdf, reg, be },
+            (TYPE_CFG0, true) if hdr == 3 && len == 1 => Self::CfgWr {
+                bdf,
+                reg,
+                be,
+                data: data[0],
+            },
+            (TYPE_MEM, false) => Self::MemRd {
+                addr,
+                len,
+                first_be,
+                last_be,
+            },
+            (TYPE_MEM, true) => Self::MemWr {
+                addr,
+                first_be,
+                last_be,
+                data,
+            },
             _ => return Err(format!("not a request: {dws:08x?}")),
         };
         Ok((req, Bdf::from_id((dw1 >> 16) as u16), (dw1 >> 8) as u8))
@@ -106,7 +220,7 @@ impl Request {
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Self::CfgRd { bdf, reg, be } => {
                 write!(f, "CfgRd0 {bdf} reg {reg:#05x} be {be:04b}")
             }
@@ -116,9 +230,22 @@ impl fmt::Display for Request {
                     "CfgWr0 {bdf} reg {reg:#05x} be {be:04b} data {data:#010x}"
                 )
             }
-            Self::MemRd { addr, be } => write!(f, "MRd {addr:#x} be {be:04b}"),
-            Self::MemWr { addr, be, data } => {
-                write!(f, "MWr {addr:#x} be {be:04b} data {data:#010x}")
+            Self::MemRd {
+                addr,
+                len,
+                first_be,
+                last_be,
+            } => write!(f, "MRd {addr:#x} {len} DW be {first_be:04b} {last_be:04b}"),
+            Self::MemWr {
+                addr,
+                first_be,
+                last_be,
+                data,
+            } => {
+                write!(
+                    f,
+                    "MWr {addr:#x} be {first_be:04b} {last_be:04b} data {data:08x?}"
+                )
             }
         }
     }
@@ -243,6 +370,19 @@ pub fn dws(addr: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
     })
 }
 
+/// The parts of `len` bytes at `addr` that requests take, one in each 4 KiB
+/// page: each part's address and its bytes among the `len`.
+pub fn pages(addr: u64, len: usize) -> impl Iterator<Item = (u64, Range<usize>)> {
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        let at = addr + done as u64;
+        let n = (len - done).min(0x1000 - (at & 0xfff) as usize);
+        let part = (n > 0).then(|| (at, done..done + n));
+        done += n;
+        part
+    })
+}
+
 /// The byte enables of `n` bytes from byte `at` of a DW.
 pub const fn byte_enables(at: usize, n: usize) -> u8 {
     (((1_u32 << n) - 1) << at) as u8
@@ -274,7 +414,7 @@ pub fn read_completions(
             requester,
             tag,
             lower_addr: a as u8,
-            data: None,
+            data: Vec::new(),
         };
         out.push(cpl.encode_with(&data[at..at + n]));
         at += n;
@@ -315,7 +455,7 @@ impl From<u32> for CplStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub completer: Bdf,
     pub status: CplStatus,
@@ -323,7 +463,8 @@ pub struct Completion {
     pub requester: Bdf,
     pub tag: u8,
     pub lower_addr: u8,
-    pub data: Option<u32>,
+    /// Each DW as software sees it, byte 0 lowest; none for a Cpl.
+    pub data: Vec<u32>,
 }
 
 impl Completion {
@@ -337,9 +478,10 @@ impl Completion {
         if ty != TYPE_CPL || fmt & FMT_4DW != 0 {
             return Err(format!("not a completion: {dws:08x?}"));
         }
-        let data = match (fmt, len) {
-            (0, _) if dws.len() == 3 => None,
-            (FMT_DATA, 1) if dws.len() == 4 => Some(payload(dws[3])),
+        let len = if len == 0 { 1024 } else { len as usize };
+        let data = match fmt {
+            0 if dws.len() == 3 => Vec::new(),
+            FMT_DATA if dws.len() == 3 + len => dws[3..].iter().map(|&d| payload(d)).collect(),
             _ => return Err(format!("malformed completion: {dws:08x?}")),
         };
         Ok(Self {
@@ -355,10 +497,18 @@ impl Completion {
 }
 
 impl Completion {
+    /// The `len` bytes that a read of them from `addr` asked for, if this
+    /// carries them.
+    pub fn bytes(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        let data: Vec<u8> = self.data.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let at = (addr & 3) as usize;
+        data.get(at..at + len).map(<[u8]>::to_vec)
+    }
+
     /// `CplD` with `data`, or `Cpl` without.
     pub fn encode(&self) -> Vec<u32> {
-        let data = self.data.map(u32::to_le_bytes);
-        self.encode_with(data.as_ref().map_or(&[], |d| d))
+        let data: Vec<u8> = self.data.iter().flat_map(|d| d.to_le_bytes()).collect();
+        self.encode_with(&data)
     }
 
     /// With the DWs of `payload` in place of `data`.
@@ -366,7 +516,7 @@ impl Completion {
         let fmt = if payload.is_empty() { 0 } else { FMT_DATA };
         let len = payload.len() as u32 / 4;
         let mut tlp = vec![
-            fmt << 29 | TYPE_CPL << 24 | len,
+            fmt << 29 | TYPE_CPL << 24 | len & 0x3ff,
             u32::from(self.completer.id()) << 16
                 | self.status.bits() << 13
                 | u32::from(self.byte_count & 0xfff),
@@ -385,14 +535,14 @@ impl Completion {
 
 impl fmt::Display for Completion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = if self.data.is_some() { "CplD" } else { "Cpl" };
+        let name = if self.data.is_empty() { "Cpl" } else { "CplD" };
         write!(
             f,
             "{name} from {} tag {} {:?} bc {} la {:#x}",
             self.completer, self.tag, self.status, self.byte_count, self.lower_addr
         )?;
-        if let Some(d) = self.data {
-            write!(f, " data {d:#010x}")?;
+        if !self.data.is_empty() {
+            write!(f, " data {:08x?}", self.data)?;
         }
         Ok(())
     }
@@ -413,6 +563,31 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_range_is_one_request() {
+        let read = Request::read(0x1002, 8);
+        let want = Request::MemRd {
+            addr: 0x1000,
+            len: 3,
+            first_be: 0b1100,
+            last_be: 0b0011,
+        };
+        assert_eq!(read, want);
+        assert_eq!(Request::read(0x1004, 4), Request::mem_rd(0x1004, 0xf));
+        let write = Request::write(0x1006, &[1, 2, 3]);
+        let want = Request::MemWr {
+            addr: 0x1004,
+            first_be: 0b1100,
+            last_be: 0b0001,
+            data: vec![0x0201_0000, 0x03],
+        };
+        assert_eq!(write, want);
+        let tlp = write.encode(Bdf::new(0, 0, 0), 0);
+        assert_eq!(tlp[0], 0x4000_0002);
+        assert_eq!(tlp[1] & 0xff, 0b0001_1100);
+        assert_eq!(&tlp[3..], [0x0000_0102, 0x0300_0000], "byte 0 first");
+    }
+
+    #[test]
     fn requests_round_trip() {
         let (bdf, root) = (Bdf::new(1, 0, 3), Bdf::new(0, 0, 0));
         for req in [
@@ -427,17 +602,13 @@ mod tests {
                 be: 0xf,
                 data: 0x1234_5678,
             },
-            Request::MemRd {
-                addr: 0x9000_0004,
-                be: 0x1,
-            },
-            Request::MemWr {
-                addr: 0x1_0000_0008,
-                be: 0xf,
-                data: 7,
-            },
+            Request::mem_rd(0x9000_0004, 0x1),
+            Request::mem_wr(0x1_0000_0008, 0xf, 7),
+            Request::read(0x9000_0006, 8),
+            Request::write(0x1_0000_0001, &[1, 2, 3, 4, 5, 6, 7, 8]),
         ] {
-            assert_eq!(Request::decode(&req.encode(root, 9)), Ok((req, root, 9)));
+            let tlp = req.encode(root, 9);
+            assert_eq!(Request::decode(&tlp), Ok((req, root, 9)));
         }
         let cpl = Completion {
             completer: bdf,
@@ -446,7 +617,7 @@ mod tests {
             requester: root,
             tag: 9,
             lower_addr: 0,
-            data: Some(0x1122_3344),
+            data: vec![0x1122_3344, 0x5566_7788],
         };
         assert!(Request::decode(&cpl.encode()).is_err());
         assert_eq!(Completion::decode(&cpl.encode()), Ok(cpl));

@@ -31,8 +31,9 @@ const fn cfg_value(reg: u16) -> u32 {
     }
 }
 
-/// A device that completes each non-posted request, a read with `DATA` or
-/// what `cfg_value` gives, and passes on every request it gets.
+/// A device that completes each non-posted request, a memory read's DW n
+/// with `DATA + n` and in a completion for each 64 bytes, a configuration
+/// read with what `cfg_value` gives; it passes on every request it gets.
 fn device() -> (Addr, Receiver<Request>) {
     let (addr, sock) = socket();
     let listener = addr.listen().unwrap();
@@ -50,17 +51,22 @@ fn device() -> (Addr, Receiver<Request>) {
             };
             let (req, requester, tag) = Request::decode(&tlp).unwrap();
             let data = match req {
-                Request::CfgRd { reg, .. } => Some(cfg_value(reg)),
-                Request::MemRd { .. } => Some(DATA),
-                Request::CfgWr { .. } => None,
+                Request::CfgRd { reg, .. } => vec![cfg_value(reg)],
+                Request::MemRd { addr, len, .. } => {
+                    let data: Vec<u8> = (0..u32::from(len))
+                        .flat_map(|n| (DATA + n).to_le_bytes())
+                        .collect();
+                    for cpl in tlp::read_completions(EP, requester, tag, addr, &data) {
+                        Message::Tlp(cpl).write(&mut link).unwrap();
+                    }
+                    tx.send(req).unwrap();
+                    continue;
+                }
+                Request::CfgWr { .. } => Vec::new(),
                 Request::MemWr { addr, .. } => {
                     if addr == KICK {
                         for (addr, data) in [(DMA, DATA), (*MSI.start(), 7)] {
-                            let w = Request::MemWr {
-                                addr,
-                                be: 0xf,
-                                data,
-                            };
+                            let w = Request::mem_wr(addr, 0xf, data);
                             Message::Tlp(w.encode(EP, 0)).write(&mut link).unwrap();
                         }
                     }
@@ -135,36 +141,43 @@ fn configuration_requests_name_the_function_and_lanes() {
 }
 
 #[test]
-fn memory_requests_are_a_dw_each() {
+fn an_access_is_one_request() {
     let (mut d, sent, _) = connect(&ram());
     let mut q = [0; 8];
     assert!(d.memory_request(0x9000_0000, Access::Read(&mut q)));
     assert_eq!(
         u64::from_le_bytes(q),
-        u64::from(DATA) << 32 | u64::from(DATA)
+        u64::from(DATA + 1) << 32 | u64::from(DATA)
     );
     assert!(d.memory_request(0x9000_0003, Access::Write(&[1, 2])));
     assert_eq!(
-        received(&sent, 4),
+        received(&sent, 2),
         [
-            Request::MemRd {
-                addr: 0x9000_0000,
-                be: 0xf
-            },
-            Request::MemRd {
-                addr: 0x9000_0004,
-                be: 0xf
-            },
-            Request::MemWr {
-                addr: 0x9000_0000,
-                be: 0b1000,
-                data: 0x0100_0000
-            },
-            Request::MemWr {
-                addr: 0x9000_0004,
-                be: 0b0001,
-                data: 2
-            },
+            Request::read(0x9000_0000, 8),
+            Request::write(0x9000_0003, &[1, 2]),
+        ]
+    );
+}
+
+#[test]
+fn a_read_completed_in_parts_is_whole() {
+    let (mut d, sent, _) = connect(&ram());
+    let mut b = [0; 6];
+    assert!(d.memory_request(0x9000_003e, Access::Read(&mut b)));
+    let want = [DATA.to_le_bytes(), (DATA + 1).to_le_bytes()].concat();
+    assert_eq!(b, want[2..]);
+    assert_eq!(received(&sent, 1), [Request::read(0x9000_003e, 6)]);
+}
+
+#[test]
+fn an_access_across_a_page_is_a_request_on_each_side() {
+    let (mut d, sent, _) = connect(&ram());
+    assert!(d.memory_request(0x9000_0ffc, Access::Write(&[1; 8])));
+    assert_eq!(
+        received(&sent, 2),
+        [
+            Request::write(0x9000_0ffc, &[1; 4]),
+            Request::write(0x9000_1000, &[1; 4]),
         ]
     );
 }

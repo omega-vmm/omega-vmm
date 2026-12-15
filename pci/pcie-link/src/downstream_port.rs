@@ -36,10 +36,38 @@ impl Shared {
 struct State {
     next_tag: u8,
     completions: BTreeMap<u8, Completion>,
+    /// Reads whose last completion is still to come.
+    partial: BTreeMap<u8, Completion>,
     resets: u64,
     closed: bool,
     /// The port is taking the link down.
     closing: bool,
+}
+
+impl State {
+    /// Takes `cpl`, which may be one of several a read completes with: as
+    /// one, they are its data in order, the last with the Byte Count left.
+    fn receive(&mut self, cpl: Completion) {
+        let bytes = match cpl.byte_count {
+            0 => 4096,
+            n => usize::from(n),
+        };
+        let last =
+            cpl.data.is_empty() || usize::from(cpl.lower_addr & 3) + bytes <= 4 * cpl.data.len();
+        let cpl = match self.partial.remove(&cpl.tag) {
+            Some(mut first) if cpl.status == first.status => {
+                first.data.extend(cpl.data);
+                first
+            }
+            _ => cpl,
+        };
+        let done = if last {
+            &mut self.completions
+        } else {
+            &mut self.partial
+        };
+        done.insert(cpl.tag, cpl);
+    }
 }
 
 impl DownstreamPort {
@@ -93,17 +121,18 @@ impl DownstreamPort {
         m.write(&mut self.tx.lock().unwrap())
     }
 
-    pub fn post(&self, req: Request) -> io::Result<()> {
+    pub fn post(&self, req: &Request) -> io::Result<()> {
         debug!("-> {req}");
         self.send(&Message::Tlp(req.encode(ROOT, 0)))
     }
 
-    pub fn request(&self, req: Request) -> io::Result<Completion> {
+    pub fn request(&self, req: &Request) -> io::Result<Completion> {
         let tag = {
             let mut s = self.state();
             let tag = s.next_tag;
             s.next_tag = tag.wrapping_add(1);
             s.completions.remove(&tag);
+            s.partial.remove(&tag);
             tag
         };
         debug!("-> {req} tag {tag}");
@@ -176,9 +205,7 @@ fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, mut host: H) 
             continue;
         }
         match Completion::decode(&tlp) {
-            Ok(cpl) => shared.update(|s| {
-                s.completions.insert(cpl.tag, cpl);
-            }),
+            Ok(cpl) => shared.update(|s| s.receive(cpl)),
             Err(e) => warn!("dropped: {e}"),
         }
     }

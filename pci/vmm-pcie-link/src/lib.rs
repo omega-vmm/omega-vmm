@@ -1,9 +1,10 @@
 //! Endpoints at the far end of a PCI Express link. Configuration and
-//! memory requests go down it as a root port sends them, a DW at a time;
-//! the device keeps its own BARs, MSI-X tables and SR-IOV capability, and
-//! its DMA and MSIs come back up it. Each function's DMA is translated by
-//! its Requester ID: the PF's, and those of the VFs the PF has enabled. If
-//! the link goes down, the device is gone.
+//! memory requests go down it as a root port sends them, a TLP for each
+//! access but where it crosses a 4 KiB page; the device keeps its own BARs,
+//! MSI-X tables and SR-IOV capability, and its DMA and MSIs come back up
+//! it. Each function's DMA is translated by its Requester ID: the PF's, and
+//! those of the VFs the PF has enabled. If the link goes down, the device is
+//! gone.
 
 use anyhow::Context;
 use log::warn;
@@ -111,8 +112,8 @@ impl LinkDevice {
     }
 
     fn cfg_read(&self, bdf: Bdf, reg: u16) -> u32 {
-        let cpl = self.request(Request::CfgRd { bdf, reg, be: 0xf });
-        cpl.and_then(|c| c.data).unwrap_or(!0)
+        let cpl = self.request(&Request::CfgRd { bdf, reg, be: 0xf });
+        cpl.and_then(|c| c.data.first().copied()).unwrap_or(!0)
     }
 
     /// The function numbers of the VFs the PF on `bus` has enabled.
@@ -147,7 +148,7 @@ impl LinkDevice {
     }
 
     /// The completion, if successful.
-    fn request(&self, req: Request) -> Option<Completion> {
+    fn request(&self, req: &Request) -> Option<Completion> {
         match self.link.request(req) {
             Ok(cpl) if cpl.status == CplStatus::Success => Some(cpl),
             Ok(_) => None,
@@ -172,10 +173,10 @@ impl PciDevice for LinkDevice {
         let be = tlp::byte_enables(at, n);
         match access {
             Access::Read(data) => {
-                let Some(cpl) = self.request(Request::CfgRd { bdf, reg, be }) else {
+                let Some(cpl) = self.request(&Request::CfgRd { bdf, reg, be }) else {
                     return false;
                 };
-                let value = cpl.data.unwrap_or(!0).to_le_bytes();
+                let value = cpl.data.first().copied().unwrap_or(!0).to_le_bytes();
                 data.copy_from_slice(&value[at..at + n]);
                 true
             }
@@ -183,7 +184,7 @@ impl PciDevice for LinkDevice {
                 let mut value = [0; 4];
                 value[at..at + n].copy_from_slice(data);
                 let data = u32::from_le_bytes(value);
-                let done = self.request(Request::CfgWr { bdf, reg, be, data });
+                let done = self.request(&Request::CfgWr { bdf, reg, be, data });
                 if done.is_some() && function == 0 && reg >= spec::EXT_CAPS {
                     self.sync_vfs(bus);
                 }
@@ -195,26 +196,21 @@ impl PciDevice for LinkDevice {
     /// The port forwards only what is below it, and the device on its link
     /// takes it all: reads it does not claim complete as all ones.
     fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
-        let mut done = 0;
-        for (dw, at, n) in tlp::dws(addr, access.size()) {
-            let be = tlp::byte_enables(at, n);
-            let bytes = done..done + n;
+        for (at, bytes) in tlp::pages(addr, access.size()) {
             match &mut access {
                 Access::Read(data) => {
-                    let cpl = self.request(Request::MemRd { addr: dw, be });
-                    let value = cpl.and_then(|c| c.data).unwrap_or(!0).to_le_bytes();
-                    data[bytes].copy_from_slice(&value[at..at + n]);
+                    let cpl = self.request(&Request::read(at, bytes.len()));
+                    match cpl.and_then(|c| c.bytes(at, bytes.len())) {
+                        Some(read) => data[bytes].copy_from_slice(&read),
+                        None => data[bytes].fill(0xff),
+                    }
                 }
                 Access::Write(data) => {
-                    let mut value = [0; 4];
-                    value[at..at + n].copy_from_slice(&data[bytes]);
-                    let data = u32::from_le_bytes(value);
-                    if let Err(e) = self.link.post(Request::MemWr { addr: dw, be, data }) {
-                        warn!("{}: MWr {dw:#x}: {e}", self.config.addr);
+                    if let Err(e) = self.link.post(&Request::write(at, &data[bytes])) {
+                        warn!("{}: MWr {at:#x}: {e}", self.config.addr);
                     }
                 }
             }
-            done += n;
         }
         true
     }

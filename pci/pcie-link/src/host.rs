@@ -60,7 +60,7 @@ pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
                     requester,
                     tag,
                     lower_addr: addr as u8,
-                    data: None,
+                    data: Vec::new(),
                 };
                 vec![ur.encode()]
             }
