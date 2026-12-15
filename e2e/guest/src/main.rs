@@ -16,6 +16,7 @@ mod sys;
 mod topology;
 mod virtio_blk;
 mod virtio_net;
+mod vsock;
 
 use clap::{Parser, Subcommand};
 use disk::Disk;
@@ -70,7 +71,8 @@ enum Test {
         #[arg(long)]
         distance: u8,
     },
-    /// The VMM's virtio-blk and virtio-net, then step `pairs`.
+    /// The VMM's virtio-blk, virtio-net and virtio-vsock, then step
+    /// `pairs`.
     Virtio {
         #[command(flatten)]
         disk: Disk,
@@ -102,6 +104,7 @@ fn main() -> ExitCode {
 fn virtio(disk: &Disk) -> anyhow::Result<()> {
     virtio_blk::run(disk)?;
     virtio_net::run()?;
+    vsock::run()?;
     check::step(step::PAIRS);
     sleep(Duration::from_secs(2));
     Ok(())

@@ -1,8 +1,9 @@
 //! The virtio suites the chips pass, against the VMM's own devices.
 
 use super::{
-    Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, blk::FEATURES as BLK,
+    Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock, blk::FEATURES as BLK,
     blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ,
+    vsock::FEATURES as VSOCK,
 };
 use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
 use std::fs::File;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use tap::VNET_HDR_LEN;
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO};
 use virtio_bindings::virtio_ids::{
-    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET,
+    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_CTRL_VQ,
@@ -430,5 +431,239 @@ mod queue_pairs {
         assert!(pair_1_receives(&mut d, &wire));
         assert_eq!(set_pairs(&mut d, 1), VIRTIO_NET_OK);
         assert!(!pair_1_receives(&mut d, &wire));
+    }
+}
+
+mod vsock_device {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    use virtio_pci::Buf;
+    use virtio_spec::vsock::{
+        HOST_CID, Header, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW, OP_SHUTDOWN,
+        RX, SHUTDOWN_F_RECEIVE, SHUTDOWN_F_SEND, TX, TYPE_STREAM,
+    };
+
+    const CID: u32 = 3;
+    /// The guest's port.
+    const PORT: u32 = 50_000;
+
+    /// A device listening on a fresh socket, and the socket.
+    fn device() -> (Bench, PathBuf) {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "vmm-vsock-{}-{}.sock",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let config = config::Vsock {
+            cid: CID,
+            socket: socket.clone(),
+        };
+        (Bench::new(Box::new(Vsock::new(&config).unwrap())), socket)
+    }
+
+    fn bench() -> Bench {
+        device().0
+    }
+
+    /// A reset of a connection nobody has, which the device ignores.
+    fn nop(d: &mut Driver<Bench>) -> (Vec<Buf>, u32) {
+        let h = Header {
+            src_cid: CID.into(),
+            dst_cid: HOST_CID,
+            kind: TYPE_STREAM,
+            op: OP_RST,
+            ..Header::default()
+        };
+        (vec![d.data(&h.to_bytes(), 0)], 0)
+    }
+
+    const VIRTIO: Virtio<Bench> = Virtio {
+        new: bench,
+        id: VIRTIO_ID_VSOCK as u16,
+        features: VSOCK | COMMON,
+        sizes: &[256; 3],
+        nop_queue: TX,
+        nop,
+        drain: |_| (),
+    };
+
+    virtio_pci::virtio_conformance!(VIRTIO);
+
+    /// A driver with a buffer of `buf_alloc` bytes for each connection.
+    struct Guest {
+        d: Driver<Bench>,
+        socket: PathBuf,
+        buf_alloc: u32,
+        fwd_cnt: u32,
+        posted: HashMap<u32, Buf>,
+    }
+
+    impl Guest {
+        fn new(buf_alloc: u32) -> Self {
+            let (bench, socket) = device();
+            Self {
+                d: Driver::ready(bench, REQUIRED),
+                socket,
+                buf_alloc,
+                fwd_cnt: 0,
+                posted: HashMap::new(),
+            }
+        }
+
+        /// A packet from the guest's `PORT` to host port `port`.
+        fn send(&mut self, port: u32, op: u16, flags: u32, data: &[u8]) {
+            let h = Header {
+                src_cid: CID.into(),
+                dst_cid: HOST_CID,
+                src_port: PORT,
+                dst_port: port,
+                len: data.len() as u32,
+                kind: TYPE_STREAM,
+                op,
+                flags,
+                buf_alloc: self.buf_alloc,
+                fwd_cnt: self.fwd_cnt,
+            };
+            let packet = self.d.data(&[&h.to_bytes()[..], data].concat(), 0);
+            self.d.run(TX, &[packet]);
+        }
+
+        /// The next packet for the guest, within `wait`.
+        fn try_recv(&mut self, wait: Duration) -> Option<(Header, Vec<u8>)> {
+            let buf = self.d.buffer(4096, true);
+            let head = self.d.add(RX, &[buf]);
+            self.posted.insert(head.into(), buf);
+            self.d.kick(RX);
+            let deadline = Instant::now() + wait;
+            let (id, len) = loop {
+                if let Some(used) = self.d.take_used(RX) {
+                    break used;
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let buf = self.posted.remove(&id).unwrap();
+            let packet = self.d.mem(buf.addr, len as usize);
+            let h = Header::from_bytes(packet[..Header::LEN].try_into().unwrap());
+            assert_eq!(
+                (h.src_cid, h.dst_cid, h.dst_port),
+                (HOST_CID, CID.into(), PORT)
+            );
+            assert_eq!(h.len as usize, packet.len() - Header::LEN);
+            Some((h, packet[Header::LEN..].to_vec()))
+        }
+
+        fn recv(&mut self) -> (Header, Vec<u8>) {
+            self.try_recv(Duration::from_secs(5)).expect("a packet")
+        }
+
+        /// Connects to a host program listening on host port `port`.
+        fn connect(&mut self, port: u32) -> UnixStream {
+            let listener = UnixListener::bind(format!("{}_{port}", self.socket.display())).unwrap();
+            self.send(port, OP_REQUEST, 0, &[]);
+            let (h, _) = self.recv();
+            assert_eq!((h.op, h.src_port), (OP_RESPONSE, port));
+            listener.accept().unwrap().0
+        }
+    }
+
+    #[test]
+    fn device_configuration() {
+        let mut g = Guest::new(0);
+        assert_eq!(g.d.device_cfg(0, 8), u64::from(CID));
+    }
+
+    #[test]
+    fn the_guest_connects_to_a_host_program() {
+        let mut g = Guest::new(1 << 16);
+        let mut host = g.connect(1234);
+        g.send(1234, OP_RW, 0, b"ping");
+        let mut b = [0; 4];
+        host.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"ping");
+        host.write_all(b"pong").unwrap();
+        let (h, data) = g.recv();
+        assert_eq!((h.op, data.as_slice()), (OP_RW, &b"pong"[..]));
+        drop(host);
+        let (h, _) = g.recv();
+        assert_eq!((h.op, h.flags), (OP_SHUTDOWN, SHUTDOWN_F_SEND));
+        g.send(1234, OP_SHUTDOWN, SHUTDOWN_F_RECEIVE | SHUTDOWN_F_SEND, &[]);
+        assert_eq!(g.recv().0.op, OP_RST);
+    }
+
+    #[test]
+    fn a_request_nobody_listens_for_is_reset() {
+        let mut g = Guest::new(1 << 16);
+        g.send(9, OP_REQUEST, 0, &[]);
+        assert_eq!(g.recv().0.op, OP_RST);
+        g.send(9, OP_RW, 0, b"x");
+        assert_eq!(g.recv().0.op, OP_RST, "no connection");
+    }
+
+    #[test]
+    fn a_host_program_connects_to_the_guest() {
+        let mut g = Guest::new(1 << 16);
+        let mut host = UnixStream::connect(&g.socket).unwrap();
+        host.write_all(b"CONNECT 50000\nhello").unwrap();
+        let (h, _) = g.recv();
+        assert_eq!(h.op, OP_REQUEST);
+        assert!(h.src_port >= 1 << 30, "{}", h.src_port);
+        let local = h.src_port;
+        g.send(local, OP_RESPONSE, 0, &[]);
+        let mut line = String::new();
+        BufReader::new(&host).read_line(&mut line).unwrap();
+        assert_eq!(line, format!("OK {local}\n"));
+        let (h, data) = g.recv();
+        assert_eq!((h.op, data.as_slice()), (OP_RW, &b"hello"[..]));
+        g.send(local, OP_RW, 0, b"hi");
+        let mut b = [0; 2];
+        host.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"hi");
+    }
+
+    #[test]
+    fn a_host_program_without_a_command_is_dropped() {
+        let g = Guest::new(1 << 16);
+        let mut host = UnixStream::connect(&g.socket).unwrap();
+        host.write_all(b"HELLO\n").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(host.read(&mut [0; 8]).unwrap(), 0);
+    }
+
+    /// 5.10.6.3: the device sends no more than the guest has room for.
+    #[test]
+    fn the_device_keeps_to_the_guests_credit() {
+        let mut g = Guest::new(4);
+        let mut host = g.connect(1234);
+        host.write_all(b"abcdefgh").unwrap();
+        let (h, data) = g.recv();
+        assert_eq!((h.op, data.as_slice()), (OP_RW, &b"abcd"[..]));
+        assert!(g.try_recv(Duration::from_millis(200)).is_none());
+        g.fwd_cnt = 4;
+        g.send(1234, OP_CREDIT_UPDATE, 0, &[]);
+        let (h, data) = g.recv();
+        assert_eq!((h.op, data.as_slice()), (OP_RW, &b"efgh"[..]));
+    }
+
+    #[test]
+    fn the_device_grants_credit_as_the_host_program_reads() {
+        let mut g = Guest::new(1 << 16);
+        let mut host = g.connect(1234);
+        let chunk = vec![7; 64 << 10];
+        g.send(1234, OP_RW, 0, &chunk);
+        let mut b = vec![0; chunk.len()];
+        host.read_exact(&mut b).unwrap();
+        g.send(1234, OP_RW, 0, &chunk);
+        host.read_exact(&mut b).unwrap();
+        let (h, _) = g.recv();
+        assert_eq!((h.op, h.fwd_cnt), (OP_CREDIT_UPDATE, 128 << 10));
     }
 }

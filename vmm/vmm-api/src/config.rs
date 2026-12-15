@@ -67,6 +67,7 @@ pub enum Device {
     Vfio(Vfio),
     Net(Net),
     Disk(Disk),
+    Vsock(Vsock),
 }
 
 /// A hot-plug slot on a root bus: bus 0, or for a NUMA node other than 0,
@@ -141,6 +142,19 @@ pub struct Disk {
     /// What the guest reads as its serial number, up to 20 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+}
+
+/// virtio-vsock, its host side on Unix sockets.
+///
+/// A host program reaches the guest's port P by writing `CONNECT P\n` to
+/// `socket` and, once the guest accepts, reading `OK <host port>\n`; the
+/// guest's connections to the host's port P go to `<socket>_P`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vsock {
+    /// The guest's context ID, 3 or more.
+    pub cid: u32,
+    pub socket: PathBuf,
 }
 
 const fn one() -> NonZeroU8 {
@@ -364,6 +378,7 @@ impl fmt::Display for Device {
             Self::Vfio(v) => write!(f, "VFIO {}", v.device),
             Self::Net(n) => write!(f, "net on tap {}", n.tap),
             Self::Disk(d) => write!(f, "disk {}", d.path.display()),
+            Self::Vsock(v) => write!(f, "vsock {}", v.socket.display()),
         }
     }
 }
@@ -580,6 +595,9 @@ pub struct Devices {
         value_parser = disk
     )]
     disk: Vec<Placed>,
+    /// virtio-vsock: the guest at CID, the host on Unix sockets at PATH.
+    #[arg(long = "vsock", value_name = "cid=CID,socket=PATH[,bus=PORT]", value_parser = vsock)]
+    vsock: Vec<Placed>,
 }
 
 impl Devices {
@@ -591,7 +609,8 @@ impl Devices {
         let all = self.root_ports.into_iter().chain(self.switches);
         let endpoints = (self.tlp.into_iter().chain(self.vfio_user).chain(self.vfio))
             .chain(self.net)
-            .chain(self.disk);
+            .chain(self.disk)
+            .chain(self.vsock);
         for Placed { bus, device } in all.chain(endpoints) {
             match bus {
                 None => roots.push(device),
@@ -637,7 +656,8 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
         | Device::VfioUser(_)
         | Device::Vfio(_)
         | Device::Net(_)
-        | Device::Disk(_)) => d,
+        | Device::Disk(_)
+        | Device::Vsock(_)) => d,
     }
 }
 
@@ -752,6 +772,16 @@ fn disk(s: &str) -> Result<Placed> {
         readonly: on_off(&mut o, "readonly")?,
         queues: queues(&mut o)?,
         serial: o.remove("serial").map(String::from),
+    });
+    let bus = o.remove("bus").map(String::from);
+    Ok(Placed { bus, device })
+}
+
+fn vsock(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["cid", "socket", "bus"])?;
+    let device = Device::Vsock(Vsock {
+        cid: required(&mut o, "cid")?.parse().context("cid=")?,
+        socket: required(&mut o, "socket")?.into(),
     });
     let bus = o.remove("bus").map(String::from);
     Ok(Placed { bus, device })
@@ -898,7 +928,7 @@ mod tests {
     fn virtio_flags() {
         let pci = assemble(
             "--root-port id=rp0 --net tap=t0,mac=52:54:00:00:00:01,queues=2,bus=rp0 \
-             --disk path=d.img,readonly=on,serial=0001",
+             --disk path=d.img,readonly=on,serial=0001 --vsock cid=3,socket=v.sock",
         )
         .unwrap();
         let net = Device::Net(Net {
@@ -918,9 +948,15 @@ mod tests {
             numa: 0,
             device: Some(Box::new(net)),
         });
-        assert_eq!(pci, [rp, disk]);
+        let vsock = Device::Vsock(Vsock {
+            cid: 3,
+            socket: "v.sock".into(),
+        });
+        assert_eq!(pci, [rp, disk, vsock]);
         assert!(assemble("--net tap=t,mac=52:54").is_err());
         assert!(assemble("--disk path=d,readonly=yes").is_err());
+        assert!(assemble("--vsock cid=x,socket=v").is_err());
+        assert!(assemble("--vsock cid=3").is_err());
         let json = serde_json::to_string(&pci).unwrap();
         assert!(json.contains(r#""mac":"52:54:00:00:00:01""#), "{json}");
         assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);

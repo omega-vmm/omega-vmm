@@ -16,7 +16,7 @@ use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
 use vmm_tlp::TlpDevice;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
-use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci};
+use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
@@ -274,6 +274,7 @@ impl DeviceManager {
             }
             Device::Net(n) => self.virtio(Box::new(Net::new(n)?), on_bus0)?,
             Device::Disk(d) => self.virtio(Box::new(Blk::new(d)?), on_bus0)?,
+            Device::Vsock(v) => self.virtio(Box::new(Vsock::new(v)?), on_bus0)?,
         })
     }
 
@@ -310,7 +311,8 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
         | Device::VfioUser(_)
         | Device::Vfio(_)
         | Device::Net(_)
-        | Device::Disk(_) => Vec::new(),
+        | Device::Disk(_)
+        | Device::Vsock(_) => Vec::new(),
     };
     for d in below {
         port_ids(d, out);

@@ -11,6 +11,7 @@ use super::{
 use log::{debug, warn};
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
@@ -278,7 +279,7 @@ impl Pair {
             room += h.iovecs.bytes();
             chains += 1;
         }
-        let read = self.iovecs.readv(&self.tap.file);
+        let read = self.iovecs.readv(self.tap.file.as_fd());
         self.iovecs.clear();
         let n = match read {
             Ok(n) => n,
@@ -356,7 +357,11 @@ impl Pair {
                         vq.iovecs(d.addr(), d.len(), Permissions::Read, iovecs)
                             .is_some()
                     });
-                    let sent = if mapped { iovecs.writev(tap) } else { Ok(0) };
+                    let sent = if mapped {
+                        iovecs.writev(tap.as_fd())
+                    } else {
+                        Ok(0)
+                    };
                     iovecs.clear();
                     if let Err(e) = sent {
                         if e.kind() == io::ErrorKind::WouldBlock {

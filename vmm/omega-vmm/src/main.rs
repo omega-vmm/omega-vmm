@@ -8,7 +8,7 @@ use vmm_api::config::{
 
 /// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links,
 /// over vfio-user or bound to vfio-pci on this host, and the VMM's own
-/// virtio-net and virtio-blk.
+/// virtio-net, virtio-blk and virtio-vsock.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.
@@ -20,7 +20,7 @@ use vmm_api::config::{
 ///       --switch id=sw0,bus=rp0,ports=2 \
 ///       --tlp addr=unix:nvme.sock,bus=sw0.0 \
 ///       --vfio-user socket=pf.sock,bus=sw0.1,vfs=vf0.sock:vf1.sock \
-///       --net tap=tap0 --disk path=disk.img \
+///       --net tap=tap0 --disk path=disk.img --vsock cid=3,socket=vsock.sock \
 ///       --api-socket vmm.sock
 ///
 ///   omega-remote --api-socket vmm.sock plug rp1 --tlp addr=tcp:host:5000

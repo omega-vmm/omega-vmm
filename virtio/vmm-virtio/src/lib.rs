@@ -8,6 +8,7 @@ mod console;
 mod iommu;
 mod net;
 mod queue;
+mod vsock;
 mod worker;
 
 pub use blk::Blk;
@@ -16,6 +17,7 @@ pub use iommu::{Endpoints, Iommu};
 pub use net::Net;
 pub(crate) use queue::pieces;
 pub use queue::{Broken, DescriptorChain, IoVecs, Virtqueue};
+pub use vsock::Vsock;
 pub(crate) use worker::readable;
 pub use worker::{Handler, Poll, Worker};
 

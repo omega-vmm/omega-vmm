@@ -4,10 +4,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1};
+use e2e_protocol::step::{
+    PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1, VSOCK,
+};
+use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
+use pci_host::pattern;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -44,9 +49,10 @@ enum Test {
     /// socket, and the VMM's virtio-blk on node 1's host bridge, behind an
     /// IOMMU.
     Topology,
-    /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
-    /// multi-queue tap omega-mq0. With 4 queue pairs and 2 vCPUs the guest
-    /// uses 2, and only their tap queues may be attached.
+    /// The VMM's own virtio-blk, behind an IOMMU; virtio-net on the
+    /// multi-queue tap omega-mq0, where with 4 queue pairs and 2 vCPUs the
+    /// guest uses 2, and only their tap queues may be attached; and
+    /// virtio-vsock, each side echoing what the other sends.
     Virtio,
 }
 
@@ -258,6 +264,13 @@ fn virtio() -> Result<u8> {
     let run = Run::new("virtio")?;
     let disk = run.tmp.join("disk.img");
     File::create(&disk)?.set_len(SECTORS << 9)?;
+    let vsock = run.socket("vsock")?;
+    let echo = UnixListener::bind(format!("{vsock}_{ECHO}"))?;
+    thread::spawn(move || -> io::Result<()> {
+        let (stream, _) = echo.accept()?;
+        io::copy(&mut &stream, &mut &stream)?;
+        stream.shutdown(Shutdown::Write)
+    });
     let mut vm = run.boot(
         &format!("e2e-guest virtio --serial {SERIAL} --sectors {SECTORS}"),
         &[
@@ -271,8 +284,21 @@ fn virtio() -> Result<u8> {
             &format!("path={},serial={SERIAL},bus=rp0", disk.display()),
             "--net",
             &format!("tap={TAP},queues=4,bus=rp1"),
+            "--vsock",
+            &format!("cid={CID},socket={vsock}"),
         ],
     )?;
+    let echoed = vm.step(Some(VSOCK)) && {
+        let result = echo_from_guest(&vsock);
+        match &result {
+            Ok(()) => println!(
+                "{}",
+                Line::Ok(format_args!("{LEN} bytes echoed by the guest"))
+            ),
+            Err(e) => println!("{}", Line::Fail(format_args!("{e:#}"))),
+        }
+        result.is_ok()
+    };
     let attached = if vm.step(Some(PAIRS)) {
         let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
         let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
@@ -287,7 +313,41 @@ fn virtio() -> Result<u8> {
         return Ok(1);
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
-    Ok(status)
+    Ok(if echoed { status } else { 1 })
+}
+
+/// Connects to the guest's `LISTEN` through the vsock at `socket`, and
+/// checks it echoes `LEN` bytes.
+fn echo_from_guest(socket: &str) -> Result<()> {
+    let stream = UnixStream::connect(socket).context(socket.to_owned())?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    writeln!(&stream, "CONNECT {LISTEN}")?;
+    let mut reply = Vec::new();
+    let mut b = [0];
+    while b[0] != b'\n' {
+        (&stream).read_exact(&mut b).context("the device's reply")?;
+        reply.push(b[0]);
+    }
+    let reply = String::from_utf8_lossy(&reply);
+    ensure!(reply.starts_with("OK "), "the device replied {reply:?}");
+    let data = pattern(11, LEN);
+    let mut writer = stream.try_clone()?;
+    let sent = data.clone();
+    let sending = thread::spawn(move || -> io::Result<()> {
+        writer.write_all(&sent)?;
+        writer.shutdown(Shutdown::Write)
+    });
+    let mut back = Vec::new();
+    (&stream)
+        .read_to_end(&mut back)
+        .context("reading the echo")?;
+    sending.join().expect("the writer")?;
+    ensure!(
+        back == data,
+        "the guest echoed {} bytes, not the {LEN} sent",
+        back.len()
+    );
+    Ok(())
 }
 
 /// A TCP port on the loopback interface that nothing listens on.
@@ -367,7 +427,7 @@ impl Run {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
             while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                let echoed = std::io::stdout().write_all(&line);
+                let echoed = io::stdout().write_all(&line);
                 if echoed.and_then(|()| console.write_all(&line)).is_err() {
                     break;
                 }

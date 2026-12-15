@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 e2e-protocol.workspace = true
+pci-host.workspace = true
 
 [lints]
 workspace = true

@@ -55,6 +55,20 @@ pub mod step {
     /// `virtio`: the host counts the tap queues virtio-net attached, while the
     /// guest holds them.
     pub const PAIRS: &str = "pairs";
+
+    /// `virtio`: the host connects to the guest's `vsock::LISTEN` and has
+    /// `vsock::LEN` bytes echoed.
+    pub const VSOCK: &str = "vsock";
+}
+
+/// The `virtio` test's vsock ports and data.
+pub mod vsock {
+    pub const CID: u32 = 3;
+    /// Where the host echoes what the guest sends.
+    pub const ECHO: u32 = 1234;
+    /// Where the guest echoes what the host sends.
+    pub const LISTEN: u32 = 1235;
+    pub const LEN: usize = 1 << 20;
 }
 
 #[cfg(test)]

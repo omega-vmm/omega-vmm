@@ -1,9 +1,8 @@
 use super::{Interrupt, readable};
 use libc::c_int;
 use log::warn;
-use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use virtio_bindings::virtio_ring::VRING_AVAIL_F_NO_INTERRUPT;
@@ -301,14 +300,14 @@ impl IoVecs {
         self.0.iter().map(|v| v.iov_len).sum()
     }
 
-    pub(crate) fn readv(&self, fd: &File) -> io::Result<usize> {
+    pub(crate) fn readv(&self, fd: BorrowedFd<'_>) -> io::Result<usize> {
         let n = c_int::try_from(self.0.len()).map_err(io::Error::other)?;
         // SAFETY: the iovecs are guest memory, mapped while the VM lives.
         let read = unsafe { libc::readv(fd.as_raw_fd(), self.0.as_ptr(), n) };
         usize::try_from(read).map_err(|_| io::Error::last_os_error())
     }
 
-    pub(crate) fn writev(&self, fd: &File) -> io::Result<usize> {
+    pub(crate) fn writev(&self, fd: BorrowedFd<'_>) -> io::Result<usize> {
         let n = c_int::try_from(self.0.len()).map_err(io::Error::other)?;
         // SAFETY: the iovecs are guest memory, mapped while the VM lives.
         let written = unsafe { libc::writev(fd.as_raw_fd(), self.0.as_ptr(), n) };

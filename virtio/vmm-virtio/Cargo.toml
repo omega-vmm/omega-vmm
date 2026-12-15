@@ -8,6 +8,7 @@ publish.workspace = true
 io-uring = "0.7.17"
 libc.workspace = true
 log.workspace = true
+pcie-link.workspace = true
 pci-irq.workspace = true
 pci-spec.workspace = true
 tap.workspace = true

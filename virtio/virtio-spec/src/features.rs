@@ -13,7 +13,7 @@ use virtio_bindings::virtio_config::{
     VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
 };
 use virtio_bindings::virtio_ids::{
-    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET,
+    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, VIRTIO_NET_F_CTRL_MAC_ADDR,
@@ -190,12 +190,19 @@ pub const IOMMU: Type = Type {
     needs: &[],
 };
 
+/// 5.10.3: `STREAM`, `SEQPACKET` and `NO_IMPLIED_STREAM`.
+pub const VSOCK: Type = Type {
+    defined: bits(&[0, 1, 2]),
+    needs: &[],
+};
+
 pub fn of(id: u16) -> Type {
     match u32::from(id) {
         VIRTIO_ID_NET => NET,
         VIRTIO_ID_BLOCK => BLK,
         VIRTIO_ID_CONSOLE => CONSOLE,
         VIRTIO_ID_IOMMU => IOMMU,
+        VIRTIO_ID_VSOCK => VSOCK,
         _ => panic!("no feature table for device ID {id}"),
     }
 }
