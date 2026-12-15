@@ -1,6 +1,8 @@
+use crate::ats::Translation;
 use crate::tlp::{self, Completion, Request};
 use crate::{Addr, Host, Message, ROOT, Stream};
 use log::{debug, warn};
+use pci_spec::Bdf;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -39,6 +41,10 @@ struct State {
     /// Reads whose last completion is still to come.
     partial: BTreeMap<u8, Completion>,
     resets: u64,
+    /// The `ITag`s of Invalidate Requests outstanding, and of those the
+    /// device has completed.
+    itags: u32,
+    invalidated: u32,
     closed: bool,
     /// The port is taking the link down.
     closing: bool,
@@ -142,6 +148,32 @@ impl DownstreamPort {
         Ok(cpl)
     }
 
+    /// Has `device` drop the translations it caches of the `size` bytes at
+    /// `addr`, a naturally aligned power of 2; returns once it has.
+    pub fn invalidate(&self, device: Bdf, addr: u64, size: u64) -> io::Result<()> {
+        let itag = self.wait(|s| {
+            let free = !s.itags;
+            (free != 0).then(|| {
+                let itag = free.trailing_zeros();
+                s.itags |= 1 << itag;
+                s.invalidated &= !(1 << itag);
+                itag
+            })
+        })?;
+        let req = Request::Invalidate {
+            device,
+            itag: itag as u8,
+            addr,
+            size,
+        };
+        debug!("-> {req}");
+        let done = self
+            .send(&Message::Tlp(req.encode(ROOT, 0)))
+            .and_then(|()| self.wait(|s| (s.invalidated & 1 << itag != 0).then_some(())));
+        self.shared.update(|s| s.itags &= !(1 << itag));
+        done
+    }
+
     /// Holds the device in reset; returns once it is out.
     pub fn reset(&self) -> io::Result<()> {
         let before = self.state().resets;
@@ -178,9 +210,54 @@ impl Drop for DownstreamPort {
     }
 }
 
+/// The host a port serves: its Invalidate Completions are the port's.
+struct Upstream<'a, H> {
+    host: H,
+    shared: &'a Shared,
+}
+
+impl<H: Host> Host for Upstream<'_, H> {
+    fn read(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
+        self.host.read(requester, addr, data)
+    }
+
+    fn write(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
+        self.host.write(requester, addr, data);
+    }
+
+    fn is_msi(&self, addr: u64) -> bool {
+        self.host.is_msi(addr)
+    }
+
+    fn msi(&mut self, addr: u64, data: u32) {
+        self.host.msi(addr, data);
+    }
+
+    fn translate(&mut self, requester: Bdf, addr: u64, write: bool) -> Option<Translation> {
+        self.host.translate(requester, addr, write)
+    }
+
+    fn read_translated(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
+        self.host.read_translated(requester, addr, data)
+    }
+
+    fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
+        self.host.write_translated(requester, addr, data);
+    }
+
+    fn invalidated(&mut self, _: Bdf, itags: u32) {
+        self.shared.update(|s| s.invalidated |= itags);
+    }
+
+    fn link_down(&mut self) {
+        self.host.link_down();
+    }
+}
+
 /// Collects the device's completions and serves its requests, until the
 /// link goes down.
-fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, mut host: H) {
+fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, host: H) {
+    let mut host = Upstream { host, shared };
     loop {
         let tlp = match Message::read(&mut rx) {
             Ok(Some(Message::Tlp(tlp))) => tlp,

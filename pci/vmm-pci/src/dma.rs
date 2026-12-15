@@ -1,5 +1,9 @@
 //! What each function reaches by DMA: all of guest RAM, until an IOMMU
 //! attaches the function to a domain and it reaches that domain's mappings.
+//!
+//! With Address Translation Services, the IOMMU also gives the function
+//! those mappings to cache, and it reaches guest RAM by the translated
+//! addresses.
 
 use anyhow::{Context, Result};
 use log::warn;
@@ -9,6 +13,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
@@ -40,12 +45,21 @@ pub trait Mapper: Send + fmt::Debug {
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
 }
 
+/// A function's Address Translation Cache.
+pub trait DeviceTlb: Send + Sync + fmt::Debug {
+    /// Has `function` drop the translations it caches of the `size` bytes
+    /// at `addr`, a naturally aligned power of 2; returns once it has.
+    fn invalidate(&self, function: crate::Bdf, addr: u64, size: u64) -> io::Result<()>;
+}
+
 /// A function as a bus master.
 #[derive(Debug)]
 pub struct Requester {
     ram: GuestMemoryMmap,
     iotlb: RwLock<Iotlb>,
     state: Mutex<State>,
+    ats: AtomicBool,
+    device_tlb: Option<Box<dyn DeviceTlb>>,
 }
 
 #[derive(Debug)]
@@ -63,9 +77,51 @@ impl Requester {
                 mappings: BTreeMap::new(),
                 mapper,
             }),
+            ats: AtomicBool::new(false),
+            device_tlb: None,
         };
         r.bypass();
         r
+    }
+
+    /// With an Address Translation Cache, which `invalidate_device_tlb`
+    /// reaches.
+    #[must_use]
+    pub fn with_device_tlb(mut self, tlb: Box<dyn DeviceTlb>) -> Self {
+        self.device_tlb = Some(tlb);
+        self
+    }
+
+    /// Lets the function, or stops it, asking for each `translation` and
+    /// reaching guest RAM by what it gets.
+    pub fn set_ats(&self, on: bool) {
+        self.ats.store(on, Ordering::Release);
+    }
+
+    pub fn ats(&self) -> bool {
+        self.ats.load(Ordering::Acquire)
+    }
+
+    /// The guest physical page that the page at `iova` maps to, and its
+    /// permissions; None if it is not mapped.
+    pub fn translation(&self, iova: u64) -> Option<(u64, Permissions)> {
+        let page = iova & !0xfff;
+        let s = self.state.lock().unwrap();
+        let (_, m) = s.mappings.range(..=page).next_back()?;
+        (page + 0x1000 <= m.iova + m.len).then(|| (m.gpa + (page - m.iova), m.perm))
+    }
+
+    /// Has the function's Address Translation Cache, if it has one, drop
+    /// what it caches of the `size` bytes at `addr`.
+    pub fn invalidate_device_tlb(
+        &self,
+        function: crate::Bdf,
+        addr: u64,
+        size: u64,
+    ) -> io::Result<()> {
+        self.device_tlb
+            .as_ref()
+            .map_or(Ok(()), |tlb| tlb.invalidate(function, addr, size))
     }
 
     /// Reaches guest RAM at its own addresses.

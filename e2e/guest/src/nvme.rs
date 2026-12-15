@@ -103,6 +103,11 @@ fn secondaries(pf: &Path, vfs: u16, want: &Disk) -> Result<()> {
         );
     }
     ok("each VF in an IOMMU group of its own");
+    for dev in pci::bound("nvme") {
+        let bdf = pci::bdf(&dev);
+        ensure!(pci::ats(&dev)? == Some(true), "ATS is off in {bdf}");
+    }
+    ok("ATS on in each controller");
 
     let nsids = 1..=u64::from(vfs) + 1;
     for nsid in nsids.clone().skip(1) {

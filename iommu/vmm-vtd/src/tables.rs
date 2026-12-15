@@ -11,6 +11,7 @@ const WRITE: u64 = 1 << 1;
 /// A second-level entry above the last level that maps a page.
 const PAGE_SIZE: u64 = 1 << 7;
 const UNTRANSLATED: u64 = 0;
+const DEVICE_TLB: u64 = 1;
 const PASS_THROUGH: u64 = 2;
 
 /// How the unit translates a function's requests.
@@ -22,8 +23,14 @@ pub(crate) enum Context {
     Blocked,
     /// As if translation were off, in `domain`.
     PassThrough { domain: u16 },
-    /// Through the second-level tables at `table`, of `levels` levels.
-    Translated { domain: u16, table: u64, levels: u32 },
+    /// Through the second-level tables at `table`, of `levels` levels; with
+    /// `device_tlb`, the function may also cache their translations.
+    Translated {
+        domain: u16,
+        table: u64,
+        levels: u32,
+        device_tlb: bool,
+    },
 }
 
 impl Context {
@@ -52,21 +59,17 @@ pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
     let Some((root_entry, _)) = entry(root, bus).filter(|(lo, _)| lo & PRESENT != 0) else {
         return Context::Blocked;
     };
-    let Some((lo, hi)) = entry(root_entry & ADDR, devfn).filter(|(lo, _)| lo & PRESENT != 0)
-    else {
+    let Some((lo, hi)) = entry(root_entry & ADDR, devfn).filter(|(lo, _)| lo & PRESENT != 0) else {
         return Context::Blocked;
     };
     let domain = (hi >> 8) as u16;
-    match ((lo >> 2) & 3, hi & 7) {
-        (UNTRANSLATED, 1) => Context::Translated {
+    let translation = (lo >> 2) & 3;
+    match (translation, hi & 7) {
+        (UNTRANSLATED | DEVICE_TLB, width @ (1 | 2)) => Context::Translated {
             domain,
             table: lo & ADDR,
-            levels: 3,
-        },
-        (UNTRANSLATED, 2) => Context::Translated {
-            domain,
-            table: lo & ADDR,
-            levels: 4,
+            levels: 2 + width as u32,
+            device_tlb: translation == DEVICE_TLB,
         },
         (PASS_THROUGH, _) => Context::PassThrough { domain },
         _ => Context::Blocked,
@@ -83,7 +86,15 @@ pub(crate) fn mappings(
     range: &Range<u64>,
 ) -> Vec<Mapping> {
     let mut out = Vec::new();
-    walk(ram, table, levels, 0, range, Permissions::ReadWrite, &mut out);
+    walk(
+        ram,
+        table,
+        levels,
+        0,
+        range,
+        Permissions::ReadWrite,
+        &mut out,
+    );
     out
 }
 

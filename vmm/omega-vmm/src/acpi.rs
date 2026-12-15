@@ -149,22 +149,33 @@ fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
 }
 
 /// One remapping unit, at `VTD`, for what is below `ports`.
+/// The remapping unit for the devices below `ports`, which may use
+/// Address Translation Services.
 fn dmar(ports: &[Bdf]) -> Sdt {
     const HOST_ADDRESS_WIDTH: u8 = 48;
     const DRHD: u16 = 0;
+    const ATSR: u16 = 2;
     const PCI_SUB_HIERARCHY: u8 = 2;
     let mut dmar = Sdt::new(*b"DMAR", 48, 1, OEM, TABLE, 1);
     dmar.write_u8(36, HOST_ADDRESS_WIDTH - 1);
+    let scopes: Vec<u8> = (ports.iter())
+        .flat_map(|p| [PCI_SUB_HIERARCHY, 8, 0, 0, 0, p.bus, p.dev(), p.func()])
+        .collect();
     let mut drhd = Vec::new();
     drhd.extend(DRHD.to_le_bytes());
-    drhd.extend((16 + 8 * ports.len() as u16).to_le_bytes());
+    drhd.extend((16 + scopes.len() as u16).to_le_bytes());
     drhd.extend([0, 0]);
     drhd.extend(0_u16.to_le_bytes());
     drhd.extend(VTD.start.to_le_bytes());
-    for p in ports {
-        drhd.extend([PCI_SUB_HIERARCHY, 8, 0, 0, 0, p.bus, p.dev(), p.func()]);
-    }
+    drhd.extend(&scopes);
     dmar.append_slice(&drhd);
+    let mut atsr = Vec::new();
+    atsr.extend(ATSR.to_le_bytes());
+    atsr.extend((8 + scopes.len() as u16).to_le_bytes());
+    atsr.extend([0, 0]);
+    atsr.extend(0_u16.to_le_bytes());
+    atsr.extend(&scopes);
+    dmar.append_slice(&atsr);
     dmar
 }
 

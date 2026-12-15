@@ -1,5 +1,7 @@
 use super::*;
 use pci_irq::{Msis, recording_irq};
+use std::sync::Mutex;
+use vm_memory::Permissions;
 use vmm_pci::dma::{self, ram};
 
 const RAM: u64 = 0x40_0000;
@@ -49,7 +51,9 @@ impl Vm {
         vm.put(PDPT + 8, PD | RW);
         vm.put(PD, PT | RW);
         vm.put(PT, DATA | RW);
-        vm.ram.write_obj(0x1234_5678_u32, GuestAddress(DATA)).unwrap();
+        vm.ram
+            .write_obj(0x1234_5678_u32, GuestAddress(DATA))
+            .unwrap();
         vm
     }
 
@@ -123,7 +127,11 @@ fn registers() {
     assert_eq!((cap >> 16) & 0x3f, 47, "MGAW");
     assert_eq!(((cap >> 24) & 0x3ff) * 16, FRCD);
     let ecap = vm.read(ECAP);
-    assert_eq!(ecap & 0b111, 0b011, "coherent, queued invalidation, no Device-TLB");
+    assert_eq!(
+        ecap & 0b111,
+        0b111,
+        "coherent, queued invalidation, Device-TLBs"
+    );
     assert_eq!(((ecap >> 8) & 0x3ff) * 16, IVA);
     assert_eq!(vm.read32(GCMD + 4), 0);
     vm.write(RTADDR, ROOT);
@@ -164,7 +172,10 @@ fn changes_take_effect_when_invalidated() {
     assert!(vm.reads(IOVA).is_some());
     vm.invalidate_page(IOVA);
     assert_eq!(vm.reads(IOVA), None);
-    assert!(vm.reads(IOVA + 0x1000).is_some(), "only the page invalidated");
+    assert!(
+        vm.reads(IOVA + 0x1000).is_some(),
+        "only the page invalidated"
+    );
 
     vm.put(PT + 8, 0);
     vm.submit([2 | 2 << 4 | 7 << 16, 0]);
@@ -297,4 +308,58 @@ fn a_function_takes_its_requester_ids_context() {
     vm.unit
         .sync(vec![(Bdf::from_id(SID), Arc::clone(other.iommu()))]);
     assert!(other.read_obj::<u32>(GuestAddress(IOVA)).is_ok());
+}
+
+/// The invalidations that reach a function's Device-TLB.
+#[derive(Clone, Debug, Default)]
+struct Invalidations(Arc<Mutex<Vec<(Bdf, u64, u64)>>>);
+
+impl dma::DeviceTlb for Invalidations {
+    fn invalidate(&self, function: Bdf, addr: u64, size: u64) -> std::io::Result<()> {
+        self.0.lock().unwrap().push((function, addr, size));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_device_tlb_context_lets_the_function_use_ats() {
+    let mut vm = Vm::new();
+    let invalidations = Invalidations::default();
+    let requester =
+        Requester::new(vm.ram.clone(), None).with_device_tlb(Box::new(invalidations.clone()));
+    let requester = Arc::new(requester);
+    vm.unit
+        .sync(vec![(Bdf::from_id(SID), Arc::clone(&requester))]);
+    vm.enable();
+    assert!(!requester.ats(), "untranslated requests only");
+    assert_eq!(
+        requester.translation(IOVA),
+        Some((DATA, Permissions::ReadWrite))
+    );
+
+    vm.set_context(PML4 | 1 << 2 | 1, 2 | DOMAIN << 8);
+    vm.submit([1 | 1 << 4, 0]);
+    assert!(requester.ats(), "Device-TLB");
+    assert_eq!(
+        requester.translation(IOVA),
+        Some((DATA, Permissions::ReadWrite))
+    );
+
+    let sid = u64::from(SID) << 32;
+    vm.submit([3 | sid, IOVA]);
+    vm.submit([3 | sid, IOVA | 0x1000 | 1]);
+    vm.submit([3 | sid, 0x7fff_ffff_ffff_f001]);
+    vm.submit([3 | 0x0200 << 32, IOVA]);
+    let function = Bdf::from_id(SID);
+    let want = [
+        (function, IOVA, 0x1000),
+        (function, IOVA, 0x4000),
+        (function, 0, 1 << 48),
+    ];
+    assert_eq!(*invalidations.0.lock().unwrap(), want, "none to 02:00.0");
+    assert_eq!(vm.read32(FSTS + 4), 0);
+
+    vm.set_context(PML4 | 1, 2 | DOMAIN << 8);
+    vm.submit([1 | 1 << 4, 0]);
+    assert!(!requester.ats());
 }

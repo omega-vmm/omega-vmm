@@ -91,6 +91,15 @@ fn guest_test(chip: &str) -> Result<&'static str> {
     })
 }
 
+/// The IOMMU in front of `chip`: VT-d for one with Address Translation
+/// Services, which virtio-iommu lacks.
+fn iommu(chip: &str) -> &'static str {
+    match chip {
+        "nvme0" => "intel",
+        _ => "virtio",
+    }
+}
+
 fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
     let test = guest_test(chip)?;
     let mut run = Run::new(chip)?;
@@ -101,6 +110,8 @@ fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
     let mut vm = run.boot(
         &format!("e2e-guest {test}"),
         &[
+            "--iommu",
+            iommu(chip),
             "--root-port",
             "id=rp0,iommu=on",
             "--pcie-link",

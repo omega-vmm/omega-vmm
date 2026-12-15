@@ -2,6 +2,7 @@
 
 use crate::sys::{attr, link, names, set_attr};
 use anyhow::{Context, Result};
+use pci_spec as spec;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -57,4 +58,18 @@ pub(crate) fn rebind(dev: &Path, driver: Option<&str>) -> Result<()> {
 pub(crate) fn virtio_child(dev: &Path, class: &str) -> Option<String> {
     let virtio = names(dev).into_iter().find(|n| n.starts_with("virtio"))?;
     names(&dev.join(virtio).join(class)).into_iter().next()
+}
+
+/// Whether `dev`'s driver has Address Translation Services on: None if it
+/// has no ATS capability.
+pub(crate) fn ats(dev: &Path) -> Result<Option<bool>> {
+    let config = fs::read(dev.join("config")).context("config space")?;
+    let read = |reg: u16| {
+        let at = usize::from(reg);
+        config
+            .get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let cap = spec::find_ext_cap(read, spec::EXT_CAP_ATS);
+    Ok(cap.map(|at| read(at + spec::ats::CAP) & spec::ats::ENABLE != 0))
 }

@@ -2,8 +2,10 @@
 //! tables, second-level page tables of 3 or 4 levels, pass-through, and
 //! queued invalidation. It has Caching Mode, so the driver invalidates
 //! every entry it changes, present or not, and each function's mappings
-//! follow its tables as the driver invalidates them. It has no interrupt
-//! remapping, fault recording, scalable mode or Device-TLBs.
+//! follow its tables as the driver invalidates them. A function whose
+//! context allows Device-TLBs may use Address Translation Services, and
+//! Device-TLB invalidations reach its cache. It has no interrupt
+//! remapping, fault recording or scalable mode.
 
 mod tables;
 
@@ -63,8 +65,10 @@ const CAPABILITY: u64 = 6
     | MAMV << 48
     | 1 << 54
     | 1 << 55;
-/// Coherent page walks, queued invalidation and pass-through.
-const EXTENDED_CAPABILITY: u64 = 1 | 1 << 1 | 1 << 6 | (IVA / 16) << 8;
+/// Coherent page walks, queued invalidation, Device-TLBs and pass-through.
+const EXTENDED_CAPABILITY: u64 = 1 | 1 << 1 | 1 << 2 | 1 << 6 | (IVA / 16) << 8;
+/// The address width: a Device-TLB invalidation of more reaches no more.
+const ADDRESS_BITS: u32 = 48;
 
 /// GCMD bits, and the GSTS bits that report them.
 const TE: u32 = 1 << 31;
@@ -129,7 +133,10 @@ enum Contexts {
     All,
     Domain(u16),
     /// The functions whose Requester IDs match `sid` outside `mask`.
-    Functions { sid: u16, mask: u16 },
+    Functions {
+        sid: u16,
+        mask: u16,
+    },
 }
 
 /// The translations an IOTLB invalidation reaches.
@@ -357,14 +364,22 @@ impl State {
     /// Has `sid` reach what its cached context does.
     fn follow(&self, sid: u16) {
         let f = &self.functions[&sid];
+        let mut device_tlb = false;
         match f.context {
             Context::Off | Context::PassThrough { .. } => f.requester.bypass(),
             Context::Blocked => f.requester.set([]),
-            Context::Translated { table, levels, .. } => {
+            Context::Translated {
+                table,
+                levels,
+                device_tlb: d,
+                ..
+            } => {
                 f.requester
                     .set(tables::mappings(&self.ram, table, levels, &ALL));
+                device_tlb = d;
             }
         }
+        f.requester.set_ats(device_tlb);
     }
 
     /// Reads the contexts `scope` reaches again, and their tables.
@@ -392,6 +407,7 @@ impl State {
                 domain,
                 table,
                 levels,
+                ..
             } = f.context
             else {
                 continue;
@@ -467,8 +483,9 @@ impl State {
             (2, 1) => self.invalidate_iotlb(&Translations::All),
             (2, 2) => self.invalidate_iotlb(&Translations::Domain(domain)),
             (2, 3) if hi & 0x3f <= MAMV => self.invalidate_iotlb(&pages(domain, hi)),
-            // Device-TLB and interrupt entry cache: there are none.
-            (3 | 4, _) => {}
+            (3, _) => self.invalidate_device_tlb((lo >> 32) as u16, hi),
+            // Interrupt entry cache: there is none.
+            (4, _) => {}
             // Invalidation wait.
             (5, _) => {
                 if lo & 1 << 5 != 0 {
@@ -488,6 +505,31 @@ impl State {
             }
         }
         true
+    }
+
+    /// Has function `sid` drop what it caches where `bits` says: the
+    /// address in 63:12, and with S in bit 0 a larger range, as an
+    /// Invalidate Request has it.
+    fn invalidate_device_tlb(&self, sid: u16, bits: u64) {
+        let Some(f) = self.functions.get(&sid) else {
+            return;
+        };
+        let page = bits >> 12;
+        let shift = if bits & 1 == 0 {
+            12
+        } else {
+            13 + page.trailing_ones()
+        };
+        let (addr, size) = if shift < ADDRESS_BITS {
+            let size = 1 << shift;
+            ((page << 12) & !(size - 1), size)
+        } else {
+            (0, 1 << ADDRESS_BITS)
+        };
+        let function = Bdf::from_id(sid);
+        if let Err(e) = f.requester.invalidate_device_tlb(function, addr, size) {
+            warn!("VT-d: Device-TLB invalidation of {function}: {e}");
+        }
     }
 }
 

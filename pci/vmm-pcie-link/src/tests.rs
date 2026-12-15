@@ -1,8 +1,9 @@
 use super::*;
-use pcie_link::{Addr, Message};
+use pcie_link::{Addr, Message, ROOT};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+use vmm_pci::dma::Mapping;
 use vmm_pci::recording_irq;
 
 const DATA: u32 = 0x4433_2211;
@@ -33,7 +34,8 @@ const fn cfg_value(reg: u16) -> u32 {
 
 /// A device that completes each non-posted request, a memory read's DW n
 /// with `DATA + n` and in a completion for each 64 bytes, a configuration
-/// read with what `cfg_value` gives; it passes on every request it gets.
+/// read with what `cfg_value` gives, and each Invalidate Request; it passes
+/// on every request it gets.
 fn device() -> (Addr, Receiver<Request>) {
     let (addr, sock) = socket();
     let listener = addr.listen().unwrap();
@@ -63,7 +65,17 @@ fn device() -> (Addr, Receiver<Request>) {
                     continue;
                 }
                 Request::CfgWr { .. } => Vec::new(),
-                Request::Invalidate { .. } => panic!("the device has no ATS"),
+                Request::Invalidate { device, itag, .. } => {
+                    let done = [
+                        0x3200_0000,
+                        u32::from(device.id()) << 16 | 0x02,
+                        u32::from(ROOT.id()) << 16 | 1,
+                        1 << itag,
+                    ];
+                    Message::Tlp(done.to_vec()).write(&mut link).unwrap();
+                    tx.send(req).unwrap();
+                    continue;
+                }
                 Request::MemWr { addr, .. } => {
                     if addr == KICK {
                         for (addr, data) in [(DMA, DATA), (*MSI.start(), 7)] {
@@ -247,4 +259,68 @@ fn a_link_the_port_closes_is_not_a_removal() {
     assert!(d.present());
     drop(d);
     assert!(gone.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn device_tlb_invalidations_wait_for_the_device() {
+    let (d, sent, _) = connect(&ram());
+    let mut out = Vec::new();
+    d.requesters(EP, &mut out);
+    for _ in 0..2 {
+        out[0]
+            .1
+            .invalidate_device_tlb(EP, 0x10_0000, 0x2000)
+            .unwrap();
+    }
+    let invalidate = Request::Invalidate {
+        device: EP,
+        itag: 0,
+        addr: 0x10_0000,
+        size: 0x2000,
+    };
+    assert_eq!(received(&sent, 2), [invalidate.clone(), invalidate]);
+}
+
+#[test]
+fn translations_come_from_the_functions_mappings() {
+    let ram = ram();
+    ram.write_obj(DATA, GuestAddress(0x5000)).unwrap();
+    let mem = dma::memory(&ram);
+    let requester = Arc::clone(mem.iommu());
+    requester.set([Mapping {
+        iova: 0x10_0000,
+        len: 0x2000,
+        gpa: 0x4000,
+        perm: Permissions::Read,
+    }]);
+    let (irq, _) = recording_irq();
+    let mut up = Upward {
+        functions: Arc::new(Functions(RwLock::new(BTreeMap::from([(0, mem)])))),
+        ram: ram.clone(),
+        irq,
+        msi: MSI,
+        gone: Box::new(|| ()),
+    };
+    let mut b = [0; 4];
+    assert_eq!(up.translate(EP, 0x10_1000, true), None, "no ATS");
+    assert!(!up.read_translated(EP, 0x5000, &mut b));
+
+    requester.set_ats(true);
+    let page = Translation {
+        addr: 0x5000,
+        size: 0x1000,
+        read: true,
+        write: false,
+        untranslated_only: false,
+    };
+    assert_eq!(up.translate(EP, 0x10_1234, true), Some(page));
+    assert_eq!(up.translate(EP, 0x10_2000, false), Some(Translation::NONE));
+    assert_eq!(up.translate(Bdf::new(1, 0, 1), 0x10_1000, false), None);
+    assert!(up.read_translated(EP, 0x5000, &mut b));
+    assert_eq!(u32::from_le_bytes(b), DATA);
+    up.write_translated(EP, 0x5000, &[1; 4]);
+    assert_eq!(
+        ram.read_obj::<u32>(GuestAddress(0x5000)).unwrap(),
+        0x0101_0101
+    );
 }

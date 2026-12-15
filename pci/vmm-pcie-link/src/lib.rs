@@ -3,21 +3,26 @@
 //! access but where it crosses a 4 KiB page; the device keeps its own BARs,
 //! MSI-X tables and SR-IOV capability, and its DMA and MSIs come back up
 //! it. Each function's DMA is translated by its Requester ID: the PF's, and
-//! those of the VFs the PF has enabled. If the link goes down, the device is
-//! gone.
+//! those of the VFs the PF has enabled. A function the IOMMU lets use
+//! Address Translation Services has its Translation Requests answered from
+//! its mappings, and its translated requests reach guest RAM; the IOMMU's
+//! Device-TLB invalidations go down the link as Invalidate Requests. If the
+//! link goes down, the device is gone.
 
 use anyhow::Context;
 use log::warn;
 use pci_spec::{self as spec, sriov};
+use pcie_link::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, Request};
 use pcie_link::{DownstreamPort, Host};
 use std::collections::BTreeMap;
+use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, IommuMemory, Permissions};
 use vmm_api::config::{self, PcieLink};
-use vmm_pci::dma::{self, Requester};
+use vmm_pci::dma::{self, DeviceTlb, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 
 /// How long a device that is still starting has to listen.
@@ -26,7 +31,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct LinkDevice {
     config: PcieLink,
-    link: DownstreamPort,
+    link: Arc<DownstreamPort>,
     ram: GuestMemoryMmap,
     functions: Arc<Functions>,
 }
@@ -36,10 +41,33 @@ pub struct LinkDevice {
 #[derive(Debug)]
 struct Functions(RwLock<BTreeMap<u8, dma::Memory>>);
 
+/// Guest memory as a function of the device on `link` reaches it.
+fn memory(ram: &GuestMemoryMmap, link: &Arc<DownstreamPort>) -> dma::Memory {
+    let atc = Box::new(Atc(Arc::downgrade(link)));
+    let requester = Requester::new(ram.clone(), None).with_device_tlb(atc);
+    IommuMemory::new(ram.clone(), requester, true, ())
+}
+
+/// The Address Translation Caches of the device on a link.
+#[derive(Debug)]
+struct Atc(Weak<DownstreamPort>);
+
+impl DeviceTlb for Atc {
+    fn invalidate(&self, function: Bdf, addr: u64, size: u64) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(link) if !link.is_closed() => link.invalidate(function, addr, size),
+            // A device that is gone caches nothing.
+            _ => Ok(()),
+        }
+    }
+}
+
 /// What the device's requests reach: guest memory through the requester's
-/// IOMMU mappings, and the MSI window.
+/// IOMMU mappings, or at the addresses they translate to, and the MSI
+/// window.
 struct Upward {
     functions: Arc<Functions>,
+    ram: GuestMemoryMmap,
     irq: Irq,
     msi: RangeInclusive<u64>,
     gone: Box<dyn Fn() + Send>,
@@ -53,6 +81,15 @@ impl Upward {
             warn!("DMA from {requester}, which is not a function");
         }
         mem
+    }
+
+    /// Whether `requester` may make translated requests.
+    fn translates(&self, requester: Bdf) -> bool {
+        let ats = self.memory(requester).is_some_and(|m| m.iommu().ats());
+        if !ats {
+            warn!("translated request from {requester}, which may not use ATS");
+        }
+        ats
     }
 }
 
@@ -78,6 +115,37 @@ impl Host for Upward {
         self.irq.msi(addr, data);
     }
 
+    fn translate(&mut self, requester: Bdf, addr: u64, write: bool) -> Option<Translation> {
+        let mem = self.memory(requester)?;
+        if !mem.iommu().ats() {
+            warn!("Translation Request from {requester}, which may not use ATS");
+            return None;
+        }
+        let page = mem.iommu().translation(addr);
+        Some(page.map_or(Translation::NONE, |(gpa, perm)| Translation {
+            addr: gpa,
+            size: 0x1000,
+            read: perm.allow(Permissions::Read),
+            write: write && perm.allow(Permissions::Write),
+            untranslated_only: false,
+        }))
+    }
+
+    fn read_translated(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
+        self.translates(requester) && self.ram.read_slice(data, GuestAddress(addr)).is_ok()
+    }
+
+    fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
+        if self.translates(requester)
+            && let Err(e) = self.ram.write_slice(data, GuestAddress(addr))
+        {
+            warn!(
+                "translated DMA write of {} bytes at {addr:#x}: {e}",
+                data.len()
+            );
+        }
+    }
+
     fn link_down(&mut self) {
         (self.gone)();
     }
@@ -93,16 +161,18 @@ impl LinkDevice {
         msi: RangeInclusive<u64>,
         gone: Box<dyn Fn() + Send>,
     ) -> anyhow::Result<Self> {
-        let pf = BTreeMap::from([(0, dma::memory(ram))]);
-        let functions = Arc::new(Functions(RwLock::new(pf)));
+        let functions = Arc::new(Functions(RwLock::default()));
         let up = Upward {
             functions: Arc::clone(&functions),
+            ram: ram.clone(),
             irq,
             msi,
             gone,
         };
         let link = DownstreamPort::connect(&config.addr, CONNECT_TIMEOUT, up)
             .with_context(|| config.addr.to_string())?;
+        let link = Arc::new(link);
+        (functions.0.write().unwrap()).insert(0, memory(ram, &link));
         Ok(Self {
             config,
             link,
@@ -143,7 +213,9 @@ impl LinkDevice {
         let mut functions = self.functions.0.write().unwrap();
         functions.retain(|&f, _| f == 0 || vfs.contains(&f));
         for f in vfs {
-            functions.entry(f).or_insert_with(|| dma::memory(&self.ram));
+            functions
+                .entry(f)
+                .or_insert_with(|| memory(&self.ram, &self.link));
         }
     }
 
