@@ -62,7 +62,7 @@ impl Vm {
 pub enum Device {
     RootPort(RootPort),
     Switch(Switch),
-    Tlp(Tlp),
+    PcieLink(PcieLink),
     VfioUser(VfioUser),
     Vfio(Vfio),
     Net(Net),
@@ -94,10 +94,10 @@ pub struct Switch {
     pub ports: Vec<Option<Device>>,
 }
 
-/// A device at the far end of a TLP link.
+/// A device at the far end of a PCI Express link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Tlp {
+pub struct PcieLink {
     pub addr: Addr,
 }
 
@@ -366,7 +366,7 @@ impl fmt::Display for Device {
         match self {
             Self::RootPort(rp) => write!(f, "root port {}", rp.id),
             Self::Switch(s) => write!(f, "switch {}", s.id),
-            Self::Tlp(t) => write!(f, "TLP link {}", t.addr),
+            Self::PcieLink(l) => write!(f, "PCIe link {}", l.addr),
             Self::VfioUser(v) => {
                 write!(f, "vfio-user {}", v.socket.display())?;
                 match v.vfs.len() {
@@ -567,10 +567,10 @@ pub struct Devices {
     /// A switch, whose downstream ports ID.0 to ID.<N-1> are hot-plug slots.
     #[arg(long = "switch", value_name = "id=ID,bus=PORT,ports=N", value_parser = switch)]
     switches: Vec<Placed>,
-    /// A device at the far end of a TLP link, on unix:PATH or tcp:HOST:PORT;
-    /// a link goes in a port.
-    #[arg(long = "tlp", value_name = "addr=ADDR[,bus=PORT]", value_parser = tlp)]
-    tlp: Vec<Placed>,
+    /// A device at the far end of a PCI Express link, on unix:PATH or
+    /// tcp:HOST:PORT; a link goes in a port.
+    #[arg(long = "pcie-link", value_name = "addr=ADDR[,bus=PORT]", value_parser = pcie_link)]
+    pcie_link: Vec<Placed>,
     /// A device served over vfio-user, with one socket per SR-IOV VF.
     #[arg(
         long = "vfio-user",
@@ -607,10 +607,14 @@ impl Devices {
         let mut below = BTreeMap::new();
         let mut roots = Vec::new();
         let all = self.root_ports.into_iter().chain(self.switches);
-        let endpoints = (self.tlp.into_iter().chain(self.vfio_user).chain(self.vfio))
-            .chain(self.net)
-            .chain(self.disk)
-            .chain(self.vsock);
+        let endpoints = (self
+            .pcie_link
+            .into_iter()
+            .chain(self.vfio_user)
+            .chain(self.vfio))
+        .chain(self.net)
+        .chain(self.disk)
+        .chain(self.vsock);
         for Placed { bus, device } in all.chain(endpoints) {
             match bus {
                 None => roots.push(device),
@@ -652,7 +656,7 @@ fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
             }
             Device::Switch(s)
         }
-        d @ (Device::Tlp(_)
+        d @ (Device::PcieLink(_)
         | Device::VfioUser(_)
         | Device::Vfio(_)
         | Device::Net(_)
@@ -716,10 +720,10 @@ fn switch(s: &str) -> Result<Placed> {
     Ok(Placed { bus, device })
 }
 
-fn tlp(s: &str) -> Result<Placed> {
+fn pcie_link(s: &str) -> Result<Placed> {
     let mut o = options(s, &["addr", "bus"])?;
     let addr = required(&mut o, "addr")?;
-    let device = Device::Tlp(Tlp {
+    let device = Device::PcieLink(PcieLink {
         addr: addr.parse().map_err(anyhow::Error::msg)?,
     });
     let bus = o.remove("bus").map(String::from);
@@ -879,10 +883,10 @@ mod tests {
     }
 
     #[test]
-    fn tlp_flags() {
+    fn pcie_link_flags() {
         let pci = assemble(
             "--root-port id=rp0 --root-port id=rp1 \
-             --tlp addr=unix:/tmp/a.sock,bus=rp0 --tlp addr=tcp:localhost:5000,bus=rp1",
+             --pcie-link addr=unix:/tmp/a.sock,bus=rp0 --pcie-link addr=tcp:localhost:5000,bus=rp1",
         )
         .unwrap();
         let ports: Vec<_> = pci
@@ -899,15 +903,15 @@ mod tests {
             .collect();
         assert_eq!(
             ports,
-            ["TLP link unix:/tmp/a.sock", "TLP link tcp:localhost:5000"]
+            ["PCIe link unix:/tmp/a.sock", "PCIe link tcp:localhost:5000"]
         );
         let json = serde_json::to_string(&pci).unwrap();
         assert!(
-            json.contains(r#"{"type":"tlp","addr":"unix:/tmp/a.sock"}"#),
+            json.contains(r#"{"type":"pcie_link","addr":"unix:/tmp/a.sock"}"#),
             "{json}"
         );
         assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
-        assert!(assemble("--root-port id=rp0 --tlp addr=/a,bus=rp0").is_err());
+        assert!(assemble("--root-port id=rp0 --pcie-link addr=/a,bus=rp0").is_err());
     }
 
     #[test]

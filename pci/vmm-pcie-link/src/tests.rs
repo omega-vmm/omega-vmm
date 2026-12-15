@@ -36,7 +36,7 @@ const fn cfg_value(reg: u16) -> u32 {
 fn device() -> (Addr, Receiver<Request>) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let sock = std::env::temp_dir().join(format!("vmm-tlp-{}-{n}.sock", std::process::id()));
+    let sock = std::env::temp_dir().join(format!("vmm-pcie-link-{}-{n}.sock", std::process::id()));
     let addr = Addr::Unix(sock.clone());
     let listener = addr.listen().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -91,10 +91,10 @@ fn ram() -> GuestMemoryMmap {
     GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
 }
 
-fn connect(ram: &GuestMemoryMmap) -> (TlpDevice, Receiver<Request>, vmm_pci::Msis) {
+fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, vmm_pci::Msis) {
     let (addr, sent) = device();
     let (irq, msis) = recording_irq();
-    let d = TlpDevice::connect(Tlp { addr }, irq, ram, MSI).unwrap();
+    let d = LinkDevice::connect(PcieLink { addr }, irq, ram, MSI).unwrap();
     (d, sent, msis)
 }
 
@@ -184,7 +184,7 @@ fn device_writes_reach_memory_and_interrupt() {
 #[test]
 fn enabled_vfs_are_requesters_of_their_own() {
     let (mut d, _sent, _) = connect(&ram());
-    let functions = |d: &TlpDevice| {
+    let functions = |d: &LinkDevice| {
         let mut out = Vec::new();
         d.requesters(EP, &mut out);
         out.iter().map(|(at, _)| at.devfn).collect::<Vec<_>>()

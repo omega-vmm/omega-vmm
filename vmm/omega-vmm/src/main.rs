@@ -6,9 +6,9 @@ use vmm_api::config::{
     self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Node, Size,
 };
 
-/// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links,
-/// over vfio-user or bound to vfio-pci on this host, and the VMM's own
-/// virtio-net, virtio-blk and virtio-vsock.
+/// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over
+/// vfio-user or bound to vfio-pci on this host, and the VMM's own virtio-net,
+/// virtio-blk and virtio-vsock.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.
@@ -18,12 +18,12 @@ use vmm_api::config::{
 ///       --numa cpus=0-3,memory=1G --numa cpus=4-7,memory=1G \
 ///       --root-port id=rp0 --root-port id=rp1,numa=1 \
 ///       --switch id=sw0,bus=rp0,ports=2 \
-///       --tlp addr=unix:nvme.sock,bus=sw0.0 \
+///       --pcie-link addr=unix:nvme.sock,bus=sw0.0 \
 ///       --vfio-user socket=pf.sock,bus=sw0.1,vfs=vf0.sock:vf1.sock \
 ///       --net tap=tap0 --disk path=disk.img --vsock cid=3,socket=vsock.sock \
 ///       --api-socket vmm.sock
 ///
-///   omega-remote --api-socket vmm.sock plug rp1 --tlp addr=tcp:host:5000
+///   omega-remote --api-socket vmm.sock plug rp1 --pcie-link addr=tcp:host:5000
 ///
 /// In a terminal, Ctrl-A x quits. omega-vmm exits 0 when the guest powers off,
 /// and 1 when it resets.
@@ -36,7 +36,7 @@ struct Args {
         long,
         value_name = "FILE",
         conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "numa",
-                              "root_ports", "switches", "tlp", "vfio_user", "vfio"]
+                              "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.

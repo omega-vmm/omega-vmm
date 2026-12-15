@@ -1,8 +1,8 @@
-//! Endpoints at the far end of a TLP link. Configuration and memory
-//! requests go down it as a root port sends them, a DW at a time; the
-//! device keeps its own BARs, MSI-X tables and SR-IOV capability, and its
-//! DMA and MSIs come back up it. Each function's DMA is translated by its
-//! Requester ID: the PF's, and those of the VFs the PF has enabled.
+//! Endpoints at the far end of a PCI Express link. Configuration and
+//! memory requests go down it as a root port sends them, a DW at a time;
+//! the device keeps its own BARs, MSI-X tables and SR-IOV capability, and
+//! its DMA and MSIs come back up it. Each function's DMA is translated by
+//! its Requester ID: the PF's, and those of the VFs the PF has enabled.
 
 use anyhow::Context;
 use log::warn;
@@ -14,7 +14,7 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-use vmm_api::config::{self, Tlp};
+use vmm_api::config::{self, PcieLink};
 use vmm_pci::dma::{self, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 
@@ -22,8 +22,8 @@ use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-pub struct TlpDevice {
-    config: Tlp,
+pub struct LinkDevice {
+    config: PcieLink,
     link: DownstreamPort,
     ram: GuestMemoryMmap,
     functions: Arc<Functions>,
@@ -76,10 +76,10 @@ impl Host for Upward {
     }
 }
 
-impl TlpDevice {
+impl LinkDevice {
     /// A write to `msi` is an interrupt.
     pub fn connect(
-        config: Tlp,
+        config: PcieLink,
         irq: Irq,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
@@ -150,7 +150,7 @@ impl TlpDevice {
     }
 }
 
-impl PciDevice for TlpDevice {
+impl PciDevice for LinkDevice {
     fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         let ConfigRequest::Type0 { bus, function } = to else {
             return false;
@@ -218,7 +218,7 @@ impl PciDevice for TlpDevice {
     }
 
     fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::Tlp(self.config.clone()))
+        Some(config::Device::PcieLink(self.config.clone()))
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {

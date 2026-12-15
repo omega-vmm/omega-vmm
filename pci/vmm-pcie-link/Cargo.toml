@@ -1,5 +1,5 @@
 [package]
-name = "vmm-tlp"
+name = "vmm-pcie-link"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

@@ -14,7 +14,7 @@ use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
-use vmm_tlp::TlpDevice;
+use vmm_pcie_link::LinkDevice;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
 
@@ -248,9 +248,9 @@ impl DeviceManager {
                 }
                 Box::new(sw)
             }
-            Device::Tlp(t) => {
-                ensure!(!on_bus0, "TLP link {}: a link goes in a port", t.addr);
-                let dev = TlpDevice::connect(t.clone(), self.irq.clone(), &self.mem, MSI)?;
+            Device::PcieLink(l) => {
+                ensure!(!on_bus0, "PCIe link {}: a link goes in a port", l.addr);
+                let dev = LinkDevice::connect(l.clone(), self.irq.clone(), &self.mem, MSI)?;
                 Box::new(dev)
             }
             Device::VfioUser(v) => {
@@ -307,7 +307,7 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
             out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
             s.ports.iter().flatten().collect()
         }
-        Device::Tlp(_)
+        Device::PcieLink(_)
         | Device::VfioUser(_)
         | Device::Vfio(_)
         | Device::Net(_)

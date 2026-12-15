@@ -8,7 +8,7 @@
     {
       "type": "root_port",
       "id": "rp0",
-      "device": { "type": "tlp", "addr": "unix:/tmp/omega-accel0.sock" }
+      "device": { "type": "pcie_link", "addr": "unix:/tmp/omega-accel0.sock" }
     },
     { "type": "root_port", "id": "rp1" }
   ]

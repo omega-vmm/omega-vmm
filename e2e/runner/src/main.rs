@@ -30,8 +30,8 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// CHIP on a TLP link from root port rp0, behind its IOMMU. Arguments
-    /// after CHIP go to its server: $SIM if set, else
+    /// CHIP on a PCI Express link from root port rp0, behind its IOMMU.
+    /// Arguments after CHIP go to its server: $SIM if set, else
     /// target/release/omega-CHIP.
     Chip {
         chip: String,
@@ -39,7 +39,7 @@ enum Test {
         server_args: Vec<String>,
     },
     /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
-    /// and TLP links on Unix sockets and TCP.
+    /// and PCI Express links on Unix sockets and TCP.
     Fabric,
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
     /// and build/nvidia.cpio, behind an IOMMU.
@@ -90,13 +90,13 @@ fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
     let sim =
         std::env::var_os("SIM").map_or_else(|| release(&format!("omega-{chip}")), PathBuf::from);
     let addr = format!("unix:{}", run.socket("sim")?);
-    run.server(&sim, "sim", "--tlp", &addr, server_args)?;
+    run.server(&sim, "sim", "--pcie-link", &addr, server_args)?;
     let mut vm = run.boot(
         &format!("e2e-guest {test}"),
         &[
             "--root-port",
             "id=rp0,iommu=on",
-            "--tlp",
+            "--pcie-link",
             &format!("addr={addr},bus=rp0"),
         ],
     )?;
@@ -116,9 +116,9 @@ fn fabric() -> Result<u8> {
     let (pf, vf0, vf1) = (vfio_user("pf")?, vfio_user("vf0")?, vfio_user("vf1")?);
     let hot0 = vfio_user("hot0")?;
     let hot1 = format!("unix:{}", run.socket("hot1")?);
-    run.server(&accel0, "hot1", "--tlp", &hot1, &[])?;
+    run.server(&accel0, "hot1", "--pcie-link", &hot1, &[])?;
     let hot2 = format!("tcp:127.0.0.1:{}", free_port()?);
-    run.server(&accel0, "hot2", "--tlp", &hot2, &[])?;
+    run.server(&accel0, "hot2", "--pcie-link", &hot2, &[])?;
     let api = run.tmp.join("vmm.sock");
     let api = api.to_str().context("a UTF-8 path")?;
     let mut vm = run.boot(
@@ -145,10 +145,13 @@ fn fabric() -> Result<u8> {
         (
             PLUG_RP1,
             vec![format!(
-                "plug rp1 --switch id=sw1,ports=2 --tlp addr={hot1},bus=sw1.0"
+                "plug rp1 --switch id=sw1,ports=2 --pcie-link addr={hot1},bus=sw1.0"
             )],
         ),
-        (PLUG_SW1_1, vec![format!("plug sw1.1 --tlp addr={hot2}")]),
+        (
+            PLUG_SW1_1,
+            vec![format!("plug sw1.1 --pcie-link addr={hot2}")],
+        ),
         // The guest checks the unplug, then powers off.
         (
             UNPLUG_RP1,
