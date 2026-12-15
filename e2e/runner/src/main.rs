@@ -40,6 +40,10 @@ enum Test {
     /// and build/nvidia.cpio, behind an IOMMU: the VMM's own, then served by
     /// omega-vfio over vfio-user, then on a TLP link.
     Vfio { device: String },
+    /// 2 sockets of 2 dies of 2 cores of 2 threads, a NUMA node per
+    /// socket, and the VMM's virtio-blk on node 1's host bridge, behind an
+    /// IOMMU.
+    Topology,
     /// The VMM's own virtio-blk, behind an IOMMU, and virtio-net on the
     /// multi-queue tap omega-mq0. With 4 queue pairs and 2 vCPUs the guest
     /// uses 2, and only their tap queues may be attached.
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
         Test::Chip { chip, server_args } => self::chip(&chip, &server_args),
         Test::Fabric => fabric(),
         Test::Vfio { device } => vfio(&device),
+        Test::Topology => topology(),
         Test::Virtio => virtio(),
     };
     match status {
@@ -220,6 +225,30 @@ fn vfio(device: &str) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+fn topology() -> Result<u8> {
+    let run = Run::new("topology")?;
+    let disk = run.tmp.join("disk.img");
+    File::create(&disk)?.set_len(1 << 20)?;
+    let mut vm = run.boot(
+        "e2e-guest topology --sockets 2 --dies 2 --cores 2 --threads 2 --distance 31",
+        &[
+            "--cpus",
+            "sockets=2,dies=2,cores=2,threads=2",
+            "--numa",
+            "cpus=0-7,memory=512M,distances=10:31",
+            "--numa",
+            "cpus=8-15,memory=512M,distances=31:10",
+            "--root-port",
+            "id=rp0",
+            "--root-port",
+            "id=rp1,numa=1,iommu=on",
+            "--disk",
+            &format!("path={},bus=rp1", disk.display()),
+        ],
+    )?;
+    vm.wait()
 }
 
 fn virtio() -> Result<u8> {

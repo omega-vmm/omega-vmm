@@ -1,10 +1,13 @@
-//! Hardware-reduced ACPI: one PCI Express host bridge with its ECAM, the
-//! local APICs and IO-APIC, the sleep and reset registers, and the
-//! virtio-iommu's place in the hierarchy.
+//! Hardware-reduced ACPI: the PCI Express host bridges and their ECAM, the
+//! local APICs and IO-APIC, the sleep and reset registers, the NUMA nodes
+//! of CPUs, memory and host bridges, and the virtio-iommu's place in the
+//! hierarchy.
 
 use crate::layout::{
     ACPI, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64, RESET, RESET_VALUE, S5, SLEEP_CONTROL, SLEEP_STATUS,
 };
+use crate::numa::Node;
+use crate::topology::Topology;
 use acpi_tables::Aml;
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
@@ -15,11 +18,12 @@ use acpi_tables::madt::{
 use acpi_tables::mcfg::MCFG;
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::sdt::Sdt;
+use acpi_tables::srat::MemoryAffinity;
 use acpi_tables::viot::{PciDevice, PciRange, VIOT, VirtIoPciIommu};
 use acpi_tables::xsdt::XSDT;
 use anyhow::{Result, ensure};
 use pci_spec::Bdf;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const OEM: [u8; 6] = *b"OMEGA ";
@@ -27,19 +31,27 @@ const TABLE: [u8; 8] = *b"OMEGAVMM";
 const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 
-/// Writes the tables, with a VIOT for a virtio-iommu at `viot`'s address
-/// that translates requests from its buses; returns the RSDP's address.
-pub(crate) fn write(
-    mem: &GuestMemoryMmap,
-    cpus: u8,
-    viot: Option<(Bdf, Vec<RangeInclusive<u8>>)>,
-) -> Result<u64> {
+/// What the tables describe.
+pub(crate) struct Platform<'a> {
+    pub topology: Topology,
+    /// Empty for a VM without NUMA nodes, which has no SRAT or SLIT.
+    pub numa: &'a [Node],
+    /// Each host bridge's NUMA node and buses, host bridge 0's first.
+    pub host_bridges: Vec<(u8, RangeInclusive<u8>)>,
+    /// A virtio-iommu's address, and the buses whose requests it
+    /// translates.
+    pub viot: Option<(Bdf, Vec<RangeInclusive<u8>>)>,
+}
+
+/// Writes the tables; returns the RSDP's address.
+pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
     let mut tables = Tables {
         mem,
         next: ACPI.start,
     };
     let rsdp_at = tables.reserve(Rsdp::len());
-    let dsdt = tables.put(dsdt().as_slice())?;
+    let numa = !p.numa.is_empty();
+    let dsdt = tables.put(dsdt(&p.host_bridges, numa).as_slice())?;
 
     let mut fadt = FADTBuilder::new(OEM, TABLE, 1)
         .flag(Flags::HwReducedAcpi)
@@ -58,8 +70,9 @@ pub(crate) fn write(
         1,
         LocalInterruptController::Address(LAPIC as u32),
     );
-    for id in 0..cpus {
-        madt.add_structure(ProcessorLocalApic::new(id, id, EnabledStatus::Enabled));
+    for n in 0..p.topology.count() {
+        let apic = p.topology.apic_id(n);
+        madt.add_structure(ProcessorLocalApic::new(n, apic, EnabledStatus::Enabled));
     }
     madt.add_structure(IoApic::new(0, IOAPIC as u32, 0));
     let madt = tables.put(&bytes(&madt))?;
@@ -72,7 +85,11 @@ pub(crate) fn write(
     for t in [fadt, madt, mcfg] {
         xsdt.add_entry(t);
     }
-    if let Some((iommu, buses)) = viot {
+    if numa {
+        xsdt.add_entry(tables.put(srat(&p.topology, p.numa).as_slice())?);
+        xsdt.add_entry(tables.put(slit(p.numa).as_slice())?);
+    }
+    if let Some((iommu, buses)) = p.viot {
         xsdt.add_entry(tables.put(&bytes(&viot_table(iommu, buses)))?);
     }
     let xsdt = tables.put(&bytes(&xsdt))?;
@@ -122,48 +139,93 @@ fn io_register(port: u16) -> GAS {
     GAS::new(Space::SystemIo, 8, 0, AccessSize::ByteAccess, port.into())
 }
 
-fn dsdt() -> Sdt {
-    let mmio32 = AddressSpace::new_memory(
-        AddressSpaceCacheable::NotCacheable,
-        true,
-        MMIO32.start as u32,
-        (MMIO32.end - 1) as u32,
-        None,
-    );
-    let mmio64 = AddressSpace::new_memory(
-        AddressSpaceCacheable::NotCacheable,
-        true,
-        MMIO64.start,
-        MMIO64.end - 1,
-        None,
-    );
-    let buses = AddressSpace::new_bus_number(0_u16, 255_u16);
-    let cf8 = aml::IO::new(0xcf8, 0xcf8, 1, 8);
-    let ecam = aml::Memory32Fixed::new(false, ECAM.start as u32, (ECAM.end - ECAM.start) as u32);
-    let s5 = S5;
+/// Each vCPU's and each piece of RAM's node.
+fn srat(topology: &Topology, nodes: &[Node]) -> Sdt {
+    const ENABLED: u32 = 1;
+    let mut srat = Sdt::new(*b"SRAT", 48, 3, OEM, TABLE, 1);
+    srat.write_u32(36, 1);
+    for (domain, node) in (0_u32..).zip(nodes) {
+        let [d0, d1, d2, d3] = domain.to_le_bytes();
+        for &cpu in &node.cpus {
+            // Processor Local APIC Affinity.
+            let mut apic = vec![0, 16, d0, topology.apic_id(cpu)];
+            apic.extend(ENABLED.to_le_bytes());
+            apic.extend([0, d1, d2, d3]);
+            apic.extend(0_u32.to_le_bytes());
+            srat.append_slice(&apic);
+        }
+        for r in &node.memory {
+            let memory = MemoryAffinity::new(domain, r.start, r.end - r.start).enabled();
+            srat.append_slice(&bytes(&memory));
+        }
+    }
+    srat
+}
 
+/// The distance from each node to each, row by row. `acpi_tables`'s SLIT
+/// sets both directions at once, and a node's distances need not match.
+fn slit(nodes: &[Node]) -> Sdt {
+    let mut slit = Sdt::new(*b"SLIT", 44, 1, OEM, TABLE, 1);
+    slit.write_u64(36, nodes.len() as u64);
+    for n in nodes {
+        slit.append_slice(&n.distances);
+    }
+    slit
+}
+
+/// Host bridge `i` of `n`'s share of `window`.
+const fn share(window: &Range<u64>, i: usize, n: usize) -> Range<u64> {
+    let len = ((window.end - window.start) / n as u64) & !0xf_ffff;
+    let start = window.start + len * i as u64;
+    start..start + len
+}
+
+fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], numa: bool) -> Sdt {
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
-    dsdt.append_slice(&bytes(&aml::Device::new(
-        "_SB_.PCI0".into(),
-        vec![
-            &aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0A08")),
-            &aml::Name::new("_CID".into(), &aml::EISAName::new("PNP0A03")),
-            &aml::Name::new("_UID".into(), &aml::ZERO),
-            &aml::Name::new("_SEG".into(), &aml::ZERO),
-            &aml::Name::new("_BBN".into(), &aml::ZERO),
-            &aml::Name::new(
-                "_CRS".into(),
-                &aml::ResourceTemplate::new(vec![&buses, &cf8, &mmio32, &mmio64]),
-            ),
-            // The OS gets every control it asks for: native hot-plug, AER, PME.
-            &aml::Method::new(
-                "_OSC".into(),
-                4,
-                false,
-                vec![&aml::Return::new(&aml::Arg(3))],
-            ),
-        ],
-    )));
+    for (i, (node, buses)) in host_bridges.iter().enumerate() {
+        let n = host_bridges.len();
+        let (mmio32, mmio64) = (share(&MMIO32, i, n), share(&MMIO64, i, n));
+        let mmio32 = AddressSpace::new_memory(
+            AddressSpaceCacheable::NotCacheable,
+            true,
+            mmio32.start as u32,
+            (mmio32.end - 1) as u32,
+            None,
+        );
+        let mmio64 = AddressSpace::new_memory(
+            AddressSpaceCacheable::NotCacheable,
+            true,
+            mmio64.start,
+            mmio64.end - 1,
+            None,
+        );
+        let bus_numbers =
+            AddressSpace::new_bus_number(u16::from(*buses.start()), u16::from(*buses.end()));
+        let cf8 = aml::IO::new(0xcf8, 0xcf8, 1, 8);
+        let mut crs: Vec<&dyn Aml> = vec![&bus_numbers, &mmio32, &mmio64];
+        if i == 0 {
+            crs.insert(1, &cf8);
+        }
+        let crs = aml::ResourceTemplate::new(crs);
+        let (uid, bbn, pxm) = (i, *buses.start(), u32::from(*node));
+        // The OS gets every control it asks for: native hot-plug, AER, PME.
+        let capabilities = aml::Return::new(&aml::Arg(3));
+        let osc = aml::Method::new("_OSC".into(), 4, false, vec![&capabilities]);
+        let hid = aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0A08"));
+        let cid = aml::Name::new("_CID".into(), &aml::EISAName::new("PNP0A03"));
+        let uid = aml::Name::new("_UID".into(), &uid);
+        let seg = aml::Name::new("_SEG".into(), &aml::ZERO);
+        let bbn = aml::Name::new("_BBN".into(), &bbn);
+        let crs = aml::Name::new("_CRS".into(), &crs);
+        let pxm = aml::Name::new("_PXM".into(), &pxm);
+        let mut body: Vec<&dyn Aml> = vec![&hid, &cid, &uid, &seg, &bbn, &crs, &osc];
+        if numa {
+            body.push(&pxm);
+        }
+        let path = format!("_SB_.PC{i:02X}");
+        dsdt.append_slice(&bytes(&aml::Device::new(path.as_str().into(), body)));
+    }
+    let ecam = aml::Memory32Fixed::new(false, ECAM.start as u32, (ECAM.end - ECAM.start) as u32);
     dsdt.append_slice(&bytes(&aml::Device::new(
         "_SB_.MRES".into(),
         vec![
@@ -172,6 +234,7 @@ fn dsdt() -> Sdt {
             &aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(vec![&ecam])),
         ],
     )));
+    let s5 = S5;
     dsdt.append_slice(&bytes(&aml::Name::new(
         "_S5_".into(),
         &aml::Package::new(vec![&s5, &s5]),

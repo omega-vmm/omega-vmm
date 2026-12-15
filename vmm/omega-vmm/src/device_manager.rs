@@ -74,7 +74,8 @@ impl Fabric {
     /// returns its address.
     pub(crate) fn add(&self, dev: Box<dyn VirtioDevice>) -> anyhow::Result<Bdf> {
         let dev = self.virtio(dev, true)?;
-        self.root.lock().unwrap().add(dev)
+        let n = self.root.lock().unwrap().add(0, dev)?;
+        Ok(Bdf::new(0, n, 0))
     }
 
     /// What the VIOT table describes: the virtio-iommu, and the buses
@@ -106,8 +107,15 @@ impl Fabric {
         *was = now;
     }
 
-    /// Adds bus 0's devices, and a virtio-iommu after them if a root port
-    /// has one, then numbers the buses as firmware would.
+    /// Each host bridge's NUMA node and buses, once the fabric has booted.
+    pub(crate) fn host_bridges(&self) -> Vec<(u8, RangeInclusive<u8>)> {
+        self.root.lock().unwrap().host_bridges()
+    }
+
+    /// Adds the root buses' devices: a root port on NUMA node n > 0 to
+    /// that node's own host bridge, the rest to bus 0, and a virtio-iommu
+    /// after them if a root port has one. Then numbers the buses as
+    /// firmware would.
     pub(crate) fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
         self.check_ids(pci)?;
         let built = pci
@@ -115,8 +123,13 @@ impl Fabric {
             .map(|dev| self.build(dev, true))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut root = self.root.lock().unwrap();
-        for dev in built {
-            root.add(dev)?;
+        for (dev, built) in pci.iter().zip(built) {
+            let node = if let Device::RootPort(rp) = dev {
+                rp.numa
+            } else {
+                0
+            };
+            root.add(node, built)?;
         }
         if pci
             .iter()
@@ -124,12 +137,12 @@ impl Fabric {
         {
             let endpoints = Arc::new(Endpoints::new(MSI));
             let iommu = Box::new(Iommu::new(Arc::clone(&endpoints)));
-            let at = root.add(self.virtio(iommu, true)?)?;
+            let n = root.add(0, self.virtio(iommu, true)?)?;
             self.iommu
-                .set((at, endpoints))
+                .set((Bdf::new(0, n, 0), endpoints))
                 .map_err(|_| anyhow!("the fabric boots once"))?;
         }
-        root.number_buses();
+        root.number_buses()?;
         self.sync(&root);
         Ok(())
     }
@@ -214,8 +227,13 @@ impl Fabric {
     fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn vmm_pci::Device>> {
         Ok(match dev {
             Device::RootPort(rp) => {
-                ensure!(on_bus0, "root port {}: root ports are on bus 0", rp.id);
-                let mut port = Port::root(&rp.id, self.slots(1), self.irq.clone(), rp.iommu);
+                ensure!(
+                    on_bus0,
+                    "root port {}: a root port cannot go in a port",
+                    rp.id
+                );
+                let port = Port::root(&rp.id, self.slots(1), self.irq.clone(), rp.iommu);
+                let mut port = port.on_node(rp.numa);
                 if let Some(dev) = &rp.device {
                     port.insert(self.build(dev, false)?);
                 }

@@ -24,6 +24,8 @@ pub struct Port {
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
     iommu: bool,
+    /// A root port's NUMA node.
+    numa: u8,
 }
 
 impl Port {
@@ -43,6 +45,7 @@ impl Port {
             ejecting: false,
             asserted: false,
             iommu: false,
+            numa: 0,
         }
     }
 
@@ -50,6 +53,13 @@ impl Port {
         let mut port = Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq);
         port.iommu = iommu;
         port
+    }
+
+    /// A root port on NUMA node `numa`'s host bridge.
+    #[must_use]
+    pub const fn on_node(mut self, numa: u8) -> Self {
+        self.numa = numa;
+        self
     }
 
     fn powered(&self) -> bool {
@@ -236,6 +246,7 @@ impl Device for Port {
         Some(config::Device::RootPort(config::RootPort {
             id: self.id.clone(),
             iommu: self.iommu,
+            numa: self.numa,
             device: self.device().map(Box::new),
         }))
     }

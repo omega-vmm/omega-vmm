@@ -1,8 +1,12 @@
 use crate::boot;
 use crate::fabric::Fabric;
 use crate::layout::{self, EXIT, PCI_CONFIG_IO, RESET, RESET_VALUE, S5, SLEEP_CONTROL};
+use crate::topology::Topology;
 use anyhow::{Context, Result, anyhow};
-use kvm_bindings::{KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config, kvm_userspace_memory_region};
+use kvm_bindings::{
+    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
+    kvm_userspace_memory_region,
+};
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
 use std::sync::{Arc, mpsc};
@@ -105,18 +109,27 @@ impl Vm {
         })
     }
 
-    /// Runs `cpus` vCPUs until the guest powers off or resets.
-    pub(crate) fn run(&self, cpus: u8, entry: u64, fabric: &Arc<Fabric>) -> Result<Exit> {
+    /// Runs the vCPUs until the guest powers off or resets. Each one's KVM
+    /// ID is its APIC ID; vCPU 0, the boot CPU, starts at `entry`.
+    pub(crate) fn run(
+        &self,
+        topology: &Topology,
+        entry: u64,
+        fabric: &Arc<Fabric>,
+    ) -> Result<Exit> {
         let (tx, rx) = mpsc::channel();
-        for id in 0..cpus {
-            let vcpu = self.fd.create_vcpu(u64::from(id))?;
-            boot::setup_cpuid(&self.kvm, &vcpu, id)?;
-            if id == 0 {
+        let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        for n in 0..topology.count() {
+            let vcpu = self.fd.create_vcpu(topology.apic_id(n).into())?;
+            let mut cpuid = supported.clone();
+            topology.set_cpuid(&mut cpuid, n)?;
+            vcpu.set_cpuid2(&cpuid)?;
+            if n == 0 {
                 boot::setup_boot_cpu(&vcpu, entry)?;
             }
             let (tx, fabric) = (tx.clone(), Arc::clone(fabric));
             thread::Builder::new()
-                .name(format!("vcpu{id}"))
+                .name(format!("vcpu{n}"))
                 .spawn(move || {
                     let exit = run_vcpu(vcpu, &fabric);
                     drop(tx.send(exit));

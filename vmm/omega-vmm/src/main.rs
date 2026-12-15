@@ -1,10 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
-    self, ConsoleTo, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Size,
+    self, ConsoleTo, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Node, Size,
 };
 
 /// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links,
@@ -15,7 +14,9 @@ use vmm_api::config::{
 /// omega-remote can plug a device into or unplug one from.
 ///
 ///   omega-vmm --kernel bzImage --initramfs root.cpio \
-///       --root-port id=rp0 --root-port id=rp1 \
+///       --cpus sockets=2,cores=2,threads=2 \
+///       --numa cpus=0-3,memory=1G --numa cpus=4-7,memory=1G \
+///       --root-port id=rp0 --root-port id=rp1,numa=1 \
 ///       --switch id=sw0,bus=rp0,ports=2 \
 ///       --tlp addr=unix:nvme.sock,bus=sw0.0 \
 ///       --vfio-user socket=pf.sock,bus=sw0.1,vfs=vf0.sock:vf1.sock \
@@ -34,8 +35,8 @@ struct Args {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "root_ports",
-                              "switches", "tlp", "vfio_user", "vfio"]
+        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "numa",
+                              "root_ports", "switches", "tlp", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.
@@ -46,11 +47,29 @@ struct Args {
     initramfs: Vec<PathBuf>,
     #[arg(long, value_name = "TEXT", default_value = DEFAULT_CMDLINE)]
     cmdline: String,
-    /// With an optional K, M or G suffix.
-    #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY)]
+    /// With an optional K, M or G suffix; with --numa, the nodes' memory
+    /// instead.
+    #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY, conflicts_with = "numa")]
     memory: Size,
-    #[arg(long, value_name = "N", default_value_t = DEFAULT_CPUS)]
-    cpus: NonZeroU8,
+    /// N cores, or a topology: vCPU n is thread n % threads of its core,
+    /// the next vCPU the next thread or core. APIC IDs number each level
+    /// in a power of 2 and stop at 254.
+    #[arg(
+        long,
+        value_name = "N|[sockets=N,][dies=N,][cores=N,][threads=N]",
+        default_value_t = DEFAULT_CPUS
+    )]
+    cpus: Cpus,
+    /// A NUMA node, node n the nth: its vCPUs, as in cpus=0-3:8-11, its
+    /// memory, and its distance to each node, 10 to itself; 20 to others
+    /// if not given. A root port with numa=N puts what is below it on
+    /// node N.
+    #[arg(
+        long,
+        value_name = "[cpus=LIST,]memory=SIZE[,distances=D:...]",
+        value_parser = config::numa_node
+    )]
+    numa: Vec<Node>,
     #[command(flatten)]
     devices: Devices,
     /// The virtio console: stdin and stdout, a file it writes to, or none.
@@ -66,12 +85,18 @@ impl Args {
         if let Some(path) = &self.config {
             return config::Vm::load(path);
         }
+        let memory = if self.numa.is_empty() {
+            self.memory
+        } else {
+            Size(self.numa.iter().map(|n| n.memory.0).sum())
+        };
         Ok(config::Vm {
             kernel: self.kernel.context("--kernel is required")?,
             initramfs: self.initramfs,
             cmdline: self.cmdline,
-            memory: self.memory,
+            memory,
             cpus: self.cpus,
+            numa: self.numa,
             pci: self.devices.assemble()?,
         })
     }

@@ -2,7 +2,7 @@
 //! class of device, told what the device should present, which the chips
 //! and the VMM's own devices share; `fabric` for the VMM's PCI Express
 //! hierarchy; and `virtio` for its virtio devices. Each check prints a
-//! `e2e_protocol` line.
+//! `e2e_protocol` line. `topology` checks the CPU topology and NUMA nodes.
 
 mod accel;
 mod check;
@@ -13,6 +13,7 @@ mod nvidia;
 mod nvme;
 mod pci;
 mod sys;
+mod topology;
 mod virtio_blk;
 mod virtio_net;
 
@@ -60,6 +61,15 @@ enum Test {
     VirtioNet,
     /// SR-IOV and hot-plug on accel0s behind switches.
     Fabric,
+    /// The CPU topology, a NUMA node per socket, and virtio-blk on the
+    /// last node.
+    Topology {
+        #[command(flatten)]
+        shape: topology::Shape,
+        /// From each node to each other.
+        #[arg(long)]
+        distance: u8,
+    },
     /// The VMM's virtio-blk and virtio-net, then step `pairs`.
     Virtio {
         #[command(flatten)]
@@ -75,6 +85,7 @@ fn main() -> ExitCode {
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Fabric => fabric::run(),
+        Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Virtio { disk } => virtio(&disk),
     };
     match result {

@@ -100,7 +100,7 @@ fn routes_through_a_switch() {
     let mut rp = Port::root("rp0", 3, irq, false);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
-    rc.add(Box::new(rp)).unwrap();
+    rc.add(0, Box::new(rp)).unwrap();
 
     let root = Bdf::new(0, 1, 0);
     assert_eq!(read(&mut rc, root, 0), ids(ROOT_PORT));
@@ -148,9 +148,10 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
     let mut rp0 = Port::root("rp0", 3, irq.clone(), false);
     rp0.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
-    rc.add(Box::new(rp0)).unwrap();
-    rc.add(Box::new(Port::root("rp1", 4, irq, false))).unwrap();
-    rc.number_buses();
+    rc.add(0, Box::new(rp0)).unwrap();
+    rc.add(0, Box::new(Port::root("rp1", 4, irq, false)))
+        .unwrap();
+    rc.number_buses().unwrap();
 
     let buses = |rc: &mut RootComplex, b: Bdf| read(rc, b, spec::BUS_NUMBERS) & 0xff_ffff;
     assert_eq!(
@@ -188,7 +189,7 @@ fn ari_forwarding_reaches_other_device_numbers() {
     let mut rp = Port::root("rp0", 1, irq, false);
     let (ep, _) = Endpoint::boxed();
     rp.insert(ep);
-    rc.add(Box::new(rp)).unwrap();
+    rc.add(0, Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
     open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
     let cap = read(&mut rc, root, spec::CAP_PTR) as u16;
@@ -223,7 +224,8 @@ const POWER_OFF: u32 = 1 << 10;
 fn hot_plug_and_attention_button_eject() {
     let (irq, msis) = recording_irq();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(Box::new(Port::root("rp0", 7, irq, false))).unwrap();
+    rc.add(0, Box::new(Port::root("rp0", 7, irq, false)))
+        .unwrap();
     let root = Bdf::new(0, 1, 0);
     open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
     let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
@@ -293,7 +295,7 @@ fn secondary_bus_reset_resets_the_link() {
     let mut rp = Port::root("rp0", 1, irq, false);
     let (ep, resets) = Endpoint::boxed();
     rp.insert(ep);
-    rc.add(Box::new(rp)).unwrap();
+    rc.add(0, Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
     write(&mut rc, root, spec::BRIDGE_CONTROL, spec::BRIDGE_SBR);
     write(&mut rc, root, spec::BRIDGE_CONTROL, 0);
@@ -306,7 +308,7 @@ fn unplugging_a_powered_off_slot_empties_it() {
     let mut rp = Port::root("rp0", 1, irq, false);
     rp.insert(Endpoint::boxed().0);
     let mut rc = RootComplex::new(ECAM);
-    rc.add(Box::new(rp)).unwrap();
+    rc.add(0, Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
     let slot = read(&mut rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
     write(&mut rc, root, slot, POWER_OFF);
@@ -326,8 +328,8 @@ fn ports_report_where_they_are() {
     let mut rp = Port::root("rp0", 1, irq, false);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
-    rc.add(Box::new(rp)).unwrap();
-    rc.number_buses();
+    rc.add(0, Box::new(rp)).unwrap();
+    rc.number_buses().unwrap();
     let ports = rc.ports();
     let summary: Vec<_> = ports
         .iter()
@@ -355,4 +357,49 @@ fn ports_report_where_they_are() {
             ),
         ]
     );
+}
+
+#[test]
+fn a_second_host_bridge_numbers_its_buses_after_the_first() {
+    let (irq, _) = recording_irq();
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(Port::root("rp0", 1, irq.clone(), false)))
+        .unwrap();
+    let mut rp1 = Port::root("rp1", 2, irq, false).on_node(1);
+    let (ep, _) = Endpoint::boxed();
+    rp1.insert(ep);
+    assert_eq!(rc.add(1, Box::new(rp1)).unwrap(), 0);
+    rc.number_buses().unwrap();
+
+    assert_eq!(
+        rc.host_bridges(),
+        [(0, 0..=16), (1, 17..=255)],
+        "rp0 reserves 1 to 16"
+    );
+    assert_eq!(read(&mut rc, Bdf::new(17, 0, 0), 0), ids(ROOT_PORT));
+    assert_eq!(
+        read(&mut rc, Bdf::new(17, 0, 0), spec::BUS_NUMBERS) & 0xff_ffff,
+        0x21_12_11,
+        "rp1: 18 to 33"
+    );
+    assert_eq!(read(&mut rc, Bdf::new(18, 0, 0), 0), ids(EP));
+    assert_eq!(read(&mut rc, Bdf::new(17, 1, 0), 0), !0);
+    let ports: Vec<_> = rc.ports().into_iter().map(|p| (p.id, p.address)).collect();
+    assert_eq!(
+        ports,
+        [
+            ("rp0".into(), Some("0000:00:01.0".into())),
+            ("rp1".into(), Some("0000:11:00.0".into()))
+        ]
+    );
+    let numa: Vec<u8> = (rc.config().iter())
+        .filter_map(|d| {
+            if let vmm_api::config::Device::RootPort(rp) = d {
+                Some(rp.numa)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(numa, [0, 1]);
 }

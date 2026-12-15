@@ -4,8 +4,8 @@ use crate::layout::{
     BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4, ZERO_PAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
-use kvm_bindings::{CpuId, kvm_fpu, kvm_regs, kvm_segment};
-use kvm_ioctls::{Kvm, VcpuFd};
+use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment};
+use kvm_ioctls::VcpuFd;
 use linux_loader::cmdline::Cmdline;
 use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::{BootConfigurator, BootParams};
@@ -177,23 +177,6 @@ pub(crate) fn setup_boot_cpu(vcpu: &VcpuFd, entry: u64) -> Result<()> {
         mxcsr: 0x1f80,
         ..Default::default()
     })?;
-    Ok(())
-}
-
-/// The host's CPUID, with this CPU's APIC ID and the hypervisor bit.
-pub(crate) fn setup_cpuid(kvm: &Kvm, vcpu: &VcpuFd, id: u8) -> Result<()> {
-    let mut cpuid: CpuId = kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
-    for e in cpuid.as_mut_slice() {
-        match e.function {
-            1 => {
-                e.ebx = e.ebx & 0x00ff_ffff | u32::from(id) << 24;
-                e.ecx |= 1 << 31;
-            }
-            0xb | 0x1f => e.edx = u32::from(id),
-            _ => {}
-        }
-    }
-    vcpu.set_cpuid2(&cpuid)?;
     Ok(())
 }
 

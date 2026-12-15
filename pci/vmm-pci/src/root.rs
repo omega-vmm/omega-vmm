@@ -2,48 +2,105 @@ use super::config_space::ConfigSpace;
 use super::port::Port;
 use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
 use crate::dma::Requester;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use vmm_api::config;
 use vmm_api::config::Status;
 
-/// Bus 0, the configuration mechanisms that reach every bus, and the
-/// memory routing down from the CPU.
+/// The host bridges, one for each NUMA node with a root port, each with
+/// its root bus; the configuration mechanisms that reach every bus; and
+/// the memory routing down from the CPU.
+///
+/// The host bridges are in node order. Node 0's root bus is bus 0; each
+/// other's is numbered after the buses below the one before it.
 #[derive(Debug)]
 pub struct RootComplex {
-    bus: Bus,
+    roots: Vec<RootBus>,
     cf8: u32,
     ecam: Range<u64>,
 }
 
+#[derive(Debug)]
+struct RootBus {
+    node: u8,
+    /// None until the buses are numbered.
+    number: Option<u8>,
+    bus: Bus,
+}
+
 impl RootComplex {
-    /// The host bridge alone, with ECAM at `ecam`.
+    /// Node 0's host bridge alone, with ECAM at `ecam`.
     pub fn new(ecam: Range<u64>) -> Self {
         let host = ConfigSpace::endpoint(HOST_BRIDGE, 0, 0);
-        Self {
+        let bus0 = RootBus {
+            node: 0,
+            number: Some(0),
             bus: Bus(vec![Box::new(HostBridge(host))]),
+        };
+        Self {
+            roots: vec![bus0],
             cf8: 0,
             ecam,
         }
     }
 
-    /// Puts `dev` in the next device number on bus 0; returns its address.
-    pub fn add(&mut self, dev: Box<dyn Device>) -> Result<Bdf> {
-        let n = self.bus.0.len();
-        ensure!(n < 32, "bus 0 is full");
-        self.bus.0.push(dev);
-        Ok(Bdf::new(0, n as u8, 0))
+    /// Puts `dev` in the next device number on NUMA node `node`'s root bus,
+    /// adding a host bridge for the node if it has none; returns the device
+    /// number.
+    pub fn add(&mut self, node: u8, dev: Box<dyn Device>) -> Result<u8> {
+        let i = self.roots.binary_search_by_key(&node, |r| r.node);
+        let i = i.unwrap_or_else(|i| {
+            let bus = Bus(Vec::new());
+            let root = RootBus {
+                node,
+                number: None,
+                bus,
+            };
+            self.roots.insert(i, root);
+            i
+        });
+        let root = &mut self.roots[i];
+        let n = root.bus.0.len();
+        ensure!(n < 32, "node {node}'s root bus is full");
+        root.bus.0.push(dev);
+        Ok(n as u8)
     }
 
     /// Numbers every bus, as firmware does before the OS boots.
-    pub fn number_buses(&mut self) {
-        self.bus.number_buses(0, 0);
+    pub fn number_buses(&mut self) -> Result<()> {
+        let mut next = 0;
+        for root in &mut self.roots {
+            let number = u8::try_from(next).ok().context("out of bus numbers")?;
+            root.number = Some(number);
+            next = root.bus.number_buses(number, number.into()) + 1;
+        }
+        Ok(())
+    }
+
+    /// Each host bridge's NUMA node and buses, once they are numbered: from
+    /// its root bus to the next host bridge's.
+    pub fn host_bridges(&self) -> Vec<(u8, RangeInclusive<u8>)> {
+        let numbered: Vec<(u8, u8)> = (self.roots.iter())
+            .filter_map(|r| Some((r.node, r.number?)))
+            .collect();
+        let ends = numbered.iter().skip(1).map(|&(_, n)| n - 1).chain([255]);
+        numbered
+            .iter()
+            .zip(ends)
+            .map(|(&(node, start), end)| (node, start..=end))
+            .collect()
     }
 
     fn cfg(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
         let mut access = access.truncate(4 - usize::from(reg & 3));
-        if !self.bus.cfg(0, bdf, reg, access.reborrow()) {
+        let root = (self.roots.iter_mut())
+            .filter_map(|r| Some((r.number?, &mut r.bus)))
+            .take_while(|&(number, _)| number <= bdf.bus)
+            .last();
+        let claimed =
+            root.is_some_and(|(number, bus)| bus.cfg(number, bdf, reg, access.reborrow()));
+        if !claimed {
             access.unclaimed();
         }
     }
@@ -54,7 +111,11 @@ impl RootComplex {
             let off = addr - self.ecam.start;
             let bdf = Bdf::from_id((off >> 12) as u16);
             self.cfg(bdf, (off & 0xfff) as u16, access);
-        } else if !self.bus.mem(addr, access.reborrow()) {
+        } else if !self
+            .roots
+            .iter_mut()
+            .any(|r| r.bus.mem(addr, access.reborrow()))
+        {
             access.unclaimed();
         }
     }
@@ -80,32 +141,39 @@ impl RootComplex {
     }
 
     pub fn port(&mut self, id: &str) -> Option<&mut Port> {
-        self.bus.port(id)
+        self.roots.iter_mut().find_map(|r| r.bus.port(id))
     }
 
-    /// Bus 0's devices, but for those the VMM adds itself.
+    fn devices(&self) -> impl Iterator<Item = &dyn Device> {
+        self.roots.iter().flat_map(|r| r.bus.0.iter().map(|d| &**d))
+    }
+
+    /// The root buses' devices, but for those the VMM adds itself.
     pub fn config(&self) -> Vec<config::Device> {
-        self.bus.0.iter().filter_map(|d| d.config()).collect()
+        self.devices().filter_map(Device::config).collect()
     }
 
     pub fn doorbells(&self) -> Vec<Doorbell> {
         let mut out = Vec::new();
-        self.bus.doorbells(&mut out);
+        self.roots.iter().for_each(|r| r.bus.doorbells(&mut out));
         out
     }
 
     /// The buses below each root port whose requests an IOMMU translates.
     pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
-        let ports = self.bus.0.iter().filter(|d| d.iommu());
-        ports.filter_map(|d| d.buses()).collect()
+        let ports = self.devices().filter(|d| d.iommu());
+        ports.filter_map(Device::buses).collect()
     }
 
     /// The functions whose requests an IOMMU translates.
     pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
         let mut out = Vec::new();
-        for (n, d) in self.bus.0.iter().enumerate() {
-            if d.iommu() {
-                d.requesters(Bdf::new(0, n as u8, 0), &mut out);
+        for root in &self.roots {
+            let Some(number) = root.number else { continue };
+            for (n, d) in root.bus.0.iter().enumerate() {
+                if d.iommu() {
+                    d.requesters(Bdf::new(number, n as u8, 0), &mut out);
+                }
             }
         }
         out
@@ -113,7 +181,9 @@ impl RootComplex {
 
     pub fn ports(&self) -> Vec<Status> {
         let mut out = Vec::new();
-        self.bus.ports(Some(0), &mut out);
+        for root in &self.roots {
+            root.bus.ports(root.number, &mut out);
+        }
         out
     }
 }

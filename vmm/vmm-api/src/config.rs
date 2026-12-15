@@ -13,7 +13,7 @@ use std::str::FromStr;
 
 pub const DEFAULT_CMDLINE: &str = "console=hvc0";
 pub const DEFAULT_MEMORY: Size = Size(512 << 20);
-pub const DEFAULT_CPUS: NonZeroU8 = NonZeroU8::MIN;
+pub const DEFAULT_CPUS: Cpus = Cpus::cores(NonZeroU8::MIN);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +27,11 @@ pub struct Vm {
     #[serde(default = "default_memory")]
     pub memory: Size,
     #[serde(default = "default_cpus")]
-    pub cpus: NonZeroU8,
+    pub cpus: Cpus,
+    /// The NUMA nodes, node n at index n; none is one node with every CPU
+    /// and all memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numa: Vec<Node>,
     /// Bus 0, after the host bridge and the console.
     #[serde(default)]
     pub pci: Vec<Device>,
@@ -41,7 +45,7 @@ const fn default_memory() -> Size {
     DEFAULT_MEMORY
 }
 
-const fn default_cpus() -> NonZeroU8 {
+const fn default_cpus() -> Cpus {
     DEFAULT_CPUS
 }
 
@@ -65,7 +69,8 @@ pub enum Device {
     Disk(Disk),
 }
 
-/// A hot-plug slot on bus 0.
+/// A hot-plug slot on a root bus: bus 0, or for a NUMA node other than 0,
+/// that node's own host bridge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootPort {
@@ -73,6 +78,9 @@ pub struct RootPort {
     /// The virtio-iommu translates DMA from everything below.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub iommu: bool,
+    /// The NUMA node of everything below.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub numa: u8,
     #[serde(default)]
     pub device: Option<Box<Device>>,
 }
@@ -137,6 +145,206 @@ pub struct Disk {
 
 const fn one() -> NonZeroU8 {
     NonZeroU8::MIN
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+const fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// The vCPUs: sockets of dies of cores of threads.
+///
+/// vCPU n is thread n % threads of its core, the next vCPU the next thread
+/// or core. Written as a count, of cores in one socket, or as
+/// "sockets=2,dies=1,cores=4,threads=2", any of them 1 if not given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Cpus {
+    pub sockets: NonZeroU8,
+    pub dies: NonZeroU8,
+    pub cores: NonZeroU8,
+    pub threads: NonZeroU8,
+}
+
+impl Cpus {
+    /// `n` cores of one thread, in one socket.
+    pub const fn cores(n: NonZeroU8) -> Self {
+        Self {
+            sockets: NonZeroU8::MIN,
+            dies: NonZeroU8::MIN,
+            cores: n,
+            threads: NonZeroU8::MIN,
+        }
+    }
+
+    /// How many vCPUs there are.
+    pub fn count(self) -> u8 {
+        // FromStr makes sure the product fits.
+        [self.sockets, self.dies, self.cores, self.threads]
+            .iter()
+            .map(|n| n.get())
+            .product()
+    }
+}
+
+const LEVELS: [&str; 4] = ["sockets", "dies", "cores", "threads"];
+
+impl FromStr for Cpus {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Ok(n) = s.parse() {
+            return Ok(Self::cores(n));
+        }
+        let mut o = options(s, &LEVELS).context("cpus")?;
+        let mut level = |key| -> Result<NonZeroU8> {
+            o.remove(key)
+                .map_or(Ok(NonZeroU8::MIN), str::parse)
+                .with_context(|| format!("{key}= is 1 to 255"))
+        };
+        let cpus = Self {
+            sockets: level("sockets")?,
+            dies: level("dies")?,
+            cores: level("cores")?,
+            threads: level("threads")?,
+        };
+        let count = [cpus.sockets, cpus.dies, cpus.cores, cpus.threads]
+            .iter()
+            .try_fold(1_u8, |n, l| n.checked_mul(l.get()));
+        ensure!(count.is_some(), "{s}: more than 255 CPUs");
+        Ok(cpus)
+    }
+}
+
+impl fmt::Display for Cpus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::cores(self.cores) {
+            return write!(f, "{}", self.cores);
+        }
+        let levels = [self.sockets, self.dies, self.cores, self.threads];
+        let given = LEVELS.iter().zip(levels);
+        let given: Vec<String> = given
+            .filter(|&(key, n)| n.get() > 1 || *key == "cores")
+            .map(|(key, n)| format!("{key}={n}"))
+            .collect();
+        f.write_str(&given.join(","))
+    }
+}
+
+impl TryFrom<String> for Cpus {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<Cpus> for String {
+    fn from(c: Cpus) -> Self {
+        c.to_string()
+    }
+}
+
+/// A NUMA node: its vCPUs, its share of the memory, and its distance to
+/// each node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    #[serde(default, skip_serializing_if = "CpuList::is_empty")]
+    pub cpus: CpuList,
+    pub memory: Size,
+    /// To node n at index n, 10 to itself; if not given, 10 to itself
+    /// and 20 to the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distances: Vec<u8>,
+}
+
+/// vCPU numbers, written as ranges and numbers joined by colons: "0-3:8".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CpuList(pub Vec<u8>);
+
+impl CpuList {
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromStr for CpuList {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let mut cpus = Vec::new();
+        for part in s.split(':').filter(|p| !p.is_empty()) {
+            let n = |n: &str| n.parse::<u8>().with_context(|| format!("CPU {n:?}"));
+            let (first, last) = match part.split_once('-') {
+                Some((a, b)) => (n(a)?, n(b)?),
+                None => (n(part)?, n(part)?),
+            };
+            ensure!(first <= last, "CPUs {part}: the range is backwards");
+            cpus.extend(first..=last);
+        }
+        let mut sorted = cpus.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        ensure!(sorted.len() == cpus.len(), "CPUs {s}: one is given twice");
+        Ok(Self(sorted))
+    }
+}
+
+impl fmt::Display for CpuList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        for &n in &self.0 {
+            match ranges.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(n) => *last = n,
+                _ => ranges.push((n, n)),
+            }
+        }
+        let ranges: Vec<String> = ranges
+            .into_iter()
+            .map(|(a, b)| {
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}-{b}")
+                }
+            })
+            .collect();
+        f.write_str(&ranges.join(":"))
+    }
+}
+
+impl TryFrom<String> for CpuList {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<CpuList> for String {
+    fn from(c: CpuList) -> Self {
+        c.to_string()
+    }
+}
+
+/// `--numa cpus=0-3,memory=1G[,distances=10:20]`.
+pub fn numa_node(s: &str) -> Result<Node> {
+    let mut o = options(s, &["cpus", "memory", "distances"])?;
+    let distances = o.remove("distances").map_or(Ok(Vec::new()), |d| {
+        d.split(':')
+            .map(|n| n.parse().with_context(|| format!("distance {n:?}")))
+            .collect()
+    })?;
+    Ok(Node {
+        cpus: o.remove("cpus").unwrap_or_default().parse()?,
+        memory: required(&mut o, "memory")?.parse()?,
+        distances,
+    })
 }
 
 impl fmt::Display for Device {
@@ -332,9 +540,14 @@ pub struct Placed {
 /// Devices as flags, each in the port its `bus=` names.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Devices {
-    /// A root port on bus 0, a hot-plug slot. Root ports come first on bus
-    /// 0. With iommu=on, a virtio-iommu translates DMA from below it.
-    #[arg(long = "root-port", value_name = "id=ID[,iommu=on]", value_parser = root_port)]
+    /// A root port, a hot-plug slot: on bus 0, where root ports come
+    /// first, or on NUMA node N's own host bridge. With iommu=on, a
+    /// virtio-iommu translates DMA from below it.
+    #[arg(
+        long = "root-port",
+        value_name = "id=ID[,iommu=on][,numa=N]",
+        value_parser = root_port
+    )]
     root_ports: Vec<Placed>,
     /// A switch, whose downstream ports ID.0 to ID.<N-1> are hot-plug slots.
     #[arg(long = "switch", value_name = "id=ID,bus=PORT,ports=N", value_parser = switch)]
@@ -453,10 +666,12 @@ fn required(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<String> {
 }
 
 fn root_port(s: &str) -> Result<Placed> {
-    let mut o = options(s, &["id", "iommu"])?;
+    let mut o = options(s, &["id", "iommu", "numa"])?;
+    let numa = o.remove("numa").map_or(Ok(0), str::parse);
     let device = Device::RootPort(RootPort {
         id: required(&mut o, "id")?,
         iommu: on_off(&mut o, "iommu")?,
+        numa: numa.context("numa=")?,
         device: None,
     });
     Ok(Placed { bus: None, device })
@@ -599,6 +814,7 @@ mod tests {
             Device::RootPort(RootPort {
                 id: id.into(),
                 iommu: false,
+                numa: 0,
                 device: device.map(Box::new),
             })
         };
@@ -699,6 +915,7 @@ mod tests {
         let rp = Device::RootPort(RootPort {
             id: "rp0".into(),
             iommu: false,
+            numa: 0,
             device: Some(Box::new(net)),
         });
         assert_eq!(pci, [rp, disk]);
@@ -742,11 +959,65 @@ mod tests {
         .unwrap();
         assert_eq!(
             (vm.memory, vm.cpus, vm.cmdline.as_str()),
-            (Size(1 << 30), NonZeroU8::MIN, "console=hvc0")
+            (Size(1 << 30), DEFAULT_CPUS, "console=hvc0")
         );
         let text = serde_json::to_string(&vm).unwrap();
         assert!(text.contains(r#""memory":"1G""#));
         assert_eq!(serde_json::from_str::<Vm>(&text).unwrap(), vm);
+    }
+
+    #[test]
+    fn cpus() {
+        let n = |n| NonZeroU8::new(n).unwrap();
+        assert_eq!("4".parse::<Cpus>().unwrap(), Cpus::cores(n(4)));
+        let smt = "sockets=2,cores=3,threads=2".parse::<Cpus>().unwrap();
+        assert_eq!(
+            (smt.sockets, smt.dies, smt.cores, smt.threads),
+            (n(2), n(1), n(3), n(2))
+        );
+        assert_eq!(smt.count(), 12);
+        assert_eq!(smt.to_string(), "sockets=2,cores=3,threads=2");
+        assert_eq!(Cpus::cores(n(4)).to_string(), "4");
+        assert_eq!(
+            "threads=2".parse::<Cpus>().unwrap().to_string(),
+            "cores=1,threads=2"
+        );
+        assert!("0".parse::<Cpus>().is_err());
+        assert!("sockets=16,cores=16".parse::<Cpus>().is_err());
+        assert!("sockets=2,cpus=4".parse::<Cpus>().is_err());
+        let json = serde_json::to_string(&smt).unwrap();
+        assert_eq!(serde_json::from_str::<Cpus>(&json).unwrap(), smt);
+    }
+
+    #[test]
+    fn cpu_lists() {
+        let list = |s: &str| s.parse::<CpuList>().map(|c| c.0);
+        assert_eq!(list("0-3:8").unwrap(), [0, 1, 2, 3, 8]);
+        assert_eq!(list("5:1-2").unwrap(), [1, 2, 5]);
+        assert!(list("").unwrap().is_empty());
+        assert!(list("3-1").is_err());
+        assert!(list("0-2:2").is_err());
+        assert_eq!(CpuList(vec![0, 1, 2, 4, 6, 7]).to_string(), "0-2:4:6-7");
+    }
+
+    #[test]
+    fn numa_nodes() {
+        let node = numa_node("cpus=0-1,memory=1G,distances=10:21").unwrap();
+        assert_eq!(
+            node,
+            Node {
+                cpus: CpuList(vec![0, 1]),
+                memory: Size(1 << 30),
+                distances: vec![10, 21],
+            }
+        );
+        let json = serde_json::to_string(&node).unwrap();
+        assert_eq!(json, r#"{"cpus":"0-1","memory":"1G","distances":[10,21]}"#);
+        assert!(numa_node("cpus=0").is_err());
+        assert_eq!(numa_node("memory=0").unwrap().cpus, CpuList::default());
+        let pci = assemble("--root-port id=rp0,numa=1").unwrap();
+        assert!(matches!(&pci[0], Device::RootPort(rp) if rp.numa == 1));
+        assert!(serde_json::to_string(&pci).unwrap().contains(r#""numa":1"#));
     }
 
     #[test]

@@ -96,7 +96,6 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU8;
     use vm_memory::GuestAddress;
     use vmm_api::config::{RootPort, Size, State};
     use vmm_api::request;
@@ -109,6 +108,7 @@ mod tests {
             Device::RootPort(RootPort {
                 id: id.into(),
                 iommu: false,
+                numa: 0,
                 device: None,
             })
         };
@@ -119,7 +119,8 @@ mod tests {
             initramfs: Vec::new(),
             cmdline: "console=hvc0".into(),
             memory: Size(1 << 30),
-            cpus: NonZeroU8::new(2).unwrap(),
+            cpus: "2".parse().unwrap(),
+            numa: Vec::new(),
             pci: Vec::new(),
         };
         (fabric, vm)
