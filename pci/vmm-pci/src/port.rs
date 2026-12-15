@@ -1,6 +1,6 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
-use super::{Access, Bdf, Cfg, Device, Doorbell, Irq, ROOT_PORT};
+use super::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice, ROOT_PORT};
 use crate::dma::Requester;
 use log::info;
 use pci_spec::{self as spec, acs, pcie};
@@ -19,7 +19,7 @@ pub struct Port {
     bridge: Bridge,
     msi: u16,
     irq: Irq,
-    link: Option<Box<dyn Device>>,
+    link: Option<Box<dyn PciDevice>>,
     ejecting: bool,
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
@@ -75,7 +75,7 @@ impl Port {
     }
 
     /// Plugs `dev` in before the guest boots: powered, link up.
-    pub fn insert(&mut self, dev: Box<dyn Device>) {
+    pub fn insert(&mut self, dev: Box<dyn PciDevice>) {
         self.link = Some(dev);
         self.slot_event(pcie::SLOT_PDS, true);
         self.bridge
@@ -86,7 +86,7 @@ impl Port {
     /// Hot-adds `dev` and presses the attention button, which is how an
     /// OS hears of a new card in a slot that has one; it powers the slot
     /// on. Gives `dev` back if the slot is occupied.
-    pub fn plug(&mut self, dev: Box<dyn Device>) -> Result<(), Box<dyn Device>> {
+    pub fn plug(&mut self, dev: Box<dyn PciDevice>) -> Result<(), Box<dyn PciDevice>> {
         if self.link.is_some() {
             return Err(dev);
         }
@@ -158,7 +158,7 @@ impl Port {
 
     /// What is in the slot.
     pub fn device(&self) -> Option<config::Device> {
-        self.link.as_ref()?.config()
+        self.link.as_ref()?.device_config()
     }
 
     pub fn status(&self, at: Option<Bdf>) -> Status {
@@ -179,10 +179,10 @@ impl Port {
     }
 }
 
-impl Device for Port {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
+impl PciDevice for Port {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         match to {
-            Cfg::Type0 { function: 0, .. } => {
+            ConfigRequest::Type0 { function: 0, .. } => {
                 let write = access.is_write();
                 if self.bridge.access(off, access)
                     && let Some(dev) = &mut self.link
@@ -195,20 +195,24 @@ impl Device for Port {
                 }
                 true
             }
-            Cfg::Type0 { .. } => false,
-            Cfg::Type1(bdf) => {
+            ConfigRequest::Type0 { .. } => false,
+            ConfigRequest::Type1(bdf) => {
                 let to = self.bridge.route(bdf).filter(|_| self.link_up());
                 match (to, &mut self.link) {
-                    (Some(to), Some(dev)) => dev.cfg(to, off, access),
+                    (Some(to), Some(dev)) => dev.config_request(to, off, access),
                     _ => false,
                 }
             }
         }
     }
 
-    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
+    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
         let forwards = self.bridge.forwards(addr) && self.link_up();
-        forwards && self.link.as_mut().is_some_and(|d| d.mem(addr, access))
+        forwards
+            && self
+                .link
+                .as_mut()
+                .is_some_and(|d| d.memory_request(addr, access))
     }
 
     fn buses(&self) -> Option<RangeInclusive<u8>> {
@@ -242,7 +246,7 @@ impl Device for Port {
     }
 
     /// Only a root port is a device of its own; a switch gives its ports'.
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::RootPort(config::RootPort {
             id: self.id.clone(),
             iommu: self.iommu,

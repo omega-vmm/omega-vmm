@@ -1,15 +1,15 @@
 [package]
-name = "vfio-cdev"
+name = "vfio-function"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-iommufd-bindings.workspace = true
 iommufd-ioctls.workspace = true
 libc.workspace = true
 pci-spec.workspace = true
 vfio-bindings.workspace = true
+vfio-ioctls.workspace = true
 vmm-sys-util.workspace = true
 
 [lints]

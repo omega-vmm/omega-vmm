@@ -2,7 +2,7 @@
 //! root ports with `iommu=on`, by Requester ID, as the VIOT table tells the
 //! guest; the fabric keeps `Endpoints` told which functions those are.
 
-use super::{Handler, Poll, VirtioDevice, Vq, Worker};
+use super::{Handler, Poll, VirtioDevice, Virtqueue, Worker, read};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -45,11 +45,11 @@ impl Iommu {
 }
 
 impl VirtioDevice for Iommu {
-    fn id(&self) -> u32 {
+    fn device_type(&self) -> u32 {
         VIRTIO_ID_IOMMU
     }
 
-    fn class(&self) -> u32 {
+    fn class_code(&self) -> u32 {
         0x08_0600
     }
 
@@ -57,31 +57,31 @@ impl VirtioDevice for Iommu {
         FEATURES
     }
 
-    fn queue_sizes(&self) -> &[u16] {
+    fn queue_max_sizes(&self) -> &[u16] {
         &QUEUE_SIZES
     }
 
-    fn device_cfg(&self) -> Vec<u8> {
-        let mut c = vec![0; config::LEN];
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let mut c = [0; config::LEN];
         let mut put = |at: usize, v: &[u8]| c[at..at + v.len()].copy_from_slice(v);
         put(config::PAGE_SIZE_MASK, &(!(PAGE - 1)).to_le_bytes());
         put(config::INPUT_RANGE, &INPUT.start().to_le_bytes());
         put(config::INPUT_RANGE + 8, &INPUT.end().to_le_bytes());
         put(config::PROBE_SIZE, &(PROBE_SIZE as u32).to_le_bytes());
         put(config::BYPASS, &[u8::from(self.0.lock().bypass)]);
-        c
+        read(&c, offset, data);
     }
 
-    fn write_device_cfg(&mut self, off: u64, data: &[u8]) {
-        if off == config::BYPASS as u64
+    fn write_config(&mut self, offset: u64, data: &[u8]) {
+        if offset == config::BYPASS as u64
             && let Some(b) = data.first()
         {
             self.0.set_bypass(b & 1 != 0);
         }
     }
 
-    fn activate(&mut self, _features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>> {
-        let [requests, _events] = <[Vq; 2]>::try_from(queues).expect("two queues");
+    fn activate(&mut self, _features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
+        let [requests, _events] = <[Virtqueue; 2]>::try_from(queues).expect("two queues");
         let handler = Requests {
             vq: requests,
             endpoints: Arc::clone(&self.0),
@@ -99,7 +99,7 @@ impl VirtioDevice for Iommu {
 }
 
 struct Requests {
-    vq: Vq,
+    vq: Virtqueue,
     endpoints: Arc<Endpoints>,
 }
 

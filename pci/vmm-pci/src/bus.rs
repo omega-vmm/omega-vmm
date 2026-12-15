@@ -1,22 +1,22 @@
 use super::port::Port;
-use super::{Access, Bdf, Cfg, Device, Doorbell};
+use super::{Access, Bdf, ConfigRequest, Doorbell, PciDevice};
 use crate::dma::Requester;
 use std::sync::Arc;
 use vmm_api::config::Status;
 
 /// The devices on one bus, device n at index n.
 #[derive(Debug)]
-pub struct Bus<D: ?Sized = dyn Device>(pub Vec<Box<D>>);
+pub struct Bus<D: ?Sized = dyn PciDevice>(pub Vec<Box<D>>);
 
-impl<D: Device + ?Sized> Bus<D> {
+impl<D: PciDevice + ?Sized> Bus<D> {
     /// Routes a request that reached bus `number`: to a device on it, or
     /// to the bridge whose buses hold `bdf`.
-    pub fn cfg(&mut self, number: u8, bdf: Bdf, off: u16, access: Access<'_>) -> bool {
+    pub fn config_request(&mut self, number: u8, bdf: Bdf, off: u16, access: Access<'_>) -> bool {
         let (dev, to) = if bdf.bus == number {
             let function = bdf.devfn & 7;
             (
                 self.0.get_mut(usize::from(bdf.devfn >> 3)),
-                Cfg::Type0 {
+                ConfigRequest::Type0 {
                     bus: number,
                     function,
                 },
@@ -24,13 +24,15 @@ impl<D: Device + ?Sized> Bus<D> {
         } else {
             let mut below = self.0.iter_mut();
             let dev = below.find(|d| d.buses().is_some_and(|b| b.contains(&bdf.bus)));
-            (dev, Cfg::Type1(bdf))
+            (dev, ConfigRequest::Type1(bdf))
         };
-        dev.is_some_and(|d| d.cfg(to, off, access))
+        dev.is_some_and(|d| d.config_request(to, off, access))
     }
 
-    pub fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
-        self.0.iter_mut().any(|d| d.mem(addr, access.reborrow()))
+    pub fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+        self.0
+            .iter_mut()
+            .any(|d| d.memory_request(addr, access.reborrow()))
     }
 
     /// Numbers the buses below each device on bus `number` in turn, from

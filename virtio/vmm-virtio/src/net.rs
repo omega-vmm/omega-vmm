@@ -4,7 +4,10 @@
 //! Only the queues of the pairs the driver uses stay attached, so the tap
 //! spreads received frames over those alone.
 
-use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, readable};
+use super::{
+    Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Worker,
+    read, readable,
+};
 use log::{debug, warn};
 use std::fs::File;
 use std::io;
@@ -18,7 +21,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6,
     VIRTIO_NET_F_HOST_ECN, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_MAC,
     VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
-    VIRTIO_NET_S_LINK_UP,
+    VIRTIO_NET_S_LINK_UP, virtio_net_config,
 };
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
@@ -73,7 +76,7 @@ pub struct Net {
     taps: Vec<Arc<File>>,
     /// False for a socket standing in for a tap, which has no offloads.
     tap: bool,
-    queue_sizes: Vec<u16>,
+    queue_max_sizes: Vec<u16>,
 }
 
 impl Net {
@@ -86,26 +89,26 @@ impl Net {
     /// On `taps`, a queue of a virtio tap or a socket like one for each
     /// queue pair.
     pub fn with(config: &config::Net, taps: Vec<File>, tap: bool) -> Self {
-        let mut queue_sizes = vec![QUEUE_SIZE; 2 * taps.len()];
+        let mut queue_max_sizes = vec![QUEUE_SIZE; 2 * taps.len()];
         if taps.len() > 1 {
-            queue_sizes.push(CTRL_QUEUE_SIZE);
+            queue_max_sizes.push(CTRL_QUEUE_SIZE);
         }
         Self {
             mac: config.mac.unwrap_or_else(Mac::random),
             config: config.clone(),
             taps: taps.into_iter().map(Arc::new).collect(),
             tap,
-            queue_sizes,
+            queue_max_sizes,
         }
     }
 }
 
 impl VirtioDevice for Net {
-    fn id(&self) -> u32 {
+    fn device_type(&self) -> u32 {
         VIRTIO_ID_NET
     }
 
-    fn class(&self) -> u32 {
+    fn class_code(&self) -> u32 {
         0x02_0000
     }
 
@@ -117,17 +120,21 @@ impl VirtioDevice for Net {
         }
     }
 
-    fn queue_sizes(&self) -> &[u16] {
-        &self.queue_sizes
+    fn queue_max_sizes(&self) -> &[u16] {
+        &self.queue_max_sizes
     }
 
-    fn device_cfg(&self) -> Vec<u8> {
-        let status = (VIRTIO_NET_S_LINK_UP as u16).to_le_bytes();
-        let pairs = (self.taps.len() as u16).to_le_bytes();
-        [&self.mac.0[..], &status, &pairs].concat()
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let config = virtio_net_config {
+            mac: self.mac.0,
+            status: (VIRTIO_NET_S_LINK_UP as u16).to_le(),
+            max_virtqueue_pairs: (self.taps.len() as u16).to_le(),
+            ..Default::default()
+        };
+        read(config.as_bytes(), offset, data);
     }
 
-    fn activate(&mut self, features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>> {
+    fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
         if self.tap {
             let offload = GUEST_OFFLOADS
                 .iter()
@@ -183,7 +190,7 @@ impl VirtioDevice for Net {
         Ok(workers)
     }
 
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::Net(config::Net {
             mac: Some(self.mac),
             ..self.config.clone()
@@ -194,7 +201,7 @@ impl VirtioDevice for Net {
 /// A receive chain the device has popped and not yet filled.
 #[derive(Debug)]
 struct Held {
-    chain: Chain,
+    chain: DescriptorChain,
     iovecs: IoVecs,
 }
 
@@ -203,8 +210,8 @@ struct Pair {
     /// How many pairs the driver uses, and a signal that it changed.
     pairs: Arc<AtomicUsize>,
     changed: Arc<EventFd>,
-    rx: Vq,
-    tx: Vq,
+    rx: Virtqueue,
+    tx: Virtqueue,
     tap: TapQueue,
     mergeable: bool,
     /// What a receive buffer must hold for any frame, header included.
@@ -425,7 +432,7 @@ impl Handler for Pair {
 /// The control queue. Receive filters are accepted and ignored, the tap
 /// passing every frame.
 struct Ctrl {
-    vq: Vq,
+    vq: Virtqueue,
     steering: Steering,
 }
 

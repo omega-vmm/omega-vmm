@@ -19,13 +19,13 @@ pub struct Broken;
 
 /// A descriptor chain the driver made available.
 #[derive(Debug, Default)]
-pub struct Chain {
+pub struct DescriptorChain {
     pub(crate) head: u16,
     /// Readable descriptors, then writable ones.
     pub(crate) descs: Vec<Descriptor>,
 }
 
-impl Chain {
+impl DescriptorChain {
     pub(crate) fn readable(&self) -> impl Iterator<Item = &Descriptor> {
         self.descs.iter().take_while(|d| !d.is_write_only())
     }
@@ -63,7 +63,7 @@ pub(crate) fn pieces<'a>(
 
 /// A virtqueue as a worker owns it once the driver is running.
 #[derive(Debug)]
-pub struct Vq {
+pub struct Virtqueue {
     pub(crate) queue: Queue,
     /// At the addresses the driver gives.
     pub(crate) mem: Memory,
@@ -75,7 +75,7 @@ pub struct Vq {
     used: bool,
 }
 
-impl Vq {
+impl Virtqueue {
     pub(crate) const fn new(
         queue: Queue,
         mem: Memory,
@@ -96,7 +96,7 @@ impl Vq {
 
     /// The next available chain, which must hold a readable descriptor
     /// after no writable one and end where its last descriptor says.
-    pub(crate) fn pop(&mut self) -> Result<Option<Chain>, Broken> {
+    pub(crate) fn pop(&mut self) -> Result<Option<DescriptorChain>, Broken> {
         if !self.queue.ready() {
             return Ok(None);
         }
@@ -109,7 +109,7 @@ impl Vq {
         let complete = descs.last().is_some_and(|d| !d.has_next());
         let ordered = descs.is_sorted_by_key(Descriptor::is_write_only);
         if complete && ordered {
-            Ok(Some(Chain { head, descs }))
+            Ok(Some(DescriptorChain { head, descs }))
         } else {
             Err(Broken)
         }
@@ -177,7 +177,10 @@ impl Vq {
 
     /// Runs `work` on each chain until the driver adds no more, asking it
     /// not to notify meanwhile, then signals.
-    pub(crate) fn drain(&mut self, mut work: impl FnMut(&mut Self, Chain) -> Result<(), Broken>) {
+    pub(crate) fn drain(
+        &mut self,
+        mut work: impl FnMut(&mut Self, DescriptorChain) -> Result<(), Broken>,
+    ) {
         drop(self.kick.read());
         self.guard(|vq| {
             loop {
@@ -211,7 +214,12 @@ impl Vq {
 
     /// Reads `buf` from the readable bytes of `chain` from `skip` on; how
     /// many there were.
-    pub(crate) fn read(&self, chain: &Chain, skip: u64, buf: &mut [u8]) -> Result<usize, Broken> {
+    pub(crate) fn read(
+        &self,
+        chain: &DescriptorChain,
+        skip: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Broken> {
         let mut at = 0;
         for (addr, n) in pieces(chain.readable(), skip, buf.len() as u64) {
             let n = n as usize;
@@ -225,7 +233,12 @@ impl Vq {
 
     /// Writes `data` to the writable bytes of `chain` from `skip` on; how
     /// many there were room for.
-    pub(crate) fn write(&self, chain: &Chain, skip: u64, data: &[u8]) -> Result<usize, Broken> {
+    pub(crate) fn write(
+        &self,
+        chain: &DescriptorChain,
+        skip: u64,
+        data: &[u8],
+    ) -> Result<usize, Broken> {
         let mut at = 0;
         for (addr, n) in pieces(chain.writable(), skip, data.len() as u64) {
             let n = n as usize;

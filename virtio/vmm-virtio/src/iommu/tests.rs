@@ -82,7 +82,8 @@ fn reaches(mem: &dma::Memory, at: u64) -> bool {
 #[test]
 fn configuration() {
     let (iommu, ..) = setup();
-    let c = iommu.device_cfg();
+    let mut c = [0; config::LEN];
+    iommu.read_config(0, &mut c);
     let u64_at = |at: usize| u64::from_le_bytes(c[at..at + 8].try_into().unwrap());
     assert_eq!(c.len(), config::LEN);
     assert_eq!(u64_at(config::PAGE_SIZE_MASK), !0xfff, "4 KiB pages and up");
@@ -263,10 +264,15 @@ fn malformed_requests() {
 #[test]
 fn bypass_can_be_turned_off() {
     let (mut iommu, _, ep) = setup();
-    iommu.write_device_cfg(config::BYPASS as u64, &[0xfe]);
-    assert_eq!(iommu.device_cfg()[config::BYPASS], 0);
+    let bypass = |iommu: &Iommu| {
+        let mut b = [0];
+        iommu.read_config(config::BYPASS as u64, &mut b);
+        b[0]
+    };
+    iommu.write_config(config::BYPASS as u64, &[0xfe]);
+    assert_eq!(bypass(&iommu), 0);
     assert!(!reaches(&ep, 0));
-    iommu.write_device_cfg(config::BYPASS as u64, &[1]);
+    iommu.write_config(config::BYPASS as u64, &[1]);
     assert!(reaches(&ep, 0));
 }
 

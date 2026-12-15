@@ -6,7 +6,7 @@ use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::sync::Arc;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
-use vfio_cdev::{Access, Function};
+use vfio_function::{DmaMapFlags, Function};
 use vm_memory::Permissions;
 use vmm_pci::dma::{Mapper, Mapping};
 
@@ -32,32 +32,29 @@ impl Host {
 
 impl Vfio for Host {
     fn region_size(&self, index: u32) -> u64 {
-        self.0.device().region(index).size
+        self.0.device().get_region_size(index)
     }
 
     fn read(&mut self, index: u32, off: u64, data: &mut [u8]) -> io::Result<()> {
-        let read = if index == CONFIG {
-            self.0.read_config(off, data)
+        if index == CONFIG {
+            self.0.read_config(off, data);
         } else {
-            self.0.device().read(index, off, data)
-        };
-        read.map_err(io::Error::other)
+            self.0.device().region_read(index, data, off);
+        }
+        Ok(())
     }
 
     fn write(&mut self, index: u32, off: u64, data: &[u8]) -> io::Result<()> {
-        let dev = self.0.device();
-        dev.write(index, off, data).map_err(io::Error::other)
+        self.0.device().region_write(index, data, off);
+        Ok(())
     }
 
     fn set_irqs(&mut self, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
-        let dev = self.0.device();
-        dev.set_irqs(index, fds).map_err(io::Error::other)
+        self.0.set_irqs(index, fds).map_err(io::Error::other)
     }
 
     fn reset(&mut self) -> io::Result<()> {
-        if !self.0.device().reset().map_err(io::Error::other)? {
-            log::warn!("the function cannot be reset alone");
-        }
+        self.0.device().reset();
         Ok(())
     }
 
@@ -68,17 +65,15 @@ impl Vfio for Host {
 
 impl Mapper for Host {
     fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()> {
-        let access = match m.perm {
-            Permissions::Read => Access::Read,
-            Permissions::Write => Access::Write,
-            Permissions::No | Permissions::ReadWrite => Access::ReadWrite,
+        let flags = match m.perm {
+            Permissions::Read => DmaMapFlags::READ,
+            Permissions::Write => DmaMapFlags::WRITE,
+            Permissions::No | Permissions::ReadWrite => DmaMapFlags::READ | DmaMapFlags::WRITE,
         };
-        let ioas = self.0.ioas();
-        ioas.map_file(m.iova, file, offset, m.len, access)
-            .map_err(io::Error::other)
+        (self.0.map_file(m.iova, file, offset, m.len, flags)).map_err(io::Error::other)
     }
 
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
-        self.0.ioas().unmap(iova, len).map_err(io::Error::other)
+        self.0.unmap(iova, len).map_err(io::Error::other)
     }
 }

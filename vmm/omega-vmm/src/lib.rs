@@ -5,65 +5,135 @@
 mod acpi;
 mod api;
 mod boot;
-mod fabric;
+mod device_manager;
+mod devices;
 mod layout;
 mod numa;
+mod terminal;
 mod topology;
 mod vm;
 
-use anyhow::{Context, Result};
-use fabric::Fabric;
+use anyhow::{Context, Result, ensure};
+use device_manager::DeviceManager;
+use devices::acpi::AcpiShutdownDevice;
+use devices::serial::{SerialDevice, SerialInput};
+use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, MMIO64, PCI_CONFIG_IO};
 use log::{info, warn};
 use std::fs::File;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use terminal::Stdin;
 use topology::Topology;
-use vmm_api::config::{ConsoleTo, Vm};
-use vmm_virtio::{Console, Stdin};
+use vm_device::device_manager::IoManager;
+use vm_device::resources::Resource;
+use vm_device::{DeviceMmio, DevicePio};
+use vmm_api::config::{ConsoleOutput, Vm};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+use vmm_virtio::Console;
+
+/// Where the guest's serial port and virtio console go.
+#[derive(Debug)]
+pub struct Consoles {
+    pub serial: ConsoleOutput,
+    pub console: ConsoleOutput,
+}
 
 /// Boots `config` and runs it until the guest stops it; returns the exit
-/// status for vmm.
-pub fn run(config: &Vm, console: &ConsoleTo, api_socket: Option<&Path>) -> Result<u8> {
+/// status for omega-vmm: 0 if the guest powered off, 1 if it reset.
+pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Result<u8> {
+    ensure!(
+        !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
+        "only one of the serial port and the console can be on the terminal"
+    );
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
     let vm = vm::Vm::new(config.memory.0)?;
-    let fabric = Arc::new(Fabric::new(vm.irq(), vm.mem.clone(), vm.io_events()));
-    let add_console = |out: Box<dyn Write + Send>, input: bool| {
-        let (console, input) = Console::new(out, input)?;
-        fabric.add(Box::new(console)).map(|_| input)
-    };
-    let input = match console {
-        ConsoleTo::Tty => add_console(Box::new(std::io::stdout()), true)?,
-        ConsoleTo::File(path) => {
-            let file = File::create(path).with_context(|| path.display().to_string())?;
-            add_console(Box::new(file), false)?
+    let device_manager = Arc::new(DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events()));
+    let mut io = IoManager::new();
+    let mut input: Option<Box<dyn Write + Send>> = None;
+
+    if let Some((out, tty)) = output(&consoles.serial)? {
+        let irqfd = EventFd::new(EFD_NONBLOCK)?;
+        vm.register_irqfd(&irqfd, COM1_IRQ)?;
+        let serial = Arc::new(Mutex::new(SerialDevice::new(irqfd, out)?));
+        let pio_device: Arc<dyn DevicePio + Send + Sync> =
+            Arc::<Mutex<SerialDevice>>::clone(&serial);
+        io.register_pio_resources(pio_device, &[pio(&COM1)])?;
+        if tty {
+            input = Some(Box::new(SerialInput(serial)));
         }
-        ConsoleTo::Off => None,
-    };
-    fabric.boot(&config.pci)?;
-    if let Some(path) = api_socket {
-        api::serve(path, Arc::clone(&fabric), config.clone())?;
     }
+    if let Some((out, tty)) = output(&consoles.console)? {
+        let (console, pipe) = Console::new(out, tty)?;
+        device_manager.add(Box::new(console))?;
+        if let Some(pipe) = pipe {
+            input = Some(Box::new(pipe));
+        }
+    }
+    device_manager.boot(&config.pci)?;
+    if let Some(path) = api_socket {
+        api::serve(path, Arc::clone(&device_manager), config.clone())?;
+    }
+
+    let exit = mpsc::channel();
+    let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit.0.clone())));
+    io.register_pio_resources(shutdown, &[pio(&ACPI_SHUTDOWN)])?;
+    let pio_device: Arc<dyn DevicePio + Send + Sync> = Arc::<DeviceManager>::clone(&device_manager);
+    io.register_pio_resources(pio_device, &[pio(&PCI_CONFIG_IO)])?;
+    let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
+        Arc::<DeviceManager>::clone(&device_manager);
+    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(&MMIO64)])?;
 
     let platform = acpi::Platform {
         topology,
         numa: &nodes,
-        host_bridges: fabric.host_bridges(),
-        viot: fabric.viot(),
+        host_bridges: device_manager.host_bridges(),
+        viot: device_manager.viot(),
     };
     let rsdp = acpi::write(&vm.mem, platform)?;
     let entry = boot::load(&vm.mem, config, rsdp)?;
     let stdin = input.map(Stdin::start).transpose()?;
-    let exit = vm.run(&topology, entry, &fabric);
+    let exit = vm.run(&topology, entry, &Arc::new(io), exit);
     drop(stdin);
     if let Some(path) = api_socket {
         drop(std::fs::remove_file(path));
     }
-    let exit = exit?;
-    match exit {
-        vm::Exit::Reset => warn!("the guest reset; omega-vmm does not reboot"),
-        vm::Exit::PowerOff | vm::Exit::Status(_) => info!("guest stopped: {exit:?}"),
+    match exit? {
+        vm::Exit::Shutdown => {
+            info!("the guest powered off");
+            Ok(0)
+        }
+        vm::Exit::Reset => {
+            warn!("the guest reset; omega-vmm does not reboot");
+            Ok(1)
+        }
     }
-    Ok(exit.status())
+}
+
+/// The writer for `to`, and whether it is the terminal.
+fn output(to: &ConsoleOutput) -> Result<Option<(Box<dyn Write + Send>, bool)>> {
+    Ok(match to {
+        ConsoleOutput::Tty => Some((Box::new(std::io::stdout()), true)),
+        ConsoleOutput::File(path) => {
+            let file = File::create(path).with_context(|| path.display().to_string())?;
+            Some((Box::new(file), false))
+        }
+        ConsoleOutput::Off => None,
+    })
+}
+
+const fn pio(ports: &Range<u16>) -> Resource {
+    Resource::PioAddressRange {
+        base: ports.start,
+        size: ports.end - ports.start,
+    }
+}
+
+const fn mmio(range: &Range<u64>) -> Resource {
+    Resource::MmioAddressRange {
+        base: range.start,
+        size: range.end - range.start,
+    }
 }

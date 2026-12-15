@@ -26,7 +26,7 @@ use vm_memory::GuestMemoryMmap;
 use vmm_api::config;
 use vmm_pci::dma::Mapper;
 use vmm_pci::dma::Requester;
-use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
+use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 
 /// VF BARs are at least a page apart.
 const VF_STRIDE: u64 = 4096;
@@ -154,16 +154,16 @@ impl VfioDevice {
     }
 }
 
-impl Device for VfioDevice {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let Cfg::Type0 { function: n, .. } = to else {
+impl PciDevice for VfioDevice {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+        let ConfigRequest::Type0 { function: n, .. } = to else {
             return false;
         };
         let write = access.is_write();
         let Some(f) = self.function(n) else {
             return false;
         };
-        f.cfg(off, access);
+        f.config_request(off, access);
         if let Some(cap) = self.sriov
             && n == 0
             && write
@@ -174,10 +174,12 @@ impl Device for VfioDevice {
         true
     }
 
-    fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+    fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
         let vfs = &mut self.vfs[..self.active];
-        self.pf.mem(addr, access.reborrow())
-            || vfs.iter_mut().any(|f| f.mem(addr, access.reborrow()))
+        self.pf.memory_request(addr, access.reborrow())
+            || vfs
+                .iter_mut()
+                .any(|f| f.memory_request(addr, access.reborrow()))
     }
 
     fn reset(&mut self) {
@@ -186,7 +188,7 @@ impl Device for VfioDevice {
         self.active = 0;
     }
 
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(self.config.clone())
     }
 

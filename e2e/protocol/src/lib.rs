@@ -1,6 +1,7 @@
 //! What an end-to-end test's guest tells the host running it, a line at a
 //! time on its console: each check that passed, the failure that ended the
-//! test, and each step where it waits for the host to act.
+//! test, each step where it waits for the host to act, and the test's exit
+//! status.
 
 use std::fmt;
 
@@ -12,6 +13,7 @@ pub enum Line<T> {
     Ok(T),
     Fail(T),
     Step(T),
+    Exit(T),
 }
 
 impl<'a> Line<&'a str> {
@@ -22,6 +24,7 @@ impl<'a> Line<&'a str> {
             ("ok", what) => Some(Self::Ok(what.trim_start())),
             ("FAIL:", why) => Some(Self::Fail(why)),
             ("step", name) => Some(Self::Step(name)),
+            ("exit", status) => Some(Self::Exit(status)),
             _ => None,
         }
     }
@@ -33,6 +36,7 @@ impl<T: fmt::Display> fmt::Display for Line<T> {
             Self::Ok(what) => write!(f, "{PREFIX}ok   {what}"),
             Self::Fail(why) => write!(f, "{PREFIX}FAIL: {why}"),
             Self::Step(name) => write!(f, "{PREFIX}step {name}"),
+            Self::Exit(status) => write!(f, "{PREFIX}exit {status}"),
         }
     }
 }
@@ -63,6 +67,7 @@ mod tests {
             Line::Ok("sum = 3"),
             Line::Fail("no"),
             Line::Step("plug-rp1"),
+            Line::Exit("0"),
         ] {
             assert_eq!(Line::parse(&line.to_string()), Some(line));
         }

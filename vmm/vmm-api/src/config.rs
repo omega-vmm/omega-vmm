@@ -11,7 +11,7 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const DEFAULT_CMDLINE: &str = "console=hvc0";
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0";
 pub const DEFAULT_MEMORY: Size = Size(512 << 20);
 pub const DEFAULT_CPUS: Cpus = Cpus::cores(NonZeroU8::MIN);
 
@@ -32,7 +32,7 @@ pub struct Vm {
     /// and all memory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numa: Vec<Node>,
-    /// Bus 0, after the host bridge and the console.
+    /// Bus 0, after the host bridge and the virtio console, if any.
     #[serde(default)]
     pub pci: Vec<Device>,
 }
@@ -402,16 +402,16 @@ impl fmt::Display for State {
     }
 }
 
-/// Where the virtio console goes.
+/// Where a console goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConsoleTo {
+pub enum ConsoleOutput {
     /// stdin and stdout.
     Tty,
     File(PathBuf),
     Off,
 }
 
-impl FromStr for ConsoleTo {
+impl FromStr for ConsoleOutput {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
@@ -959,7 +959,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (vm.memory, vm.cpus, vm.cmdline.as_str()),
-            (Size(1 << 30), DEFAULT_CPUS, "console=hvc0")
+            (Size(1 << 30), DEFAULT_CPUS, "console=ttyS0")
         );
         let text = serde_json::to_string(&vm).unwrap();
         assert!(text.contains(r#""memory":"1G""#));

@@ -11,11 +11,11 @@ mod queue;
 mod worker;
 
 pub use blk::Blk;
-pub use console::{Console, Input, Stdin};
+pub use console::Console;
 pub use iommu::{Endpoints, Iommu};
 pub use net::Net;
 pub(crate) use queue::pieces;
-pub use queue::{Broken, Chain, IoVecs, Vq};
+pub use queue::{Broken, DescriptorChain, IoVecs, Virtqueue};
 pub(crate) use worker::readable;
 pub use worker::{Handler, Poll, Worker};
 
@@ -42,7 +42,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
-use vmm_pci::{Access, Bdf, Cfg, Device, Doorbell, Irq};
+use vmm_pci::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 const VENDOR: u16 = 0x1af4;
@@ -65,25 +65,25 @@ const MSIX_PBA: Location = Location {
 /// What a virtio device is beyond its transport.
 pub trait VirtioDevice: Send + fmt::Debug {
     /// `VIRTIO_ID_*`.
-    fn id(&self) -> u32;
+    fn device_type(&self) -> u32;
     /// PCI class code.
-    fn class(&self) -> u32;
+    fn class_code(&self) -> u32;
     fn features(&self) -> u64 {
         0
     }
     /// The most entries each queue takes.
-    fn queue_sizes(&self) -> &[u16];
-    /// The device-specific configuration.
-    fn device_cfg(&self) -> Vec<u8> {
-        Vec::new()
+    fn queue_max_sizes(&self) -> &[u16];
+    /// Reads the device configuration space at `offset`.
+    fn read_config(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
     }
-    fn write_device_cfg(&mut self, _off: u64, _data: &[u8]) {}
+    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
     /// Starts the device on its queues, those the driver left disabled
     /// never having work; the workers stop when dropped, at reset.
-    fn activate(&mut self, features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>>;
+    fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>>;
     /// After the workers have stopped.
     fn reset(&mut self) {}
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         None
     }
 }
@@ -181,14 +181,14 @@ impl VirtioPci {
     ) -> io::Result<Self> {
         let id = PciId {
             vendor: VENDOR,
-            device: 0x1040 + dev.id() as u16,
-            class: dev.class(),
+            device: 0x1040 + dev.device_type() as u16,
+            class: dev.class_code(),
             revision: 1,
         };
         let mut cfg = ConfigSpace::endpoint(id, VENDOR, id.device);
         cfg.pcie_cap(kind, 0, None);
         cfg.bar(spec::BAR0, BAR_SIZE, 0);
-        let n = dev.queue_sizes().len();
+        let n = dev.queue_max_sizes().len();
         for (kind, off, len) in [
             (transport::COMMON_CFG, COMMON, LEN),
             (transport::NOTIFY_CFG, NOTIFY, NOTIFY_MULTIPLIER * n as u64),
@@ -257,7 +257,7 @@ impl VirtioPci {
         self.workers.clear();
         self.dev.reset();
         self.regs = Regs::default();
-        self.queues = (self.dev.queue_sizes().iter())
+        self.queues = (self.dev.queue_max_sizes().iter())
             .map(|&size| QueueRegs {
                 size,
                 ..QueueRegs::default()
@@ -266,7 +266,7 @@ impl VirtioPci {
         self.irq.reset();
     }
 
-    /// The ring features `Vq` implements for every device, and the
+    /// The ring features `Virtqueue` implements for every device, and the
     /// device's own.
     fn device_features(&self) -> u64 {
         let ring = 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
@@ -300,7 +300,7 @@ impl VirtioPci {
         let features = self.regs.driver_features;
         let mut vqs = Vec::new();
         for (index, r) in self.queues.iter().enumerate() {
-            let max = self.dev.queue_sizes()[index];
+            let max = self.dev.queue_max_sizes()[index];
             let mut queue = Queue::new(max).expect("a power of two");
             let valid = !r.enable
                 || queue.try_set_size(r.size).is_ok()
@@ -321,7 +321,7 @@ impl VirtioPci {
             queue.set_ready(r.enable);
             let kick = Arc::clone(&self.kicks[index]);
             let irq = self.irq.clone();
-            vqs.push(Vq::new(queue, self.mem.clone(), kick, irq, index));
+            vqs.push(Virtqueue::new(queue, self.mem.clone(), kick, irq, index));
         }
         debug!("{:?}: driver ok, features {features:#x}", self.dev);
         match self.dev.activate(features, vqs) {
@@ -468,9 +468,9 @@ impl VirtioPci {
                 read(&[self.irq.0.isr.swap(0, Ordering::AcqRel)], 0, data);
             }
             (DEVICE..NOTIFY, Access::Read(data)) => {
-                read(&self.dev.device_cfg(), off - DEVICE, data);
+                self.dev.read_config(off - DEVICE, data);
             }
-            (DEVICE..NOTIFY, Access::Write(data)) => self.dev.write_device_cfg(off - DEVICE, data),
+            (DEVICE..NOTIFY, Access::Write(data)) => self.dev.write_config(off - DEVICE, data),
             (NOTIFY.., Access::Write(_)) => {
                 let q = (off - NOTIFY) / NOTIFY_MULTIPLIER;
                 if let Some(kick) = self.kicks.get(q as usize) {
@@ -484,15 +484,32 @@ impl VirtioPci {
 }
 
 /// Reads `data` from `src` at `off`, zeros past its end.
-fn read(src: &[u8], off: u64, data: &mut [u8]) {
+pub(crate) fn read(src: &[u8], off: u64, data: &mut [u8]) {
     for (i, b) in data.iter_mut().enumerate() {
         *b = src.get(off as usize + i).copied().unwrap_or(0);
     }
 }
 
-impl Device for VirtioPci {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        if !matches!(to, Cfg::Type0 { function: 0, .. }) {
+/// A device configuration structure from `virtio_bindings`.
+///
+/// # Safety
+///
+/// The type is `repr(C, packed)`, so it has no padding.
+pub(crate) unsafe trait DeviceConfig: Sized {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: with no padding, every byte is initialized.
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
+
+// SAFETY: both are `repr(C, packed)`.
+unsafe impl DeviceConfig for virtio_bindings::virtio_blk::virtio_blk_config {}
+// SAFETY: as above.
+unsafe impl DeviceConfig for virtio_bindings::virtio_net::virtio_net_config {}
+
+impl PciDevice for VirtioPci {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+        if !matches!(to, ConfigRequest::Type0 { function: 0, .. }) {
             return false;
         }
         let write = access.is_write();
@@ -512,7 +529,7 @@ impl Device for VirtioPci {
         true
     }
 
-    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
+    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
         let Some(off) = self.cfg.decode(spec::BAR0, BAR_SIZE, addr, access.size()) else {
             return false;
         };
@@ -526,8 +543,8 @@ impl Device for VirtioPci {
         self.irq.0.msix.lock().unwrap().reset();
     }
 
-    fn config(&self) -> Option<config::Device> {
-        self.dev.config()
+    fn device_config(&self) -> Option<config::Device> {
+        self.dev.device_config()
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {

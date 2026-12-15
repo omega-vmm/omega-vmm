@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
-use vfio_cdev::{Access, Ioas};
+use vfio_ioctls::{DmaMapFlags, VfioIommufd};
 
 pub(crate) const PAGE: usize = 4096;
 
@@ -37,10 +37,12 @@ impl Pages {
     }
 
     /// Lets the devices in `ioas` read and write these pages at `iova`.
-    pub(crate) fn map(&self, ioas: &Ioas, iova: u64) -> Result<()> {
+    pub(crate) fn map(&self, ioas: &VfioIommufd, iova: u64) -> Result<()> {
+        let flags = DmaMapFlags::READ | DmaMapFlags::WRITE;
         // SAFETY: every access to the pages is volatile, and the IOMMU keeps
         // them pinned while mapped, even past `self`.
-        let mapped = unsafe { ioas.map(iova, self.ptr.as_ptr(), self.len(), Access::ReadWrite) };
+        let mapped =
+            unsafe { ioas.vfio_dma_map_with_flags(iova, self.len, self.ptr.as_ptr(), flags) };
         mapped.with_context(|| format!("map {iova:#x}"))
     }
 

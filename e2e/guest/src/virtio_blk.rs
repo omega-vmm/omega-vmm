@@ -8,13 +8,15 @@ use crate::mem::Pages;
 use crate::pci;
 use crate::sys::{attr, set_attr};
 use anyhow::{Context, Result, ensure};
+use iommufd_ioctls::IommuFd;
 use pci_spec::{CMD_BUS_MASTER, CMD_MEM, COMMAND};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::thread::sleep;
 use std::time::Duration;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
-use vfio_cdev::{Device, Ioas, Iommufd};
+use vfio_ioctls::{VfioDevice, VfioIommufd};
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_T_GET_ID};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
@@ -69,14 +71,14 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     pci::rebind(dev, Some("vfio-pci"))?;
     expect("driver", &pci::driver(dev), "vfio-pci")?;
 
-    let iommufd = Iommufd::open()?;
-    let (a, b) = (Ioas::new(&iommufd)?, Ioas::new(&iommufd)?);
+    let iommufd = Arc::new(IommuFd::new()?);
+    let space = || VfioIommufd::new(Arc::clone(&iommufd), None, None).map(Arc::new);
+    let (a, b) = (space()?, space()?);
     let (ring, data) = (Pages::new(1)?, Pages::new(1)?);
     ring.map(&a, RING)?;
     ring.map(&b, RING)?;
     data.map(&a, DATA)?;
-    let vfio = Device::open(dev, &iommufd)?;
-    vfio.attach(&a)?;
+    let vfio = VfioDevice::new(dev, Arc::<VfioIommufd>::clone(&a), true)?;
     let blk = Blk::new(&vfio, &ring)?;
 
     ensure!(blk.get_id(DATA)?, "no reply to GET_ID");
@@ -90,7 +92,7 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     );
     ok("the buffer's physical address reaches nothing");
 
-    a.unmap(DATA, data.len())?;
+    a.vfio_dma_unmap(DATA, data.len() as usize)?;
     blk.get_id(DATA)?;
     ensure!(data.is_zero(), "the device reached an unmapped buffer");
     ok("unmapped, the buffer is out of reach");
@@ -102,8 +104,8 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
         "the device reached a buffer in another space"
     );
     ok("mapped in another address space, the buffer is out of reach");
-    vfio.detach()?;
-    vfio.attach(&b)?;
+    vfio.detach_hwpt()?;
+    vfio.attach_hwpt(b.ioas().id())?;
     ensure!(blk.get_id(DATA)?, "no reply to GET_ID");
     expect("serial once moved to that space", &serial(&data), want)
 }
@@ -124,7 +126,7 @@ const STATUS: usize = 0x500;
 
 /// virtio-blk driven from here, one request at a time.
 struct Blk<'a> {
-    vfio: &'a Device,
+    vfio: &'a VfioDevice,
     ring: &'a Pages,
     /// BAR and offset of the common configuration.
     common: (u8, u64),
@@ -133,9 +135,9 @@ struct Blk<'a> {
 }
 
 impl<'a> Blk<'a> {
-    fn new(vfio: &'a Device, ring: &'a Pages) -> Result<Self> {
+    fn new(vfio: &'a VfioDevice, ring: &'a Pages) -> Result<Self> {
         let mut cfg = [0; 256];
-        vfio.read(CONFIG, 0, &mut cfg)?;
+        vfio.region_read(CONFIG, &mut cfg, 0);
         let dw = |reg: u16| {
             let at = usize::from(reg);
             u32::from_le_bytes([cfg[at], cfg[at + 1], cfg[at + 2], cfg[at + 3]])
@@ -144,7 +146,7 @@ impl<'a> Blk<'a> {
         let common = transport::first(&caps, COMMON_CFG).context("no common configuration")?;
         let notify = transport::first(&caps, NOTIFY_CFG).context("no notification structure")?;
         let command = dw(COMMAND) as u16 | (CMD_MEM | CMD_BUS_MASTER) as u16;
-        vfio.write(CONFIG, COMMAND.into(), &command.to_le_bytes())?;
+        vfio.region_write(CONFIG, &command.to_le_bytes(), COMMAND.into());
         Ok(Self {
             vfio,
             ring,
@@ -153,48 +155,47 @@ impl<'a> Blk<'a> {
         })
     }
 
-    fn common(&self, field: u64) -> Result<u64> {
+    fn common(&self, field: u64) -> u64 {
         let mut b = [0; 8];
         let (bar, at) = self.common;
         self.vfio
-            .read(bar.into(), at + field, &mut b[..size(field)])?;
-        Ok(u64::from_le_bytes(b))
+            .region_read(bar.into(), &mut b[..size(field)], at + field);
+        u64::from_le_bytes(b)
     }
 
     /// 4.1.3.1: a 64-bit field as two 32-bit writes.
-    fn set_common(&self, field: u64, value: u64) -> Result<()> {
+    fn set_common(&self, field: u64, value: u64) {
         let (bar, at) = self.common;
         let b = value.to_le_bytes();
         let size = size(field);
         for (i, half) in (0..).zip(b[..size].chunks(4)) {
-            self.vfio.write(bar.into(), at + field + 4 * i, half)?;
+            self.vfio.region_write(bar.into(), half, at + field + 4 * i);
         }
-        Ok(())
     }
 
-    fn status(&self) -> Result<u32> {
-        Ok(self.common(DEVICE_STATUS)? as u32)
+    fn status(&self) -> u32 {
+        self.common(DEVICE_STATUS) as u32
     }
 
-    fn set_status(&self, status: u32) -> Result<()> {
-        self.set_common(DEVICE_STATUS, status.into())
+    fn set_status(&self, status: u32) {
+        self.set_common(DEVICE_STATUS, status.into());
     }
 
     /// Asks the device to write its serial number at `data`, and whether it
     /// finished. Each request starts from a reset, since a device whose DMA
     /// failed may need one.
     fn get_id(&self, data: u64) -> Result<bool> {
-        self.set_status(0)?;
-        ensure!(self.status()? == 0, "reset");
+        self.set_status(0);
+        ensure!(self.status() == 0, "reset");
         let driver = VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
-        self.set_status(driver)?;
+        self.set_status(driver);
         for sel in 0..2 {
-            self.set_common(DRIVER_FEATURE_SELECT, sel)?;
-            self.set_common(DRIVER_FEATURE, REQUIRED >> (32 * sel) & 0xffff_ffff)?;
+            self.set_common(DRIVER_FEATURE_SELECT, sel);
+            self.set_common(DRIVER_FEATURE, REQUIRED >> (32 * sel) & 0xffff_ffff);
         }
         let ready = driver | VIRTIO_CONFIG_S_FEATURES_OK;
-        self.set_status(ready)?;
-        ensure!(self.status()? == ready, "features refused");
+        self.set_status(ready);
+        ensure!(self.status() == ready, "features refused");
 
         self.ring.zero();
         self.ring.write(HEADER, &VIRTIO_BLK_T_GET_ID.to_le_bytes());
@@ -216,29 +217,29 @@ impl<'a> Blk<'a> {
         let avail_idx = AVAIL + ring::IDX as usize;
         self.ring.write(avail_idx, &1_u16.to_le_bytes());
 
-        self.set_common(QUEUE_SELECT, 0)?;
-        self.set_common(QUEUE_SIZE, QSIZE.into())?;
-        self.set_common(QUEUE_MSIX_VECTOR, NO_VECTOR.into())?;
-        self.set_common(QUEUE_DESC, RING)?;
-        self.set_common(QUEUE_DRIVER, RING + AVAIL as u64)?;
-        self.set_common(QUEUE_DEVICE, RING + USED as u64)?;
-        self.set_common(QUEUE_ENABLE, 1)?;
-        self.set_status(ready | VIRTIO_CONFIG_S_DRIVER_OK)?;
+        self.set_common(QUEUE_SELECT, 0);
+        self.set_common(QUEUE_SIZE, QSIZE.into());
+        self.set_common(QUEUE_MSIX_VECTOR, NO_VECTOR.into());
+        self.set_common(QUEUE_DESC, RING);
+        self.set_common(QUEUE_DRIVER, RING + AVAIL as u64);
+        self.set_common(QUEUE_DEVICE, RING + USED as u64);
+        self.set_common(QUEUE_ENABLE, 1);
+        self.set_status(ready | VIRTIO_CONFIG_S_DRIVER_OK);
         fence(Ordering::SeqCst);
         let (bar, at, multiplier) = self.notify;
-        let off = self.common(QUEUE_NOTIFY_OFF)?;
+        let off = self.common(QUEUE_NOTIFY_OFF);
         self.vfio
-            .write(bar.into(), at + off * multiplier, &0_u16.to_le_bytes())?;
+            .region_write(bar.into(), &0_u16.to_le_bytes(), at + off * multiplier);
 
         let mut done = false;
         for _ in 0..100 {
             done = self.ring.read(USED + ring::IDX as usize, 2) == [1, 0];
-            if done || self.status()? & VIRTIO_CONFIG_S_NEEDS_RESET != 0 {
+            if done || self.status() & VIRTIO_CONFIG_S_NEEDS_RESET != 0 {
                 break;
             }
             sleep(Duration::from_millis(10));
         }
-        self.set_status(0)?;
+        self.set_status(0);
         Ok(done)
     }
 }

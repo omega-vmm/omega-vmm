@@ -1,70 +1,15 @@
-use crate::{Device, Ioas, Iommufd, Result};
+//! Hiding the capabilities of the VFs a PF's SR-IOV enables.
+
 use pci_spec as spec;
 use std::collections::BTreeMap;
-use std::path::Path;
-use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
 
 /// Extended capabilities of the functions a PF's SR-IOV enables.
 const HIDDEN: [u16; 2] = [spec::EXT_CAP_SRIOV, spec::EXT_CAP_VF_REBAR];
 
-/// A PCI function, alone in an I/O address space of its own, and without
-/// its VFs: configuration space skips its SR-IOV and VF Resizable BAR
-/// capabilities.
-#[derive(Debug)]
-pub struct Function {
-    dev: Device,
-    ioas: Ioas,
-    /// The extended capability headers that skip the hidden capabilities.
-    headers: BTreeMap<u16, u32>,
-}
-
-impl Function {
-    /// Opens the function at sysfs path `dev`, such as
-    /// `/sys/bus/pci/devices/0000:01:00.0`, with its DMA in a new, empty
-    /// address space.
-    pub fn open(dev: &Path) -> Result<Self> {
-        let iommufd = Iommufd::open()?;
-        let dev = Device::open(dev, &iommufd)?;
-        let ioas = Ioas::new(&iommufd)?;
-        dev.attach(&ioas)?;
-        let mut config = [0; 4096];
-        dev.read(CONFIG, 0, &mut config)?;
-        let headers = unlinked(|reg| {
-            let at = usize::from(reg);
-            u32::from_le_bytes(config[at..at + 4].try_into().unwrap())
-        });
-        Ok(Self { dev, ioas, headers })
-    }
-
-    /// The function's VFIO device.
-    pub const fn device(&self) -> &Device {
-        &self.dev
-    }
-
-    /// The address space its DMA reaches.
-    pub const fn ioas(&self) -> &Ioas {
-        &self.ioas
-    }
-
-    /// Reads configuration space at `offset`.
-    pub fn read_config(&self, offset: u64, data: &mut [u8]) -> Result<()> {
-        self.dev.read(CONFIG, offset, data)?;
-        overlay(&self.headers, offset, data);
-        Ok(())
-    }
-
-    /// The DW of configuration space at `reg`.
-    pub fn config_u32(&self, reg: u16) -> Result<u32> {
-        let mut b = [0; 4];
-        self.read_config(u64::from(reg), &mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-}
-
 /// The extended capability headers, by offset, that skip the hidden
 /// capabilities; one at 0x100, where the list must start, becomes a null
 /// capability.
-fn unlinked(config: impl Fn(u16) -> u32) -> BTreeMap<u16, u32> {
+pub(crate) fn unlinked(config: impl Fn(u16) -> u32) -> BTreeMap<u16, u32> {
     let caps: Vec<(u16, u16)> = spec::ext_caps(&config).collect();
     let shown = |&&(id, _): &&(u16, u16)| !HIDDEN.contains(&id);
     let mut headers = BTreeMap::new();
@@ -81,7 +26,7 @@ fn unlinked(config: impl Fn(u16) -> u32) -> BTreeMap<u16, u32> {
 }
 
 /// Overwrites the bytes of `data`, read at `offset`, that `dws` give.
-fn overlay(dws: &BTreeMap<u16, u32>, offset: u64, data: &mut [u8]) {
+pub(crate) fn overlay(dws: &BTreeMap<u16, u32>, offset: u64, data: &mut [u8]) {
     for (&reg, dw) in dws {
         for (at, b) in (u64::from(reg)..).zip(dw.to_le_bytes()) {
             let i = at.checked_sub(offset).and_then(|i| usize::try_from(i).ok());

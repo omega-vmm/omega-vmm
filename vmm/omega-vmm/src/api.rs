@@ -11,7 +11,7 @@
 //!
 //! Errors are `{"error": "<why>"}`.
 
-use crate::fabric::{Error, Fabric};
+use crate::device_manager::{DeviceManager, Error};
 use anyhow::{Result, anyhow};
 use log::{info, warn};
 use serde::Serialize;
@@ -22,7 +22,7 @@ use std::thread;
 use tiny_http::{Header, Response, Server};
 use vmm_api::config::{Device, Vm};
 
-pub(crate) fn serve(path: &Path, fabric: Arc<Fabric>, vm: Vm) -> Result<()> {
+pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> Result<()> {
     drop(std::fs::remove_file(path));
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
@@ -32,7 +32,7 @@ pub(crate) fn serve(path: &Path, fabric: Arc<Fabric>, vm: Vm) -> Result<()> {
             let mut body = String::new();
             let (status, reply) = match request.as_reader().read_to_string(&mut body) {
                 Ok(_) => handle(
-                    &fabric,
+                    &device_manager,
                     &vm,
                     request.method().as_str(),
                     request.url(),
@@ -55,24 +55,32 @@ fn error(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
     (status, json!({ "error": why.to_string() }))
 }
 
-fn handle(fabric: &Fabric, vm: &Vm, method: &str, url: &str, body: &str) -> (u16, Value) {
+fn handle(
+    device_manager: &DeviceManager,
+    vm: &Vm,
+    method: &str,
+    url: &str,
+    body: &str,
+) -> (u16, Value) {
     let path: Vec<&str> = url.trim_matches('/').split('/').collect();
     let reply = match (method, path.as_slice()) {
         ("GET", ["v1", "vm"]) => Ok((
             200,
             json(Vm {
-                pci: fabric.config(),
+                pci: device_manager.config(),
                 ..vm.clone()
             }),
         )),
-        ("GET", ["v1", "ports"]) => Ok((200, json(fabric.ports()))),
-        ("GET", ["v1", "ports", id]) => fabric.port(id).map(|p| (200, json(p))),
-        ("GET", ["v1", "ports", id, "device"]) => fabric.device(id).map(|d| (200, json(d))),
+        ("GET", ["v1", "ports"]) => Ok((200, json(device_manager.ports()))),
+        ("GET", ["v1", "ports", id]) => device_manager.port(id).map(|p| (200, json(p))),
+        ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
         ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<Device>(body)
             .map_err(|e| Error::Invalid(e.into()))
-            .and_then(|dev| fabric.plug(id, &dev))
+            .and_then(|dev| device_manager.plug(id, &dev))
             .map(|p| (201, json(p))),
-        ("DELETE", ["v1", "ports", id, "device"]) => fabric.unplug(id).map(|p| (202, json(p))),
+        ("DELETE", ["v1", "ports", id, "device"]) => {
+            device_manager.unplug(id).map(|p| (202, json(p)))
+        }
         (_, ["v1", "vm" | "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device"]) => {
             return error(405, format!("{method} {url} is not allowed"));
         }
@@ -101,9 +109,9 @@ mod tests {
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
 
-    fn setup() -> (Fabric, Vm) {
+    fn setup() -> (DeviceManager, Vm) {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let fabric = Fabric::new(recording_irq().0, mem, IoEvents::new(|_, _| {}));
+        let device_manager = DeviceManager::new(recording_irq().0, mem, IoEvents::new(|_, _| {}));
         let rp = |id: &str| {
             Device::RootPort(RootPort {
                 id: id.into(),
@@ -113,23 +121,23 @@ mod tests {
             })
         };
         let pci = vec![rp("rp0"), rp("rp1")];
-        fabric.boot(&pci).unwrap();
+        device_manager.boot(&pci).unwrap();
         let vm = Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
-            cmdline: "console=hvc0".into(),
+            cmdline: "console=ttyS0".into(),
             memory: Size(1 << 30),
             cpus: "2".parse().unwrap(),
             numa: Vec::new(),
             pci: Vec::new(),
         };
-        (fabric, vm)
+        (device_manager, vm)
     }
 
     #[test]
     fn vm_and_ports() {
-        let (fabric, vm) = setup();
-        let (status, body) = handle(&fabric, &vm, "GET", "/v1/vm", "");
+        let (device_manager, vm) = setup();
+        let (status, body) = handle(&device_manager, &vm, "GET", "/v1/vm", "");
         assert_eq!(status, 200);
         assert_eq!(body["memory"], "1G");
         assert_eq!(
@@ -137,28 +145,28 @@ mod tests {
             json!({"type": "root_port", "id": "rp1", "device": null})
         );
 
-        let (status, body) = handle(&fabric, &vm, "GET", "/v1/ports", "");
+        let (status, body) = handle(&device_manager, &vm, "GET", "/v1/ports", "");
         assert_eq!(status, 200);
         assert_eq!(body.as_array().unwrap().len(), 2);
-        let (_, rp1) = handle(&fabric, &vm, "GET", "/v1/ports/rp1", "");
+        let (_, rp1) = handle(&device_manager, &vm, "GET", "/v1/ports/rp1", "");
         assert_eq!(
             rp1,
             json!({"id": "rp1", "address": "0000:00:02.0", "slot": 2, "buses": [17, 32],
                    "state": "empty", "device": null})
         );
-        assert_eq!(fabric.port("rp0").unwrap().state, State::Empty);
+        assert_eq!(device_manager.port("rp0").unwrap().state, State::Empty);
     }
 
     #[test]
     fn errors_say_why() {
-        let (fabric, vm) = setup();
-        let status = |method, url, body| handle(&fabric, &vm, method, url, body).0;
+        let (device_manager, vm) = setup();
+        let status = |method, url, body| handle(&device_manager, &vm, method, url, body).0;
         assert_eq!(status("GET", "/v1/ports/rp9", ""), 404);
         assert_eq!(status("GET", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("PUT", "/v1/ports/rp0/device", "{"), 400);
         let missing = r#"{"type": "vfio_user", "socket": "/nonexistent.sock"}"#;
-        let (code, body) = handle(&fabric, &vm, "PUT", "/v1/ports/rp0/device", missing);
+        let (code, body) = handle(&device_manager, &vm, "PUT", "/v1/ports/rp0/device", missing);
         assert_eq!(code, 400);
         assert!(
             body["error"]
@@ -176,11 +184,11 @@ mod tests {
 
     #[test]
     fn requests_over_the_socket() {
-        let (fabric, vm) = setup();
+        let (device_manager, vm) = setup();
         let dir = std::env::temp_dir().join(format!("vmm-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("api.sock");
-        serve(&socket, Arc::new(fabric), vm).unwrap();
+        serve(&socket, Arc::new(device_manager), vm).unwrap();
         let ports = request(&socket, "GET", "/v1/ports", None).unwrap();
         assert_eq!(ports[0]["id"], "rp0");
         let dev = json!({"type": "switch", "id": "sw0", "ports": []});

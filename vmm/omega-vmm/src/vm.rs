@@ -1,6 +1,5 @@
 use crate::boot;
-use crate::fabric::Fabric;
-use crate::layout::{self, EXIT, PCI_CONFIG_IO, RESET, RESET_VALUE, S5, SLEEP_CONTROL};
+use crate::layout;
 use crate::topology::Topology;
 use anyhow::{Context, Result, anyhow};
 use kvm_bindings::{
@@ -9,31 +8,22 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
+use vm_device::bus::{MmioAddress, PioAddress};
+use vm_device::device_manager::{IoManager, MmioManager, PioManager};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_pci::{Access, IoEvents, Irq, dma};
+use vmm_pci::{IoEvents, Irq, dma};
+use vmm_sys_util::eventfd::EventFd;
 
-const TSS: usize = 0xfffb_d000;
-const SLP_EN: u8 = 1 << 5;
+const TSS_ADDRESS: usize = 0xfffb_d000;
 
+/// Why the VM stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exit {
-    PowerOff,
+    Shutdown,
     Reset,
-    /// The guest wrote a status to the exit register.
-    Status(u8),
-}
-
-impl Exit {
-    /// What omega-vmm exits with: a reset is a failure, since omega-vmm does not reboot.
-    pub(crate) const fn status(self) -> u8 {
-        match self {
-            Self::PowerOff => 0,
-            Self::Reset => 1,
-            Self::Status(n) => n,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -51,7 +41,7 @@ impl Vm {
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
         let vm = kvm.create_vm()?;
-        vm.set_tss_address(TSS)?;
+        vm.set_tss_address(TSS_ADDRESS)?;
         vm.create_irq_chip()?;
         vm.create_pit2(kvm_pit_config {
             flags: KVM_PIT_SPEAKER_DUMMY,
@@ -109,15 +99,22 @@ impl Vm {
         })
     }
 
-    /// Runs the vCPUs until the guest powers off or resets. Each one's KVM
-    /// ID is its APIC ID; vCPU 0, the boot CPU, starts at `entry`.
+    /// Signals GSI `gsi` whenever `fd` is written.
+    pub(crate) fn register_irqfd(&self, fd: &EventFd, gsi: u32) -> Result<()> {
+        Ok(self.fd.register_irqfd(fd, gsi)?)
+    }
+
+    /// Runs the vCPUs until one fails or a device sends on `exit`. Each
+    /// one's KVM ID is its APIC ID; vCPU 0, the boot CPU, starts at
+    /// `entry`.
     pub(crate) fn run(
         &self,
         topology: &Topology,
         entry: u64,
-        fabric: &Arc<Fabric>,
+        io: &Arc<IoManager>,
+        exit: (Sender<Result<Exit>>, Receiver<Result<Exit>>),
     ) -> Result<Exit> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = exit;
         let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
         for n in 0..topology.count() {
             let vcpu = self.fd.create_vcpu(topology.apic_id(n).into())?;
@@ -127,42 +124,39 @@ impl Vm {
             if n == 0 {
                 boot::setup_boot_cpu(&vcpu, entry)?;
             }
-            let (tx, fabric) = (tx.clone(), Arc::clone(fabric));
+            let (tx, io) = (tx.clone(), Arc::clone(io));
             thread::Builder::new()
                 .name(format!("vcpu{n}"))
-                .spawn(move || {
-                    let exit = run_vcpu(vcpu, &fabric);
-                    drop(tx.send(exit));
-                })?;
+                .spawn(move || drop(tx.send(run_vcpu(vcpu, &io))))?;
         }
         rx.recv()?
     }
 }
 
-fn run_vcpu(mut vcpu: VcpuFd, fabric: &Fabric) -> Result<Exit> {
+fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager) -> Result<Exit> {
     loop {
         match vcpu.run() {
-            Ok(VcpuExit::IoIn(port, data)) if PCI_CONFIG_IO.contains(&port) => {
-                fabric.pio(port, Access::Read(data));
+            Ok(VcpuExit::IoIn(port, data)) => {
+                if io.pio_read(PioAddress(port), data).is_err() {
+                    data.fill(0xff);
+                }
             }
-            Ok(VcpuExit::IoIn(_, data)) => data.fill(0xff),
-            Ok(VcpuExit::IoOut(port, data)) if PCI_CONFIG_IO.contains(&port) => {
-                fabric.pio(port, Access::Write(data));
+            Ok(VcpuExit::IoOut(port, data)) => {
+                if io.pio_write(PioAddress(port), data).is_err() {
+                    debug!("unhandled out {port:#x} {data:x?}");
+                }
             }
-            Ok(VcpuExit::IoOut(SLEEP_CONTROL, &[v])) if v & SLP_EN != 0 && v >> 2 & 7 == S5 => {
-                return Ok(Exit::PowerOff);
-            }
-            Ok(VcpuExit::IoOut(RESET, &[RESET_VALUE]) | VcpuExit::Shutdown) => {
-                return Ok(Exit::Reset);
-            }
-            Ok(VcpuExit::IoOut(EXIT, &[status])) => return Ok(Exit::Status(status)),
-            Ok(VcpuExit::IoOut(port, data)) => debug!("unhandled out {port:#x} {data:x?}"),
             Ok(VcpuExit::MmioRead(addr, data)) => {
-                fabric.mmio(addr, Access::Read(data));
+                if io.mmio_read(MmioAddress(addr), data).is_err() {
+                    data.fill(0xff);
+                }
             }
             Ok(VcpuExit::MmioWrite(addr, data)) => {
-                fabric.mmio(addr, Access::Write(data));
+                if io.mmio_write(MmioAddress(addr), data).is_err() {
+                    debug!("unhandled write {addr:#x} {data:x?}");
+                }
             }
+            Ok(VcpuExit::Shutdown) => return Ok(Exit::Reset),
             Ok(exit) => warn!("unhandled vCPU exit {exit:?}"),
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
             Err(e) => return Err(e).context("KVM_RUN"),

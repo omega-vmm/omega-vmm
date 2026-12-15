@@ -87,7 +87,7 @@ impl Function {
         self.place_bars();
     }
 
-    pub(super) fn cfg(&mut self, off: u16, access: Access<'_>) {
+    pub(super) fn config_request(&mut self, off: u16, access: Access<'_>) {
         match access {
             Access::Read(data) => copy_lanes(self.cfg_u32(off & !3), off, data),
             Access::Write(data) => self.cfg_write(off, data),
@@ -173,7 +173,7 @@ impl Function {
         })
     }
 
-    pub(super) fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+    pub(super) fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
         let Some((bar, off)) = self.decode(addr, access.size()) else {
             return false;
         };

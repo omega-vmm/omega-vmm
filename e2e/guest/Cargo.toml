@@ -11,13 +11,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+iommufd-ioctls.workspace = true
 libc.workspace = true
 e2e-protocol.workspace = true
 nvme-spec.workspace = true
 pci-host.workspace = true
 pci-spec.workspace = true
 vfio-bindings.workspace = true
-vfio-cdev.workspace = true
+vfio-ioctls.workspace = true
 virtio-bindings.workspace = true
 virtio-spec.workspace = true
 vmm-sys-util.workspace = true

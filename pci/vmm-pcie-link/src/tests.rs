@@ -12,8 +12,8 @@ const DMA: u64 = 0x2000;
 const MSI: RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
 const EP: Bdf = Bdf::new(1, 0, 0);
 
-const fn function(n: u8) -> Cfg {
-    Cfg::Type0 {
+const fn function(n: u8) -> ConfigRequest {
+    ConfigRequest::Type0 {
         bus: EP.bus,
         function: n,
     }
@@ -123,9 +123,9 @@ fn configuration_requests_name_the_function_and_lanes() {
     let (mut d, sent, _) = connect(&ram());
     let mut b = [0; 2];
     let to = function(3);
-    assert!(d.cfg(to, 0x12, Access::Read(&mut b)));
+    assert!(d.config_request(to, 0x12, Access::Read(&mut b)));
     assert_eq!(b, [0x33, 0x44]);
-    assert!(d.cfg(to, 0x11, Access::Write(&[0xaa])));
+    assert!(d.config_request(to, 0x11, Access::Write(&[0xaa])));
     let bdf = Bdf::new(EP.bus, 0, 3);
     assert_eq!(
         received(&sent, 2),
@@ -143,19 +143,19 @@ fn configuration_requests_name_the_function_and_lanes() {
             },
         ]
     );
-    assert!(!d.cfg(Cfg::Type1(EP), 0, Access::Read(&mut b)));
+    assert!(!d.config_request(ConfigRequest::Type1(EP), 0, Access::Read(&mut b)));
 }
 
 #[test]
 fn memory_requests_are_a_dw_each() {
     let (mut d, sent, _) = connect(&ram());
     let mut q = [0; 8];
-    assert!(d.mem(0x9000_0000, Access::Read(&mut q)));
+    assert!(d.memory_request(0x9000_0000, Access::Read(&mut q)));
     assert_eq!(
         u64::from_le_bytes(q),
         u64::from(DATA) << 32 | u64::from(DATA)
     );
-    assert!(d.mem(0x9000_0003, Access::Write(&[1, 2])));
+    assert!(d.memory_request(0x9000_0003, Access::Write(&[1, 2])));
     assert_eq!(
         received(&sent, 4),
         [
@@ -185,7 +185,7 @@ fn memory_requests_are_a_dw_each() {
 fn device_writes_reach_memory_and_interrupt() {
     let ram = ram();
     let (mut d, sent, msis) = connect(&ram);
-    assert!(d.mem(KICK, Access::Write(&[0; 4])));
+    assert!(d.memory_request(KICK, Access::Write(&[0; 4])));
     sent.recv().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while msis.lock().unwrap().is_empty() {
@@ -208,7 +208,7 @@ fn enabled_vfs_are_requesters_of_their_own() {
     assert_eq!(functions(&d), [0]);
     let pf = function(0);
     let ctrl = 0x100 + sriov::CTRL;
-    assert!(d.cfg(pf, ctrl, Access::Write(&sriov::VF_ENABLE.to_le_bytes())));
+    assert!(d.config_request(pf, ctrl, Access::Write(&sriov::VF_ENABLE.to_le_bytes())));
     assert_eq!(functions(&d), [0, 1, 2]);
     let mut out = Vec::new();
     d.requesters(EP, &mut out);

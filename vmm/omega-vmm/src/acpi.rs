@@ -1,11 +1,10 @@
 //! Hardware-reduced ACPI: the PCI Express host bridges and their ECAM, the
-//! local APICs and IO-APIC, the sleep and reset registers, the NUMA nodes
-//! of CPUs, memory and host bridges, and the virtio-iommu's place in the
-//! hierarchy.
+//! local APICs and IO-APIC, COM1, the sleep and reset registers, the NUMA
+//! nodes of CPUs, memory and host bridges, and the virtio-iommu's place in
+//! the hierarchy.
 
-use crate::layout::{
-    ACPI, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64, RESET, RESET_VALUE, S5, SLEEP_CONTROL, SLEEP_STATUS,
-};
+use crate::devices::acpi::{RESET_VALUE, S5};
+use crate::layout::{ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64};
 use crate::numa::Node;
 use crate::topology::Topology;
 use acpi_tables::Aml;
@@ -58,10 +57,11 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
         .flag(Flags::ResetRegSup)
         .dsdt_64(dsdt);
     fadt.iapc_boot_arch = (NO_VGA | NO_CMOS_RTC).into();
-    fadt.reset_reg = io_register(RESET);
+    let [sleep_control, sleep_status, reset] = [0, 1, 2].map(|n| ACPI_SHUTDOWN.start + n);
+    fadt.sleep_control_reg = io_register(sleep_control);
+    fadt.sleep_status_reg = io_register(sleep_status);
+    fadt.reset_reg = io_register(reset);
     fadt.reset_value = RESET_VALUE;
-    fadt.sleep_control_reg = io_register(SLEEP_CONTROL);
-    fadt.sleep_status_reg = io_register(SLEEP_STATUS);
     let fadt = tables.put(&bytes(&fadt.finalize()))?;
 
     let mut madt = MADT::new(
@@ -232,6 +232,19 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], numa: bool) -> Sdt {
             &aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0C02")),
             &aml::Name::new("_UID".into(), &aml::ONE),
             &aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(vec![&ecam])),
+        ],
+    )));
+    let com1 = aml::IO::new(COM1.start, COM1.start, 1, (COM1.end - COM1.start) as u8);
+    let com1_irq = aml::Interrupt::new(true, true, false, false, COM1_IRQ);
+    dsdt.append_slice(&bytes(&aml::Device::new(
+        "_SB_.COM1".into(),
+        vec![
+            &aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0501")),
+            &aml::Name::new("_UID".into(), &aml::ZERO),
+            &aml::Name::new(
+                "_CRS".into(),
+                &aml::ResourceTemplate::new(vec![&com1, &com1_irq]),
+            ),
         ],
     )));
     let s5 = S5;

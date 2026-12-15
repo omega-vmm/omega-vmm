@@ -2,7 +2,10 @@
 //! own, which reads and writes guest memory in place, many requests at a
 //! time.
 
-use super::{Broken, Chain, Handler, IoVecs, Poll, VirtioDevice, Vq, Worker, pieces};
+use super::{
+    Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Worker,
+    pieces, read,
+};
 use io_uring::{IoUring, opcode, types};
 use log::warn;
 use std::fs::{File, OpenOptions};
@@ -12,7 +15,7 @@ use std::sync::Arc;
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
     VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
-    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, virtio_blk_config,
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
@@ -31,7 +34,7 @@ const DONE: u64 = 1;
 pub struct Blk {
     config: config::Disk,
     disk: Disk,
-    queue_sizes: Vec<u16>,
+    queue_max_sizes: Vec<u16>,
 }
 
 /// What a request needs of the disk.
@@ -63,18 +66,18 @@ impl Blk {
         };
         Ok(Self {
             disk,
-            queue_sizes: vec![QUEUE_SIZE; usize::from(config.queues.get())],
+            queue_max_sizes: vec![QUEUE_SIZE; usize::from(config.queues.get())],
             config: config.clone(),
         })
     }
 }
 
 impl VirtioDevice for Blk {
-    fn id(&self) -> u32 {
+    fn device_type(&self) -> u32 {
         VIRTIO_ID_BLOCK
     }
 
-    fn class(&self) -> u32 {
+    fn class_code(&self) -> u32 {
         0x01_0000
     }
 
@@ -83,26 +86,27 @@ impl VirtioDevice for Blk {
         if self.config.readonly {
             f |= 1 << VIRTIO_BLK_F_RO;
         }
-        if self.queue_sizes.len() > 1 {
+        if self.queue_max_sizes.len() > 1 {
             f |= 1 << VIRTIO_BLK_F_MQ;
         }
         f
     }
 
-    fn queue_sizes(&self) -> &[u16] {
-        &self.queue_sizes
+    fn queue_max_sizes(&self) -> &[u16] {
+        &self.queue_max_sizes
     }
 
-    /// `struct virtio_blk_config` as far as `num_queues`.
-    fn device_cfg(&self) -> Vec<u8> {
-        let mut c = vec![0; 36];
-        c[..8].copy_from_slice(&(self.disk.bytes / SECTOR).to_le_bytes());
-        c[12..16].copy_from_slice(&u32::from(QUEUE_SIZE - 2).to_le_bytes());
-        c[34..].copy_from_slice(&(self.queue_sizes.len() as u16).to_le_bytes());
-        c
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let config = virtio_blk_config {
+            capacity: (self.disk.bytes / SECTOR).to_le(),
+            seg_max: u32::from(QUEUE_SIZE - 2).to_le(),
+            num_queues: (self.queue_max_sizes.len() as u16).to_le(),
+            ..Default::default()
+        };
+        read(config.as_bytes(), offset, data);
     }
 
-    fn activate(&mut self, features: u64, queues: Vec<Vq>) -> io::Result<Vec<Worker>> {
+    fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
         // 5.2.6.2: without a flush to ask for, every write is durable.
         let write_flags = if features & 1 << VIRTIO_BLK_F_FLUSH == 0 {
             libc::RWF_DSYNC
@@ -129,7 +133,7 @@ impl VirtioDevice for Blk {
         Ok(workers)
     }
 
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::Disk(self.config.clone()))
     }
 }
@@ -155,7 +159,7 @@ struct Slot {
 }
 
 struct Requests {
-    vq: Vq,
+    vq: Virtqueue,
     disk: Disk,
     /// `RWF_*` for every write.
     write_flags: i32,
@@ -241,21 +245,28 @@ impl Requests {
     }
 }
 
-fn finish(vq: &mut Vq, head: u16, at: GuestAddress, status: u32, used: u32) -> Result<(), Broken> {
+fn finish(
+    vq: &mut Virtqueue,
+    head: u16,
+    at: GuestAddress,
+    status: u32,
+    used: u32,
+) -> Result<(), Broken> {
     vq.mem.write_obj(status as u8, at).map_err(|_| Broken)?;
     vq.add_used(head, used)
 }
 
 impl Disk {
     /// Completes the request in `chain`, or gives the slot for the ring to.
-    fn start(&self, vq: &mut Vq, chain: &Chain) -> Result<Option<Slot>, Broken> {
+    fn start(&self, vq: &mut Virtqueue, chain: &DescriptorChain) -> Result<Option<Slot>, Broken> {
         let Some(last) = chain.writable().last().filter(|d| d.len() > 0) else {
             vq.add_used(chain.head, 0)?;
             return Ok(None);
         };
         let status = last.addr().unchecked_add(u64::from(last.len()) - 1);
-        let done =
-            |vq: &mut Vq, s: u32, used: u32| finish(vq, chain.head, status, s, used).map(|()| None);
+        let done = |vq: &mut Virtqueue, s: u32, used: u32| {
+            finish(vq, chain.head, status, s, used).map(|()| None)
+        };
         let mut h = [0; HEADER as usize];
         if vq.read(chain, 0, &mut h).ok() != Some(h.len()) {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);

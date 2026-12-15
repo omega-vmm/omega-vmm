@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
-    self, ConsoleTo, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Node, Size,
+    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Node, Size,
 };
 
 /// Boot Linux on KVM with a PCI Express hierarchy of devices on TLP links,
@@ -26,7 +26,7 @@ use vmm_api::config::{
 ///   omega-remote --api-socket vmm.sock plug rp1 --tlp addr=tcp:host:5000
 ///
 /// In a terminal, Ctrl-A x quits. omega-vmm exits 0 when the guest powers off,
-/// 1 when it resets, or with the byte the guest writes to I/O port 0x604.
+/// and 1 when it resets.
 #[derive(Parser, Debug)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -72,9 +72,12 @@ struct Args {
     numa: Vec<Node>,
     #[command(flatten)]
     devices: Devices,
-    /// The virtio console: stdin and stdout, a file it writes to, or none.
+    /// The serial port, COM1: stdin and stdout, a file it writes to, or none.
     #[arg(long, value_name = "tty|file=PATH|off", default_value = "tty")]
-    console: ConsoleTo,
+    serial: ConsoleOutput,
+    /// The virtio console, hvc0.
+    #[arg(long, value_name = "tty|file=PATH|off", default_value = "off")]
+    console: ConsoleOutput,
     /// Serve the REST API here, for omega-remote.
     #[arg(long, value_name = "PATH")]
     api_socket: Option<PathBuf>,
@@ -115,6 +118,10 @@ fn main() -> ExitCode {
 fn run() -> Result<u8> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
-    let (console, api_socket) = (args.console.clone(), args.api_socket.clone());
-    omega_vmm::run(&args.vm()?, &console, api_socket.as_deref())
+    let consoles = omega_vmm::Consoles {
+        serial: args.serial.clone(),
+        console: args.console.clone(),
+    };
+    let api_socket = args.api_socket.clone();
+    omega_vmm::run(&args.vm()?, &consoles, api_socket.as_deref())
 }

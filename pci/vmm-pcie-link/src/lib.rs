@@ -20,7 +20,7 @@ use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
 use vmm_api::config::{self, Tlp};
 use vmm_pci::dma::{self, Mapper, Mapping, Requester};
-use vmm_pci::{Access, Bdf, Cfg, Device, Irq};
+use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 
 /// How long a device that is still starting has to listen.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -225,9 +225,9 @@ impl TlpDevice {
     }
 }
 
-impl Device for TlpDevice {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let Cfg::Type0 { bus, function } = to else {
+impl PciDevice for TlpDevice {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+        let ConfigRequest::Type0 { bus, function } = to else {
             return false;
         };
         let bdf = Bdf {
@@ -260,7 +260,7 @@ impl Device for TlpDevice {
 
     /// The port forwards only what is below it, and the device on its link
     /// takes it all: reads it does not claim complete as all ones.
-    fn mem(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+    fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
         let mut done = 0;
         for (dw, at, n) in tlp::dws(addr, access.size()) {
             let be = tlp::byte_enables(at, n);
@@ -292,7 +292,7 @@ impl Device for TlpDevice {
         self.retain(|f| f == 0);
     }
 
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::Tlp(self.config.clone()))
     }
 

@@ -48,7 +48,7 @@ pub(crate) const DOWNSTREAM_PORT: PciId = PciId {
 
 /// A configuration request as it crosses a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cfg {
+pub enum ConfigRequest {
     /// For a function of the device on `bus` that receives it: 0 to 7, or
     /// to 255 with ARI.
     Type0 { bus: u8, function: u8 },
@@ -57,11 +57,11 @@ pub enum Cfg {
 }
 
 /// Whatever is on the downstream end of a link, or on bus 0.
-pub trait Device: Send + fmt::Debug {
+pub trait PciDevice: Send + fmt::Debug {
     /// False is an Unsupported Request.
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool;
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool;
     /// False if no function claims `addr`.
-    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool;
+    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool;
     /// The buses below, for a bridge on bus 0.
     fn buses(&self) -> Option<RangeInclusive<u8>> {
         None
@@ -77,7 +77,7 @@ pub trait Device: Send + fmt::Debug {
         None
     }
     /// None for what the VMM adds itself, such as the console.
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         None
     }
     /// Appends each hot-plug port at or below this device, which is at

@@ -18,11 +18,11 @@ for ko in /lib/modules/*.ko; do
     insmod "$ko"
 done
 
-# run="CMD" on the kernel command line runs CMD instead of a shell, and
-# omega-vmm exits with its status, which the guest writes to I/O port 0x604.
+# run="CMD" on the kernel command line runs CMD instead of a shell and
+# prints its exit status as an e2e_protocol line.
 if [ -n "$run" ]; then
     sh -c "$run"
-    printf "\\$(printf %o $?)" | dd of=/dev/port bs=1 seek=$((0x604)) 2>/dev/null
+    echo "e2e: exit $?"
     poweroff -f
 fi
 

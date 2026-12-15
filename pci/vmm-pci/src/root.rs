@@ -1,6 +1,6 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
-use super::{Access, Bdf, Bus, Cfg, Device, Doorbell, HOST_BRIDGE};
+use super::{Access, Bdf, Bus, ConfigRequest, Doorbell, HOST_BRIDGE, PciDevice};
 use crate::dma::Requester;
 use anyhow::{Context, Result, ensure};
 use std::ops::{Range, RangeInclusive};
@@ -48,7 +48,7 @@ impl RootComplex {
     /// Puts `dev` in the next device number on NUMA node `node`'s root bus,
     /// adding a host bridge for the node if it has none; returns the device
     /// number.
-    pub fn add(&mut self, node: u8, dev: Box<dyn Device>) -> Result<u8> {
+    pub fn add(&mut self, node: u8, dev: Box<dyn PciDevice>) -> Result<u8> {
         let i = self.roots.binary_search_by_key(&node, |r| r.node);
         let i = i.unwrap_or_else(|i| {
             let bus = Bus(Vec::new());
@@ -92,14 +92,14 @@ impl RootComplex {
             .collect()
     }
 
-    fn cfg(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
+    fn config_request(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
         let mut access = access.truncate(4 - usize::from(reg & 3));
         let root = (self.roots.iter_mut())
             .filter_map(|r| Some((r.number?, &mut r.bus)))
             .take_while(|&(number, _)| number <= bdf.bus)
             .last();
-        let claimed =
-            root.is_some_and(|(number, bus)| bus.cfg(number, bdf, reg, access.reborrow()));
+        let claimed = root
+            .is_some_and(|(number, bus)| bus.config_request(number, bdf, reg, access.reborrow()));
         if !claimed {
             access.unclaimed();
         }
@@ -110,11 +110,11 @@ impl RootComplex {
         if self.ecam.contains(&addr) {
             let off = addr - self.ecam.start;
             let bdf = Bdf::from_id((off >> 12) as u16);
-            self.cfg(bdf, (off & 0xfff) as u16, access);
+            self.config_request(bdf, (off & 0xfff) as u16, access);
         } else if !self
             .roots
             .iter_mut()
-            .any(|r| r.bus.mem(addr, access.reborrow()))
+            .any(|r| r.bus.memory_request(addr, access.reborrow()))
         {
             access.unclaimed();
         }
@@ -134,7 +134,7 @@ impl RootComplex {
             (0xcfc..=0xcff, access) if enabled => {
                 let bdf = Bdf::from_id((self.cf8 >> 8) as u16);
                 let reg = (self.cf8 & 0xfc | self.cf8 >> 16 & 0xf00) as u16 | (port & 3);
-                self.cfg(bdf, reg, access);
+                self.config_request(bdf, reg, access);
             }
             (_, access) => access.unclaimed(),
         }
@@ -144,13 +144,15 @@ impl RootComplex {
         self.roots.iter_mut().find_map(|r| r.bus.port(id))
     }
 
-    fn devices(&self) -> impl Iterator<Item = &dyn Device> {
+    fn devices(&self) -> impl Iterator<Item = &dyn PciDevice> {
         self.roots.iter().flat_map(|r| r.bus.0.iter().map(|d| &**d))
     }
 
     /// The root buses' devices, but for those the VMM adds itself.
     pub fn config(&self) -> Vec<config::Device> {
-        self.devices().filter_map(Device::config).collect()
+        self.devices()
+            .filter_map(PciDevice::device_config)
+            .collect()
     }
 
     pub fn doorbells(&self) -> Vec<Doorbell> {
@@ -162,7 +164,7 @@ impl RootComplex {
     /// The buses below each root port whose requests an IOMMU translates.
     pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
         let ports = self.devices().filter(|d| d.iommu());
-        ports.filter_map(Device::buses).collect()
+        ports.filter_map(PciDevice::buses).collect()
     }
 
     /// The functions whose requests an IOMMU translates.
@@ -191,16 +193,16 @@ impl RootComplex {
 #[derive(Debug)]
 struct HostBridge(ConfigSpace);
 
-impl Device for HostBridge {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let ours = matches!(to, Cfg::Type0 { function: 0, .. });
+impl PciDevice for HostBridge {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+        let ours = matches!(to, ConfigRequest::Type0 { function: 0, .. });
         if ours {
             self.0.access(off, access);
         }
         ours
     }
 
-    fn mem(&mut self, _: u64, _: Access<'_>) -> bool {
+    fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
         false
     }
 }

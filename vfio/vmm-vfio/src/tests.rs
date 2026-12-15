@@ -126,15 +126,15 @@ fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
     VfioDevice::new(vfio_user(), pf, vfs, irq, &ram)
 }
 
-const fn function(n: u8) -> Cfg {
-    Cfg::Type0 {
+const fn function(n: u8) -> ConfigRequest {
+    ConfigRequest::Type0 {
         bus: 1,
         function: n,
     }
 }
 
-const PF: Cfg = function(0);
-const VF1: Cfg = function(2);
+const PF: ConfigRequest = function(0);
+const VF1: ConfigRequest = function(2);
 
 fn vfio_user() -> config::Device {
     config::Device::VfioUser(config::VfioUser {
@@ -144,23 +144,23 @@ fn vfio_user() -> config::Device {
 }
 
 /// A DW, or None for an Unsupported Request.
-fn read(d: &mut VfioDevice, to: Cfg, off: u16) -> Option<u32> {
+fn read(d: &mut VfioDevice, to: ConfigRequest, off: u16) -> Option<u32> {
     let mut b = [0; 4];
-    d.cfg(to, off, Access::Read(&mut b))
+    d.config_request(to, off, Access::Read(&mut b))
         .then(|| u32::from_le_bytes(b))
 }
 
 fn write(d: &mut VfioDevice, off: u16, value: u32) {
-    assert!(d.cfg(PF, off, Access::Write(&value.to_le_bytes())));
+    assert!(d.config_request(PF, off, Access::Write(&value.to_le_bytes())));
 }
 
 fn mem_read(d: &mut VfioDevice, addr: u64) -> Option<[u8; 4]> {
     let mut b = [0; 4];
-    d.mem(addr, Access::Read(&mut b)).then_some(b)
+    d.memory_request(addr, Access::Read(&mut b)).then_some(b)
 }
 
 fn mem_write(d: &mut VfioDevice, addr: u64, data: &[u8]) -> bool {
-    d.mem(addr, Access::Write(data))
+    d.memory_request(addr, Access::Write(data))
 }
 
 fn wait_for(msis: &Msis, n: usize) -> Vec<(u64, u32)> {

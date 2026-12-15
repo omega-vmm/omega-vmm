@@ -2,7 +2,9 @@ use super::config_space::{ConfigSpace, PciId, PortType};
 use super::port::Port;
 use super::root::RootComplex;
 use super::switch::Switch;
-use super::{Access, Bdf, Cfg, DOWNSTREAM_PORT, Device, ROOT_PORT, UPSTREAM_PORT, recording_irq};
+use super::{
+    Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, recording_irq,
+};
 use pci_spec::{self as spec, pcie};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -37,16 +39,16 @@ impl Endpoint {
     }
 }
 
-impl Device for Endpoint {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
-        let ours = matches!(to, Cfg::Type0 { function: 0, .. });
+impl PciDevice for Endpoint {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+        let ours = matches!(to, ConfigRequest::Type0 { function: 0, .. });
         if ours {
             self.cfg.access(off, access);
         }
         ours
     }
 
-    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
+    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
         let Some(at) = self.cfg.decode(spec::BAR0, 0x1000, addr, access.size()) else {
             return false;
         };

@@ -151,7 +151,7 @@ fn fabric() -> Result<u8> {
         ),
     ];
     for (step, commands) in steps {
-        if !vm.step(step) {
+        if !vm.step(Some(step)) {
             break;
         }
         for command in commands {
@@ -273,7 +273,7 @@ fn virtio() -> Result<u8> {
             &format!("tap={TAP},queues=4,bus=rp1"),
         ],
     )?;
-    let attached = if vm.step(PAIRS) {
+    let attached = if vm.step(Some(PAIRS)) {
         let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
         let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
         names.filter(|n| n.starts_with("rx-")).count()
@@ -354,7 +354,7 @@ impl Run {
             .arg("--initramfs")
             .arg(build.join("guest.cpio"))
             .arg("--cmdline")
-            .arg(format!("console=hvc0 panic=-1 run=\"{command}\""))
+            .arg(format!("console=ttyS0 panic=-1 run=\"{command}\""))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -381,6 +381,7 @@ impl Run {
             child,
             lines: rx,
             deadline,
+            status: None,
         })
     }
 }
@@ -400,28 +401,39 @@ struct Vm {
     child: Child,
     lines: Receiver<String>,
     deadline: Instant,
+    /// The guest's exit status, once it gives it.
+    status: Option<u8>,
 }
 
 impl Vm {
-    /// Waits for the guest to ask for step `name`; false if it stopped
-    /// first.
-    fn step(&self, name: &str) -> bool {
+    /// Reads the console until the guest asks for step `name`, or, for
+    /// none, until it gives its exit status; false if it stopped first.
+    fn step(&mut self, name: Option<&str>) -> bool {
         while let Some(left) = self.deadline.checked_duration_since(Instant::now()) {
-            match self.lines.recv_timeout(left) {
-                Ok(line) if Line::parse(&line) == Some(Line::Step(name)) => return true,
-                Ok(_) => {}
-                Err(_) => return false,
+            let Ok(line) = self.lines.recv_timeout(left) else {
+                return false;
+            };
+            match Line::parse(&line) {
+                Some(Line::Step(s)) if Some(s) == name => return true,
+                Some(Line::Exit(status)) => {
+                    self.status = status.parse().ok();
+                    return false;
+                }
+                Some(Line::Ok(_) | Line::Fail(_) | Line::Step(_)) | None => {}
             }
         }
         false
     }
 
-    /// The guest's exit status.
+    /// The guest's exit status, once the VMM has exited.
     fn wait(&mut self) -> Result<u8> {
+        if self.status.is_none() {
+            self.step(None);
+        }
         while Instant::now() < self.deadline {
-            if let Some(status) = self.child.try_wait()? {
-                let code = status.code().and_then(|c| u8::try_from(c).ok());
-                return code.with_context(|| format!("vmm: {status}"));
+            if let Some(vmm) = self.child.try_wait()? {
+                ensure!(vmm.success(), "omega-vmm: {vmm}");
+                return self.status.context("the guest gave no exit status");
             }
             thread::sleep(Duration::from_millis(100));
         }

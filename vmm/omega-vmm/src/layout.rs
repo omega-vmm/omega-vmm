@@ -1,4 +1,4 @@
-//! The guest physical address map.
+//! The guest physical address map and I/O ports.
 
 use std::ops::{Range, RangeInclusive};
 
@@ -15,9 +15,6 @@ pub(crate) const EBDA: u64 = 0x9fc00;
 pub(crate) const ACPI: Range<u64> = 0xe0000..0x0010_0000;
 pub(crate) const HIMEM: u64 = 0x0010_0000;
 
-/// `CONFIG_ADDRESS` and `CONFIG_DATA`.
-pub(crate) const PCI_CONFIG_IO: RangeInclusive<u16> = 0xcf8..=0xcff;
-
 pub(crate) const MMIO32: Range<u64> = 0xc000_0000..0xe000_0000;
 pub(crate) const ECAM: Range<u64> = 0xe000_0000..0xf000_0000;
 pub(crate) const IOAPIC: u64 = 0xfec0_0000;
@@ -27,15 +24,11 @@ pub(crate) const MSI: RangeInclusive<u64> = LAPIC..=0xfeef_ffff;
 pub(crate) const RAM_HIGH: u64 = 1 << 32;
 pub(crate) const MMIO64: Range<u64> = 0x10_0000_0000..0x20_0000_0000;
 
-/// `SLP_CNT`, `SLP_STS` and `RESET_REG`, the ACPI hardware-reduced sleep and
-/// reset registers.
-pub(crate) const SLEEP_CONTROL: u16 = 0x600;
-pub(crate) const SLEEP_STATUS: u16 = 0x601;
-pub(crate) const RESET: u16 = 0x602;
-pub(crate) const RESET_VALUE: u8 = 1;
-pub(crate) const S5: u8 = 5;
-/// A byte written here stops the VM, and omega-vmm exits with it as its status.
-pub(crate) const EXIT: u16 = 0x604;
+pub(crate) const PCI_CONFIG_IO: Range<u16> = 0xcf8..0xd00;
+pub(crate) const COM1: Range<u16> = 0x3f8..0x400;
+pub(crate) const COM1_IRQ: u32 = 4;
+/// `SLP_CNT`, `SLP_STS` and `RESET_REG` of hardware-reduced ACPI.
+pub(crate) const ACPI_SHUTDOWN: Range<u16> = 0x600..0x603;
 
 /// RAM below the 32-bit MMIO hole, and above 4 GiB.
 pub(crate) fn ram(size: u64) -> Vec<Range<u64>> {

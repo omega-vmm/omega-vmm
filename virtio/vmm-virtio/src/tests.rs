@@ -30,7 +30,7 @@ use vmm_api::config;
 use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::Mapping;
-use vmm_pci::{Access, Cfg, Device, Msis, recording_irq};
+use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, recording_irq};
 
 /// What every device offers.
 const COMMON: u64 = REQUIRED | 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
@@ -76,14 +76,14 @@ impl Bench {
             Access::Write(d) => Access::Write(&d[at as usize..at as usize + n]),
         };
         let write = access.is_write();
-        self.dev.mem(addr + at, access);
+        self.dev.memory_request(addr + at, access);
         if write {
             self.dev.settle();
         }
     }
 }
 
-const FN0: Cfg = Cfg::Type0 {
+const FN0: ConfigRequest = ConfigRequest::Type0 {
     bus: 0,
     function: 0,
 };
@@ -91,7 +91,7 @@ const FN0: Cfg = Cfg::Type0 {
 impl Function for Bench {
     fn cfg_read(&mut self, reg: u16) -> u32 {
         let mut b = [0; 4];
-        self.dev.cfg(FN0, reg, Access::Read(&mut b));
+        self.dev.config_request(FN0, reg, Access::Read(&mut b));
         u32::from_le_bytes(b)
     }
 
@@ -99,7 +99,7 @@ impl Function for Bench {
         let bytes = data.to_le_bytes();
         for i in (0..4).filter(|i| be & 1 << i != 0) {
             let access = Access::Write(&bytes[i..=i]);
-            self.dev.cfg(FN0, reg + i as u16, access);
+            self.dev.config_request(FN0, reg + i as u16, access);
         }
     }
 

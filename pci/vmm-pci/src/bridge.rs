@@ -1,5 +1,5 @@
 use super::config_space::{ConfigSpace, PciId, PortType};
-use super::{Access, Bdf, Cfg};
+use super::{Access, Bdf, ConfigRequest};
 use log::warn;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
@@ -83,16 +83,18 @@ impl Bridge {
 
     /// How `bdf` crosses the link below: the device on it is device 0
     /// unless ARI makes its device number part of the function number.
-    pub(super) fn route(&self, bdf: Bdf) -> Option<Cfg> {
+    pub(super) fn route(&self, bdf: Bdf) -> Option<ConfigRequest> {
         let buses = self.buses()?;
         if bdf.bus == *buses.start() {
             let ari = self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0;
-            (bdf.devfn < 8 || ari).then_some(Cfg::Type0 {
+            (bdf.devfn < 8 || ari).then_some(ConfigRequest::Type0 {
                 bus: bdf.bus,
                 function: bdf.devfn,
             })
         } else {
-            buses.contains(&bdf.bus).then_some(Cfg::Type1(bdf))
+            buses
+                .contains(&bdf.bus)
+                .then_some(ConfigRequest::Type1(bdf))
         }
     }
 }

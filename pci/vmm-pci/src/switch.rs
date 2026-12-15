@@ -1,7 +1,9 @@
 use super::bridge::Bridge;
 use super::config_space::PortType;
 use super::port::{self, Port};
-use super::{Access, Bdf, Bus, Cfg, DOWNSTREAM_PORT, Device, Doorbell, Irq, UPSTREAM_PORT};
+use super::{
+    Access, Bdf, Bus, ConfigRequest, DOWNSTREAM_PORT, Doorbell, Irq, PciDevice, UPSTREAM_PORT,
+};
 use crate::dma::Requester;
 use std::sync::Arc;
 use vmm_api::config;
@@ -39,25 +41,25 @@ impl Switch {
     }
 }
 
-impl Device for Switch {
-    fn cfg(&mut self, to: Cfg, off: u16, access: Access<'_>) -> bool {
+impl PciDevice for Switch {
+    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         match to {
-            Cfg::Type0 { function: 0, .. } => {
+            ConfigRequest::Type0 { function: 0, .. } => {
                 if self.upstream.access(off, access) {
                     self.ports.reset();
                 }
                 true
             }
-            Cfg::Type0 { .. } => false,
-            Cfg::Type1(bdf) => match self.upstream.secondary() {
-                Some(bus) => self.ports.cfg(bus, bdf, off, access),
+            ConfigRequest::Type0 { .. } => false,
+            ConfigRequest::Type1(bdf) => match self.upstream.secondary() {
+                Some(bus) => self.ports.config_request(bus, bdf, off, access),
                 None => false,
             },
         }
     }
 
-    fn mem(&mut self, addr: u64, access: Access<'_>) -> bool {
-        self.upstream.forwards(addr) && self.ports.mem(addr, access)
+    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
+        self.upstream.forwards(addr) && self.ports.memory_request(addr, access)
     }
 
     fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
@@ -77,7 +79,7 @@ impl Device for Switch {
         self.ports.port(id)
     }
 
-    fn config(&self) -> Option<config::Device> {
+    fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::Switch(config::Switch {
             id: self.id.clone(),
             ports: self.ports.0.iter().map(|p| p.device()).collect(),

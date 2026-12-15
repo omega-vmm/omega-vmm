@@ -1,10 +1,12 @@
-use crate::layout::{ECAM, MSI};
+use crate::layout::{ECAM, MSI, PCI_CONFIG_IO};
 use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
+use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config::{Device, Status};
 use vmm_pci::config_space::PortType;
@@ -43,8 +45,10 @@ impl From<anyhow::Error> for Error {
 }
 
 /// The PCI Express hierarchy, and what it takes to add devices to it.
+/// It claims PCI configuration I/O ports, ECAM and the device memory
+/// windows.
 #[derive(Debug)]
-pub(crate) struct Fabric {
+pub(crate) struct DeviceManager {
     root: Mutex<RootComplex>,
     irq: Irq,
     mem: GuestMemoryMmap,
@@ -57,7 +61,7 @@ pub(crate) struct Fabric {
     iommu: OnceLock<(Bdf, Arc<Endpoints>)>,
 }
 
-impl Fabric {
+impl DeviceManager {
     pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Self {
         Self {
             root: Mutex::new(RootComplex::new(ECAM)),
@@ -107,7 +111,7 @@ impl Fabric {
         *was = now;
     }
 
-    /// Each host bridge's NUMA node and buses, once the fabric has booted.
+    /// Each host bridge's NUMA node and buses, once booted.
     pub(crate) fn host_bridges(&self) -> Vec<(u8, RangeInclusive<u8>)> {
         self.root.lock().unwrap().host_bridges()
     }
@@ -140,28 +144,18 @@ impl Fabric {
             let n = root.add(0, self.virtio(iommu, true)?)?;
             self.iommu
                 .set((Bdf::new(0, n, 0), endpoints))
-                .map_err(|_| anyhow!("the fabric boots once"))?;
+                .map_err(|_| anyhow!("the devices boot once"))?;
         }
         root.number_buses()?;
         self.sync(&root);
         Ok(())
     }
 
-    pub(crate) fn mmio(&self, addr: u64, access: Access<'_>) {
-        let cfg_write = access.is_write() && ECAM.contains(&addr);
-        self.access(cfg_write, |root| root.mmio(addr, access));
-    }
-
-    pub(crate) fn pio(&self, port: u16, access: Access<'_>) {
-        let cfg_write = access.is_write() && port >= 0xcfc;
-        self.access(cfg_write, |root| root.pio(port, access));
-    }
-
     /// A configuration write can change what the bridges forward.
-    fn access(&self, cfg_write: bool, f: impl FnOnce(&mut RootComplex)) {
+    fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
         let mut root = self.root.lock().unwrap();
         f(&mut root);
-        if cfg_write {
+        if config_write {
             self.sync(&root);
         }
     }
@@ -224,7 +218,7 @@ impl Fabric {
         Ok(())
     }
 
-    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn vmm_pci::Device>> {
+    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn vmm_pci::PciDevice>> {
         Ok(match dev {
             Device::RootPort(rp) => {
                 ensure!(
@@ -248,7 +242,7 @@ impl Fabric {
                 let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.irq);
                 for (i, dev) in s.ports.iter().enumerate() {
                     if let Some(dev) = dev {
-                        let port = vmm_pci::Device::port(&mut sw, &format!("{}.{i}", s.id));
+                        let port = vmm_pci::PciDevice::port(&mut sw, &format!("{}.{i}", s.id));
                         port.unwrap().insert(self.build(dev, false)?);
                     }
                 }
@@ -287,7 +281,7 @@ impl Fabric {
         &self,
         dev: Box<dyn VirtioDevice>,
         on_bus0: bool,
-    ) -> anyhow::Result<Box<dyn vmm_pci::Device>> {
+    ) -> anyhow::Result<Box<dyn vmm_pci::PciDevice>> {
         let kind = if on_bus0 {
             PortType::Integrated
         } else {
@@ -320,5 +314,31 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
     };
     for d in below {
         port_ids(d, out);
+    }
+}
+
+impl DevicePio for DeviceManager {
+    fn pio_read(&self, base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
+        let port = base.0 + offset;
+        self.access(false, |root| root.pio(port, Access::Read(data)));
+    }
+
+    fn pio_write(&self, base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
+        let port = base.0 + offset;
+        let config_write = port >= PCI_CONFIG_IO.start + 4;
+        self.access(config_write, |root| root.pio(port, Access::Write(data)));
+    }
+}
+
+impl DeviceMmio for DeviceManager {
+    fn mmio_read(&self, base: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {
+        let addr = base.0 + offset;
+        self.access(false, |root| root.mmio(addr, Access::Read(data)));
+    }
+
+    fn mmio_write(&self, base: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
+        let addr = base.0 + offset;
+        let config_write = ECAM.contains(&addr);
+        self.access(config_write, |root| root.mmio(addr, Access::Write(data)));
     }
 }

@@ -1,7 +1,7 @@
 {
   "kernel": "build/vmlinuz",
   "initramfs": ["build/guest.cpio"],
-  "cmdline": "console=hvc0",
+  "cmdline": "console=ttyS0",
   "memory": "1G",
   "cpus": 2,
   "pci": [
