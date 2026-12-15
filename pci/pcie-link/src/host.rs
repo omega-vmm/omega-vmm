@@ -10,6 +10,9 @@ pub trait Host {
     fn write(&mut self, requester: Bdf, addr: u64, data: &[u8]);
     fn is_msi(&self, addr: u64) -> bool;
     fn msi(&mut self, addr: u64, data: u32);
+    /// The link went down without the port taking it down: the device is
+    /// gone.
+    fn link_down(&mut self) {}
 }
 
 /// Returns the completions to send back.

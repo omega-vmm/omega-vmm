@@ -44,12 +44,13 @@ impl<T: fmt::Display> fmt::Display for Line<T> {
 /// The steps, by the test that asks for them.
 pub mod step {
     /// `fabric`: the host plugs a chip into sw0.1, unplugs it, plugs into
-    /// rp1 a switch with a chip in sw1.0, plugs a chip into sw1.1, and
-    /// unplugs rp1.
+    /// rp1 a switch with a chip in sw1.0, plugs a chip into sw1.1, kills
+    /// that chip's server, and unplugs rp1.
     pub const PLUG_SW0_1: &str = "plug-sw0.1";
     pub const UNPLUG_SW0_1: &str = "unplug-sw0.1";
     pub const PLUG_RP1: &str = "plug-rp1";
     pub const PLUG_SW1_1: &str = "plug-sw1.1";
+    pub const KILL_SW1_1: &str = "kill-sw1.1";
     pub const UNPLUG_RP1: &str = "unplug-rp1";
 
     /// `virtio`: the host counts the tap queues virtio-net attached, while the

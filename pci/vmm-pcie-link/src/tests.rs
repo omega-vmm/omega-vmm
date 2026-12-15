@@ -34,10 +34,7 @@ const fn cfg_value(reg: u16) -> u32 {
 /// A device that completes each non-posted request, a read with `DATA` or
 /// what `cfg_value` gives, and passes on every request it gets.
 fn device() -> (Addr, Receiver<Request>) {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let sock = std::env::temp_dir().join(format!("vmm-pcie-link-{}-{n}.sock", std::process::id()));
-    let addr = Addr::Unix(sock.clone());
+    let (addr, sock) = socket();
     let listener = addr.listen().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -87,6 +84,13 @@ fn device() -> (Addr, Receiver<Request>) {
     (addr, rx)
 }
 
+fn socket() -> (Addr, std::path::PathBuf) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let sock = std::env::temp_dir().join(format!("vmm-pcie-link-{}-{n}.sock", std::process::id()));
+    (Addr::Unix(sock.clone()), sock)
+}
+
 fn ram() -> GuestMemoryMmap {
     GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
 }
@@ -94,7 +98,7 @@ fn ram() -> GuestMemoryMmap {
 fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, vmm_pci::Msis) {
     let (addr, sent) = device();
     let (irq, msis) = recording_irq();
-    let d = LinkDevice::connect(PcieLink { addr }, irq, ram, MSI).unwrap();
+    let d = LinkDevice::connect(PcieLink { addr }, irq, ram, MSI, Box::new(|| ())).unwrap();
     (d, sent, msis)
 }
 
@@ -199,4 +203,34 @@ fn enabled_vfs_are_requesters_of_their_own() {
     assert!(!Arc::ptr_eq(&out[1].1, &out[2].1), "VFs translate apart");
     d.reset();
     assert_eq!(functions(&d), [0], "reset disables the VFs");
+}
+
+/// A link to `addr` that signals when it is gone.
+fn watched(addr: Addr) -> (LinkDevice, Receiver<()>) {
+    let (tx, gone) = mpsc::channel();
+    let (irq, _) = recording_irq();
+    let on_gone = Box::new(move || tx.send(()).unwrap());
+    let d = LinkDevice::connect(PcieLink { addr }, irq, &ram(), MSI, on_gone).unwrap();
+    (d, gone)
+}
+
+#[test]
+fn a_device_that_closes_its_link_is_gone() {
+    let (addr, sock) = socket();
+    let listener = addr.listen().unwrap();
+    std::thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        drop(std::fs::remove_file(sock));
+    });
+    let (d, gone) = watched(addr);
+    gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!d.present());
+}
+
+#[test]
+fn a_link_the_port_closes_is_not_a_removal() {
+    let (d, gone) = watched(device().0);
+    assert!(d.present());
+    drop(d);
+    assert!(gone.recv_timeout(Duration::from_millis(200)).is_err());
 }

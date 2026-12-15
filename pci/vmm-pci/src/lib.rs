@@ -73,6 +73,11 @@ pub trait PciDevice: Send + fmt::Debug {
     }
     /// Conventional Reset: power cycle, hot reset or secondary bus reset.
     fn reset(&mut self) {}
+    /// False once the device is gone without being unplugged, as when the
+    /// far end of its link closes.
+    fn present(&self) -> bool {
+        true
+    }
     fn port(&mut self, _id: &str) -> Option<&mut Port> {
         None
     }

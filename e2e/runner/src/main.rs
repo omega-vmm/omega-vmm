@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
 use e2e_protocol::step::{
-    PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1, VSOCK,
+    KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1, VSOCK,
 };
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use pci_host::pattern;
@@ -152,6 +152,8 @@ fn fabric() -> Result<u8> {
             PLUG_SW1_1,
             vec![format!("plug sw1.1 --pcie-link addr={hot2}")],
         ),
+        // The runner kills hot2's server.
+        (KILL_SW1_1, Vec::new()),
         // The guest checks the unplug, then powers off.
         (
             UNPLUG_RP1,
@@ -161,6 +163,9 @@ fn fabric() -> Result<u8> {
     for (step, commands) in steps {
         if !vm.step(Some(step)) {
             break;
+        }
+        if step == KILL_SW1_1 {
+            run.kill("hot2")?;
         }
         for command in commands {
             let status = Command::new(release("omega-remote"))
@@ -334,7 +339,8 @@ fn release(name: &str) -> PathBuf {
 struct Run {
     out: PathBuf,
     tmp: PathBuf,
-    servers: Vec<Child>,
+    /// By name.
+    servers: Vec<(String, Child)>,
 }
 
 impl Run {
@@ -370,7 +376,16 @@ impl Run {
             .stderr(log)
             .spawn()
             .with_context(|| program.display().to_string())?;
-        self.servers.push(child);
+        self.servers.push((name.to_owned(), child));
+        Ok(())
+    }
+
+    fn kill(&mut self, name: &str) -> Result<()> {
+        let (_, child) = (self.servers.iter_mut())
+            .find(|(n, _)| n == name)
+            .with_context(|| format!("no server {name}"))?;
+        child.kill()?;
+        child.wait()?;
         Ok(())
     }
 
@@ -418,7 +433,7 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        for s in &mut self.servers {
+        for (_, s) in &mut self.servers {
             drop(s.kill());
             drop(s.wait());
         }

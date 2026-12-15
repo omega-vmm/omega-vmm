@@ -7,6 +7,7 @@ use super::{
 };
 use pci_spec::{self as spec, pcie};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use vmm_api::config::State;
 
@@ -404,4 +405,50 @@ fn a_second_host_bridge_numbers_its_buses_after_the_first() {
         })
         .collect();
     assert_eq!(numa, [0, 1]);
+}
+
+/// A device that is gone once its flag is set.
+#[derive(Debug)]
+struct Vanishing(Arc<AtomicBool>);
+
+impl PciDevice for Vanishing {
+    fn config_request(&mut self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
+        false
+    }
+
+    fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
+        false
+    }
+
+    fn present(&self) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_device_gone_from_its_slot_is_a_surprise_removal() {
+    let (irq, msis) = recording_irq();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut rp = Port::root("rp0", 1, irq, false);
+    rp.insert(Box::new(Vanishing(Arc::clone(&gone))));
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(rp)).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
+    write(&mut rc, root, msi + 4, 0xfee0_0000);
+    write(&mut rc, root, msi, 1 << 16);
+    write(&mut rc, root, pcie + pcie::SLOTCTL, SLOT_EVENTS);
+
+    rc.port("rp0").unwrap().detect_removal();
+    assert!(msis.lock().unwrap().is_empty(), "still there");
+    gone.store(true, Ordering::Relaxed);
+    rc.port("rp0").unwrap().detect_removal();
+    assert_eq!(msis.lock().unwrap().len(), 1);
+    let status = read(&mut rc, root, pcie + pcie::SLOTCTL) >> 16;
+    assert_eq!(status & 0x148, 0x108, "absent; presence and link changed");
+    let link = read(&mut rc, root, pcie + pcie::LINKCTL);
+    assert_eq!(link & pcie::LINK_ACTIVE, 0);
+    let port = rc.port("rp0").unwrap();
+    assert_eq!(port.status(None).state, State::Empty);
 }

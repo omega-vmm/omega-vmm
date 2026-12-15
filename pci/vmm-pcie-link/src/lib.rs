@@ -2,7 +2,8 @@
 //! memory requests go down it as a root port sends them, a DW at a time;
 //! the device keeps its own BARs, MSI-X tables and SR-IOV capability, and
 //! its DMA and MSIs come back up it. Each function's DMA is translated by
-//! its Requester ID: the PF's, and those of the VFs the PF has enabled.
+//! its Requester ID: the PF's, and those of the VFs the PF has enabled. If
+//! the link goes down, the device is gone.
 
 use anyhow::Context;
 use log::warn;
@@ -40,6 +41,7 @@ struct Upward {
     functions: Arc<Functions>,
     irq: Irq,
     msi: RangeInclusive<u64>,
+    gone: Box<dyn Fn() + Send>,
 }
 
 impl Upward {
@@ -74,15 +76,21 @@ impl Host for Upward {
     fn msi(&mut self, addr: u64, data: u32) {
         self.irq.msi(addr, data);
     }
+
+    fn link_down(&mut self) {
+        (self.gone)();
+    }
 }
 
 impl LinkDevice {
-    /// A write to `msi` is an interrupt.
+    /// A write to `msi` is an interrupt. Calls `gone` if the far end
+    /// closes the link, from another thread.
     pub fn connect(
         config: PcieLink,
         irq: Irq,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
+        gone: Box<dyn Fn() + Send>,
     ) -> anyhow::Result<Self> {
         let pf = BTreeMap::from([(0, dma::memory(ram))]);
         let functions = Arc::new(Functions(RwLock::new(pf)));
@@ -90,6 +98,7 @@ impl LinkDevice {
             functions: Arc::clone(&functions),
             irq,
             msi,
+            gone,
         };
         let link = DownstreamPort::connect(&config.addr, CONNECT_TIMEOUT, up)
             .with_context(|| config.addr.to_string())?;
@@ -215,6 +224,10 @@ impl PciDevice for LinkDevice {
             warn!("{}: reset: {e}", self.config.addr);
         }
         self.functions.0.write().unwrap().retain(|&f, _| f == 0);
+    }
+
+    fn present(&self) -> bool {
+        !self.link.is_closed()
     }
 
     fn device_config(&self) -> Option<config::Device> {

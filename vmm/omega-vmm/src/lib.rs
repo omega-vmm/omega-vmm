@@ -50,7 +50,7 @@ pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Resul
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
     let vm = vm::Vm::new(config.memory.0)?;
-    let device_manager = Arc::new(DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events()));
+    let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events());
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
 

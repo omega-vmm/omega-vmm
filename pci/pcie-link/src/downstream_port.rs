@@ -38,6 +38,8 @@ struct State {
     completions: BTreeMap<u8, Completion>,
     resets: u64,
     closed: bool,
+    /// The port is taking the link down.
+    closing: bool,
 }
 
 impl DownstreamPort {
@@ -76,6 +78,11 @@ impl DownstreamPort {
             shared,
             reader: Some(reader),
         })
+    }
+
+    /// Whether the link is down.
+    pub fn is_closed(&self) -> bool {
+        self.state().closed
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -134,6 +141,7 @@ impl DownstreamPort {
 
 impl Drop for DownstreamPort {
     fn drop(&mut self) {
+        self.state().closing = true;
         drop(self.tx.lock().unwrap().shutdown());
         if let Some(reader) = self.reader.take() {
             drop(reader.join());
@@ -141,7 +149,8 @@ impl Drop for DownstreamPort {
     }
 }
 
-/// Collects the device's completions and serves its requests.
+/// Collects the device's completions and serves its requests, until the
+/// link goes down.
 fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, mut host: H) {
     loop {
         let tlp = match Message::read(&mut rx) {
@@ -173,5 +182,12 @@ fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, mut host: H) 
             Err(e) => warn!("dropped: {e}"),
         }
     }
-    shared.update(|s| s.closed = true);
+    let mut closing = false;
+    shared.update(|s| {
+        s.closed = true;
+        closing = s.closing;
+    });
+    if !closing {
+        host.link_down();
+    }
 }

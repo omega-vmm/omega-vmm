@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
@@ -59,19 +61,44 @@ pub(crate) struct DeviceManager {
     doorbells: Mutex<Vec<Doorbell>>,
     /// The virtio-iommu, if a root port has one, and where it is.
     iommu: OnceLock<(Bdf, Arc<Endpoints>)>,
+    /// Signals that a device may be gone without being unplugged.
+    gone: Sender<()>,
 }
 
 impl DeviceManager {
-    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Self {
-        Self {
-            root: Mutex::new(RootComplex::new(ECAM)),
-            irq,
-            mem,
-            slots: AtomicU16::new(1),
-            io_events,
-            doorbells: Mutex::default(),
-            iommu: OnceLock::new(),
+    /// With a thread that empties the slots of devices that are gone.
+    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Arc<Self> {
+        let (gone, rx) = mpsc::channel();
+        Arc::new_cyclic(|dm: &Weak<Self>| {
+            let dm = Weak::clone(dm);
+            thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    if let Some(dm) = dm.upgrade() {
+                        dm.detect_removals();
+                    }
+                }
+            });
+            Self {
+                root: Mutex::new(RootComplex::new(ECAM)),
+                irq,
+                mem,
+                slots: AtomicU16::new(1),
+                io_events,
+                doorbells: Mutex::default(),
+                iommu: OnceLock::new(),
+                gone,
+            }
+        })
+    }
+
+    fn detect_removals(&self) {
+        let mut root = self.root.lock().unwrap();
+        for status in root.ports() {
+            if let Some(port) = root.port(&status.id) {
+                port.detect_removal();
+            }
         }
+        self.sync(&root);
     }
 
     /// Puts a virtio device the VMM makes itself in the next slot of bus 0;
@@ -250,7 +277,9 @@ impl DeviceManager {
             }
             Device::PcieLink(l) => {
                 ensure!(!on_bus0, "PCIe link {}: a link goes in a port", l.addr);
-                let dev = LinkDevice::connect(l.clone(), self.irq.clone(), &self.mem, MSI)?;
+                let gone = self.gone.clone();
+                let gone = Box::new(move || _ = gone.send(()));
+                let dev = LinkDevice::connect(l.clone(), self.irq.clone(), &self.mem, MSI, gone)?;
                 Box::new(dev)
             }
             Device::VfioUser(v) => {

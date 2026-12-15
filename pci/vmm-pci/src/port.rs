@@ -117,6 +117,17 @@ impl Port {
         true
     }
 
+    /// Empties the slot if its device is gone, as if pulled from it: the
+    /// guest hears presence and link state change together.
+    pub fn detect_removal(&mut self) {
+        if self.link.as_ref().is_some_and(|d| !d.present()) {
+            info!("{}: surprise removal", self.id);
+            self.remove();
+            self.sync_link();
+            self.update_irq();
+        }
+    }
+
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
         self.link = None;

@@ -109,7 +109,7 @@ mod tests {
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
 
-    fn setup() -> (DeviceManager, Vm) {
+    fn setup() -> (Arc<DeviceManager>, Vm) {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let device_manager = DeviceManager::new(recording_irq().0, mem, IoEvents::new(|_, _| {}));
         let rp = |id: &str| {
@@ -188,7 +188,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vmm-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("api.sock");
-        serve(&socket, Arc::new(device_manager), vm).unwrap();
+        serve(&socket, device_manager, vm).unwrap();
         let ports = request(&socket, "GET", "/v1/ports", None).unwrap();
         assert_eq!(ports[0]["id"], "rp0");
         let dev = json!({"type": "switch", "id": "sw0", "ports": []});

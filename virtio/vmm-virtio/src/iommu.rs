@@ -181,8 +181,10 @@ impl Endpoints {
         self.0.lock().unwrap()
     }
 
-    /// Makes the endpoints `now`: an endpoint that is gone, or is another
-    /// function now, is detached.
+    /// Makes the functions behind the endpoints `now`. An endpoint stays
+    /// attached until the driver detaches it, as a hardware IOMMU keeps a
+    /// Requester ID's context whatever answers to it: a function that
+    /// comes to an attached endpoint reaches its domain.
     pub fn sync(&self, now: Vec<(Bdf, Arc<Requester>)>) {
         let now: BTreeMap<u32, Arc<Requester>> = now
             .into_iter()
@@ -194,14 +196,13 @@ impl Endpoints {
             .map(|(&ep, _)| ep)
             .collect();
         for ep in stale {
-            s.leave(ep);
             if let Some(r) = s.requesters.remove(&ep) {
                 unattached(&r, s.bypass);
             }
         }
         for (ep, r) in now {
             if !s.requesters.contains_key(&ep) {
-                unattached(&r, s.bypass);
+                s.translate(ep, &r);
                 s.requesters.insert(ep, r);
             }
         }
@@ -266,6 +267,15 @@ impl State {
         }
     }
 
+    /// Has `r`, the function at `ep`, reach what `ep`'s domain maps.
+    fn translate(&self, ep: u32, r: &Requester) {
+        match self.attached.get(&ep).and_then(|d| self.domains.get(d)) {
+            Some(d) if d.bypass => r.bypass(),
+            Some(d) => r.set(d.mappings.values().copied()),
+            None => unattached(r, self.bypass),
+        }
+    }
+
     fn endpoints(&self, domain: u32) -> impl Iterator<Item = &Requester> {
         (self.attached.iter())
             .filter(move |&(_, &d)| d == domain)
@@ -293,28 +303,26 @@ impl State {
         }
         self.leave(ep);
         self.attached.insert(ep, domain);
-        let d = self.domains.entry(domain).or_insert(Domain {
+        self.domains.entry(domain).or_insert(Domain {
             bypass,
             mappings: BTreeMap::new(),
         });
-        if d.bypass {
-            r.bypass();
-        } else {
-            r.set(d.mappings.values().copied());
-        }
+        self.translate(ep, &r);
         S_OK
     }
 
-    /// 5.13.6.4
+    /// 5.13.6.4: an endpoint with no function exists while attached.
     fn detach(&mut self, domain: u32, ep: u32) -> u8 {
-        let Some(r) = self.requesters.get(&ep).cloned() else {
-            return S_NOENT;
-        };
-        if self.attached.get(&ep) != Some(&domain) {
-            return S_INVAL;
+        let r = self.requesters.get(&ep).cloned();
+        match self.attached.get(&ep) {
+            None if r.is_none() => return S_NOENT,
+            Some(&d) if d == domain => {}
+            _ => return S_INVAL,
         }
         self.leave(ep);
-        unattached(&r, self.bypass);
+        if let Some(r) = r {
+            unattached(&r, self.bypass);
+        }
         S_OK
     }
 

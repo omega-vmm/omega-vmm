@@ -287,8 +287,8 @@ fn reset_detaches() {
     assert_eq!(status(&iommu, &map(1, (0, 0xfff), 0, RW)), S_NOENT);
 }
 
-/// An endpoint the hierarchy loses, by hot-unplug or a new bus number,
-/// leaves its domain.
+/// A function the hierarchy loses, by surprise removal or a new bus
+/// number, leaves its endpoint attached until the driver detaches it.
 #[test]
 fn endpoints_follow_the_hierarchy() {
     let (iommu, _, ep) = setup();
@@ -297,7 +297,26 @@ fn endpoints_follow_the_hierarchy() {
         .0
         .sync(vec![(Bdf::new(3, 0, 0), Arc::clone(ep.iommu()))]);
     assert!(reaches(&ep, 0), "unattached at its new address");
-    assert_eq!(status(&iommu, &map(1, (0, 0xfff), 0, RW)), S_NOENT);
+    assert_eq!(status(&iommu, &map(1, (0, 0xfff), 0, RW)), S_OK);
     assert_eq!(status(&iommu, &attach(1, EP2, 0)), S_NOENT, "gone");
+    assert_eq!(status(&iommu, &detach(1, EP)), S_OK, "attached, if gone");
+    assert_eq!(status(&iommu, &detach(1, EP)), S_NOENT);
+    assert_eq!(status(&iommu, &map(1, (0, 0xfff), 0, RW)), S_NOENT);
     assert_eq!(status(&iommu, &attach(1, 0x300, 0)), S_OK);
+}
+
+/// A function that comes to an attached endpoint reaches its domain.
+#[test]
+fn a_function_takes_its_endpoints_domain() {
+    let (iommu, ram, ep) = setup();
+    assert_eq!(status(&iommu, &attach(1, EP, 0)), S_OK);
+    assert_eq!(status(&iommu, &map(1, (IOVA, IOVA + 0xfff), 0, RW)), S_OK);
+    iommu.0.sync(Vec::new());
+    assert!(reaches(&ep, 0), "unattached, gone");
+    let new = dma::memory(&ram);
+    iommu
+        .0
+        .sync(vec![(Bdf::from_id(EP as u16), Arc::clone(new.iommu()))]);
+    assert!(reaches(&new, IOVA));
+    assert!(!reaches(&new, 0));
 }
