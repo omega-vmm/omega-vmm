@@ -1,3 +1,4 @@
+use crate::ats::{self, Translation};
 use pci_spec::Bdf;
 use std::fmt;
 use std::ops::Range;
@@ -31,6 +32,15 @@ pub enum Request {
         last_be: u8,
         data: Vec<u32>,
     },
+    /// An Invalidate Request: `device` must drop the translations it
+    /// caches of the `size` bytes at `addr`, then send an Invalidate
+    /// Completion with `itag`.
+    Invalidate {
+        device: Bdf,
+        itag: u8,
+        addr: u64,
+        size: u64,
+    },
 }
 
 const FMT_4DW: u32 = 0b001;
@@ -38,6 +48,15 @@ const FMT_DATA: u32 = 0b010;
 const TYPE_MEM: u32 = 0b00000;
 const TYPE_CFG0: u32 = 0b00100;
 const TYPE_CPL: u32 = 0b01010;
+/// A message routed by ID.
+const TYPE_MSG_ID: u32 = 0b10010;
+const INVALIDATE_REQUEST: u32 = 0x01;
+const INVALIDATE_COMPLETION: u32 = 0x02;
+/// The Address Type of a memory request, in DW0 bits 11:10.
+const AT_TRANSLATION_REQUEST: u32 = 0b01;
+const AT_TRANSLATED: u32 = 0b10;
+/// No Write, in a Translation Request's address bit 0.
+const NW: u32 = 1;
 
 /// Payload DWs carry byte 0 (lowest address) first, i.e. in bits 31:24.
 const fn payload(data: u32) -> u32 {
@@ -94,11 +113,29 @@ impl Request {
     }
 
     pub const fn is_posted(&self) -> bool {
-        matches!(self, Self::MemWr { .. })
+        matches!(self, Self::MemWr { .. } | Self::Invalidate { .. })
     }
 
     pub fn encode(&self, requester: Bdf, tag: u8) -> Vec<u32> {
         let (ty, len, first_be, last_be, data): (_, _, _, _, &[u32]) = match self {
+            &Self::Invalidate {
+                device,
+                itag,
+                addr,
+                size,
+            } => {
+                let range = ats::encode_range(addr, size);
+                return vec![
+                    (FMT_4DW | FMT_DATA) << 29 | TYPE_MSG_ID << 24 | 2,
+                    u32::from(requester.id()) << 16
+                        | u32::from(itag & 0x1f) << 8
+                        | INVALIDATE_REQUEST,
+                    u32::from(device.id()) << 16,
+                    0,
+                    (range >> 32) as u32,
+                    range as u32,
+                ];
+            }
             Self::CfgRd { be, .. } => (TYPE_CFG0, 1, *be, 0, &[]),
             Self::CfgWr { be, data, .. } => (TYPE_CFG0, 1, *be, 0, std::slice::from_ref(data)),
             Self::MemRd {
@@ -135,6 +172,7 @@ impl Request {
                 }
                 tlp.push(addr as u32 & !3);
             }
+            Self::Invalidate { .. } => {}
         }
         tlp.extend(data.iter().map(|&d| payload(d)));
         tlp
@@ -167,6 +205,22 @@ impl Request {
             return Err(malformed());
         };
         let fmt = dw0 >> 29;
+        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 & 0xff == INVALIDATE_REQUEST {
+            let &[_, _, dw2, _, hi, lo] = dws else {
+                return Err(malformed());
+            };
+            if fmt != FMT_4DW | FMT_DATA || dw0 & 0x3ff != 2 {
+                return Err(malformed());
+            }
+            let (addr, size) = ats::decode_range(u64::from(hi) << 32 | u64::from(lo));
+            let req = Self::Invalidate {
+                device: Bdf::from_id((dw2 >> 16) as u16),
+                itag: (dw1 >> 8 & 0x1f) as u8,
+                addr,
+                size,
+            };
+            return Ok((req, Bdf::from_id((dw1 >> 16) as u16), 0));
+        }
         let hdr = if fmt & FMT_4DW != 0 { 4 } else { 3 };
         let len = match dw0 & 0x3ff {
             0 => 1024,
@@ -247,25 +301,53 @@ impl fmt::Display for Request {
                     "MWr {addr:#x} be {first_be:04b} {last_be:04b} data {data:08x?}"
                 )
             }
+            Self::Invalidate {
+                device,
+                itag,
+                addr,
+                size,
+            } => write!(
+                f,
+                "Invalidate {device} {size:#x} bytes at {addr:#x} itag {itag}"
+            ),
         }
     }
 }
 
-/// A memory request the device makes, as `pcie_rq` sends them: reads of
-/// whole DWs, and writes of the bytes their byte enables select, which must
-/// be contiguous.
+/// A request the device makes, as `pcie_rq` sends them.
+///
+/// Memory reads are of whole DWs; writes are of the bytes their byte
+/// enables select, which must be contiguous.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceRequest {
+    /// `translated` if the address is one a Translation Agent gave.
     Read {
         requester: Bdf,
         tag: u8,
         addr: u64,
         len: usize,
+        translated: bool,
     },
     Write {
         requester: Bdf,
         addr: u64,
         data: Vec<u8>,
+        translated: bool,
+    },
+    /// A Translation Request for the page at `addr`, for writing too
+    /// unless No Write.
+    Translate {
+        requester: Bdf,
+        tag: u8,
+        addr: u64,
+        write: bool,
+    },
+    /// The Invalidate Requests to `requester` whose `ITag`s `itags` sets
+    /// are done; `count` such messages complete them.
+    InvalidateCompletion {
+        requester: Bdf,
+        itags: u32,
+        count: u8,
     },
 }
 
@@ -276,6 +358,24 @@ impl DeviceRequest {
             return Err(malformed());
         };
         let fmt = dw0 >> 29;
+        let requester = Bdf::from_id((dw1 >> 16) as u16);
+        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 & 0xff == INVALIDATE_COMPLETION {
+            let &[_, _, dw2, itags] = dws else {
+                return Err(malformed());
+            };
+            if fmt != FMT_4DW || dw0 & 0x3ff != 0 {
+                return Err(malformed());
+            }
+            let count = match dw2 & 7 {
+                0 => 8,
+                n => n as u8,
+            };
+            return Ok(Self::InvalidateCompletion {
+                requester,
+                itags,
+                count,
+            });
+        }
         if dw0 >> 24 & 0x1f != TYPE_MEM || fmt & !(FMT_4DW | FMT_DATA) != 0 {
             return Err(format!("not a memory request: {dws:08x?}"));
         }
@@ -288,21 +388,40 @@ impl DeviceRequest {
         if dws.len() < hdr || (len == 1) != (last_be == 0) {
             return Err(malformed());
         }
+        let addr_lo = dws[hdr - 1];
         let addr = if hdr == 4 {
-            u64::from(dws[2]) << 32 | u64::from(dws[3])
+            u64::from(dws[2]) << 32 | u64::from(addr_lo)
         } else {
-            u64::from(dws[2])
+            u64::from(addr_lo)
         } & !3;
         let payload = &dws[hdr..];
+        let tag = (dw1 >> 8) as u8;
+        let translated = match dw0 >> 10 & 3 {
+            0 => false,
+            AT_TRANSLATED => true,
+            AT_TRANSLATION_REQUEST => {
+                if fmt & FMT_DATA != 0 || len % 2 != 0 || first_be != 0xf || last_be != 0xf {
+                    return Err(malformed());
+                }
+                return Ok(Self::Translate {
+                    requester,
+                    tag,
+                    addr: addr & !0xfff,
+                    write: addr_lo & NW == 0,
+                });
+            }
+            _ => return Err(malformed()),
+        };
         if fmt & FMT_DATA == 0 {
             if !payload.is_empty() || first_be != 0xf || len > 1 && last_be != 0xf {
                 return Err(malformed());
             }
             return Ok(Self::Read {
-                requester: Bdf::from_id((dw1 >> 16) as u16),
-                tag: (dw1 >> 8) as u8,
+                requester,
+                tag,
                 addr,
                 len: len * 4,
+                translated,
             });
         }
         if payload.len() != len {
@@ -326,31 +445,87 @@ impl DeviceRequest {
         }
         let data: Vec<u8> = payload.iter().flat_map(|d| d.to_be_bytes()).collect();
         Ok(Self::Write {
-            requester: Bdf::from_id((dw1 >> 16) as u16),
+            requester,
             addr: addr + start as u64,
             data: data[start..start + bytes.len()].to_vec(),
+            translated,
         })
     }
 }
 
 impl fmt::Display for DeviceRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let at = |translated: bool| if translated { " translated" } else { "" };
         match self {
             Self::Read {
                 requester,
                 tag,
                 addr,
                 len,
-            } => write!(f, "MRd {addr:#x} {len} bytes from {requester} tag {tag}"),
+                translated,
+            } => write!(
+                f,
+                "MRd{} {addr:#x} {len} bytes from {requester} tag {tag}",
+                at(*translated)
+            ),
             Self::Write {
                 requester,
                 addr,
                 data,
+                translated,
+            } => write!(
+                f,
+                "MWr{} {addr:#x} {} bytes from {requester}",
+                at(*translated),
+                data.len()
+            ),
+            Self::Translate {
+                requester,
+                tag,
+                addr,
+                write,
             } => {
-                write!(f, "MWr {addr:#x} {} bytes from {requester}", data.len())
+                let nw = if *write { "" } else { " NW" };
+                write!(f, "Translate {addr:#x}{nw} from {requester} tag {tag}")
             }
+            Self::InvalidateCompletion {
+                requester,
+                itags,
+                count,
+            } => write!(
+                f,
+                "Invalidate Completion from {requester} itags {itags:#010x} of {count}"
+            ),
         }
     }
+}
+
+/// The Translation Completion for `requester`'s Translation Request `tag`:
+/// `translation`, or Unsupported Request without one.
+pub fn translation_completion(
+    completer: Bdf,
+    requester: Bdf,
+    tag: u8,
+    translation: Option<Translation>,
+) -> Vec<u32> {
+    const RCB: u8 = 64;
+    let mut cpl = Completion {
+        completer,
+        status: CplStatus::UnsupportedRequest,
+        byte_count: 0,
+        requester,
+        tag,
+        lower_addr: 0,
+        data: Vec::new(),
+    };
+    let Some(t) = translation else {
+        return cpl.encode();
+    };
+    cpl.status = CplStatus::Success;
+    cpl.byte_count = 8;
+    cpl.lower_addr = RCB - 8;
+    let entry: Vec<u8> = t.entry().iter().flat_map(|d| d.to_be_bytes()).collect();
+    cpl.encode_with(&entry)
 }
 
 /// The DWs an access of `len` bytes at `addr` touches, as a request takes
@@ -621,5 +796,83 @@ mod tests {
         };
         assert!(Request::decode(&cpl.encode()).is_err());
         assert_eq!(Completion::decode(&cpl.encode()), Ok(cpl));
+    }
+
+    #[test]
+    fn invalidate_requests_are_messages_routed_by_id() {
+        let (dev, root) = (Bdf::new(2, 0, 1), Bdf::new(0, 0, 0));
+        let req = Request::Invalidate {
+            device: dev,
+            itag: 5,
+            addr: 0x12_3440_0000,
+            size: 0x20_0000,
+        };
+        let tlp = req.encode(root, 0);
+        assert_eq!(
+            tlp,
+            [0x7200_0002, 0x0000_0501, 0x0201_0000, 0, 0x12, 0x344f_f800]
+        );
+        assert!(req.is_posted());
+        assert_eq!(Request::decode(&tlp), Ok((req, root, 0)));
+    }
+
+    #[test]
+    fn device_requests_carry_their_address_type() {
+        let dev = Bdf::new(2, 0, 1);
+        let translate = [0x2000_0402, 0x0201_07ff, 0, 0x1234_5001];
+        assert_eq!(
+            DeviceRequest::decode(&translate),
+            Ok(DeviceRequest::Translate {
+                requester: dev,
+                tag: 7,
+                addr: 0x1234_5000,
+                write: false,
+            })
+        );
+        let read = [0x2000_0801, 0x0201_000f, 0, 0x1234_5008];
+        assert_eq!(
+            DeviceRequest::decode(&read),
+            Ok(DeviceRequest::Read {
+                requester: dev,
+                tag: 0,
+                addr: 0x1234_5008,
+                len: 4,
+                translated: true,
+            })
+        );
+        let done = [0x3200_0000, 0x0201_0002, 0x0000_0001, 1 << 5];
+        assert_eq!(
+            DeviceRequest::decode(&done),
+            Ok(DeviceRequest::InvalidateCompletion {
+                requester: dev,
+                itags: 1 << 5,
+                count: 1,
+            })
+        );
+        assert!(DeviceRequest::decode(&[0x2000_0c01, 0x0201_000f, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn translation_completions_carry_one_entry() {
+        let (dev, root) = (Bdf::new(2, 0, 1), Bdf::new(0, 0, 0));
+        let t = Translation {
+            addr: 0x8000_0000,
+            size: 0x1000,
+            read: true,
+            write: true,
+            untranslated_only: false,
+        };
+        let cpl = Completion::decode(&translation_completion(root, dev, 3, Some(t))).unwrap();
+        assert_eq!(
+            (cpl.status, cpl.byte_count, cpl.lower_addr),
+            (CplStatus::Success, 8, 56)
+        );
+        let entry = [cpl.data[0].swap_bytes(), cpl.data[1].swap_bytes()];
+        assert_eq!(Translation::from_entry(entry), t);
+        let ur = Completion::decode(&translation_completion(root, dev, 3, None)).unwrap();
+        assert_eq!(
+            (ur.status, ur.data.len()),
+            (CplStatus::UnsupportedRequest, 0)
+        );
     }
 }

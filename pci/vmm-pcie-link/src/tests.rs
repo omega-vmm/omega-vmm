@@ -63,6 +63,7 @@ fn device() -> (Addr, Receiver<Request>) {
                     continue;
                 }
                 Request::CfgWr { .. } => Vec::new(),
+                Request::Invalidate { .. } => panic!("the device has no ATS"),
                 Request::MemWr { addr, .. } => {
                     if addr == KICK {
                         for (addr, data) in [(DMA, DATA), (*MSI.start(), 7)] {

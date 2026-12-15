@@ -45,6 +45,7 @@ pub const CAP_MSIX: u8 = 0x11;
 pub const EXT_CAP_AER: u16 = 0x01;
 pub const EXT_CAP_ACS: u16 = 0x0d;
 pub const EXT_CAP_ARI: u16 = 0x0e;
+pub const EXT_CAP_ATS: u16 = 0x0f;
 pub const EXT_CAP_SRIOV: u16 = 0x10;
 pub const EXT_CAP_VF_REBAR: u16 = 0x24;
 
@@ -146,6 +147,19 @@ pub mod acs {
     /// Source Validation, Translation Blocking, P2P Request Redirect, P2P
     /// Completion Redirect, Upstream Forwarding.
     pub const PORT: u32 = 0x1f;
+}
+
+/// The ATS Extended Capability: ATS Capability, and in its upper half ATS
+/// Control.
+pub mod ats {
+    pub const CAP: u16 = 0x04;
+    pub const LEN: u16 = 0x08;
+
+    pub const INVALIDATE_QUEUE_DEPTH: u32 = 0x1f;
+    pub const PAGE_ALIGNED_REQUEST: u32 = 1 << 5;
+    /// Smallest Translation Unit, in ATS Control.
+    pub const STU: u32 = 0x1f << 16;
+    pub const ENABLE: u32 = 1 << 31;
 }
 
 /// The SR-IOV Extended Capability.

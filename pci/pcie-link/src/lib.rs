@@ -6,6 +6,7 @@
 //! wire as for a TLP. A device answers `Reset` with `Reset` once out of
 //! reset.
 
+pub mod ats;
 mod downstream_port;
 mod host;
 pub mod tlp;
