@@ -159,3 +159,34 @@ fn only_ram_reaches_the_device() {
     assert!(mem.read_obj::<u8>(GuestAddress(0)).is_err());
     assert!(mem.read_obj::<u8>(GuestAddress(0x2000)).is_err());
 }
+
+#[test]
+fn an_update_changes_only_what_differs_in_its_range() {
+    let (mem, rec) = setup();
+    let r = mem.iommu();
+    let rw = Permissions::ReadWrite;
+    r.set([map(0, 0x1000, 0, rw), map(0x1000, 0x2000, 0x1000, rw), map(0x4000, 0x1000, 0x4000, rw)]);
+    rec.take();
+    r.update(
+        &(0x2000..0x5000),
+        [map(0x2000, 0x1000, 0x2000, rw), map(0x4000, 0x1000, 0x4000, rw)],
+    );
+    assert_eq!(
+        rec.take(),
+        [
+            Op::Unmap {
+                iova: 0x1000,
+                len: 0x2000
+            },
+            Op::Map {
+                iova: 0x2000,
+                len: 0x1000,
+                offset: 0x2000,
+                perm: rw
+            },
+        ],
+        "the mapping that overlaps the range's start is replaced, the same one kept"
+    );
+    assert!(mem.read_obj::<u8>(GuestAddress(0)).is_ok(), "outside the range");
+    assert!(mem.read_obj::<u8>(GuestAddress(0x1000)).is_err());
+}

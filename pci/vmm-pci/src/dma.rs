@@ -81,16 +81,30 @@ impl Requester {
 
     /// Replaces every mapping with `mappings`.
     pub fn set<I: IntoIterator<Item = Mapping>>(&self, mappings: I) {
-        let mappings: Vec<Mapping> = mappings.into_iter().collect();
+        self.update(&(0..u64::MAX), mappings);
+    }
+
+    /// Replaces the mappings that overlap `range` with `mappings`, which
+    /// lie within it; a mapping in both stays as it is.
+    pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
+        let now: BTreeMap<u64, Mapping> = mappings.into_iter().map(|m| (m.iova, m)).collect();
         let mut s = self.state.lock().unwrap();
-        if s.mappings.values().eq(&mappings) {
-            return;
+        let before = (s.mappings.range(..range.start).next_back())
+            .filter(|(_, m)| m.iova + m.len > range.start);
+        let stale: Vec<u64> = (before.into_iter())
+            .chain(s.mappings.range(range.clone()))
+            .filter(|&(iova, m)| now.get(iova) != Some(m))
+            .map(|(&iova, _)| iova)
+            .collect();
+        for iova in stale {
+            if let Some(m) = s.mappings.remove(&iova) {
+                self.remove(&mut s, &m);
+            }
         }
-        for m in std::mem::take(&mut s.mappings).into_values() {
-            self.remove(&mut s, &m);
-        }
-        for m in mappings {
-            self.add(&mut s, m);
+        for m in now.into_values() {
+            if !s.mappings.contains_key(&m.iova) {
+                self.add(&mut s, m);
+            }
         }
     }
 

@@ -11,12 +11,11 @@ use log::warn;
 use pci_irq::Irq;
 use pci_spec::Bdf;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use tables::{Context, Page};
+use tables::Context;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-use vmm_pci::dma::{Mapping, Requester};
+use vmm_pci::dma::Requester;
 
 /// The size of the registers.
 pub const SIZE: u64 = 0x1000;
@@ -84,72 +83,68 @@ const QUEUE_TAIL: u64 = 0x7fff0;
 /// CCMD and IOTLB: invalidate, and the granularity asked and done.
 const ICC: u64 = 1 << 63;
 const IVT: u64 = 1 << 63;
+/// Every IOVA.
+const ALL: Range<u64> = 0..u64::MAX;
 
-/// An event interrupt: the control register's Interrupt Mask and
-/// Interrupt Pending, and the message.
-#[derive(Debug)]
+/// FECTL's and IECTL's Interrupt Mask and Interrupt Pending.
+const IM: u32 = 1 << 31;
+const IP: u32 = 1 << 30;
+
+/// An event interrupt, masked from reset.
+#[derive(Debug, Default)]
 struct Event {
-    control: u32,
+    unmasked: bool,
+    pending: bool,
     data: u32,
     addr: u64,
 }
 
-const IM: u32 = 1 << 31;
-const IP: u32 = 1 << 30;
-
-impl Default for Event {
-    fn default() -> Self {
-        Self {
-            control: IM,
-            data: 0,
-            addr: 0,
-        }
-    }
-}
-
 impl Event {
-    fn raise(&mut self, irq: &Irq) {
-        if self.control & IM == 0 {
-            irq.msi(self.addr, self.data);
-        } else {
-            self.control |= IP;
-        }
+    const fn control(&self) -> u32 {
+        let masked = if self.unmasked { 0 } else { IM };
+        let pending = if self.pending { IP } else { 0 };
+        masked | pending
     }
 
     fn set_control(&mut self, value: u32, irq: &Irq) {
-        self.control = self.control & IP | value & IM;
-        if self.control == IP {
-            self.control = 0;
+        self.unmasked = value & IM == 0;
+        if self.unmasked && self.pending {
+            self.pending = false;
             irq.msi(self.addr, self.data);
+        }
+    }
+
+    fn raise(&mut self, irq: &Irq) {
+        if self.unmasked {
+            irq.msi(self.addr, self.data);
+        } else {
+            self.pending = true;
         }
     }
 }
 
-/// What an invalidation reaches.
+/// The contexts an invalidation reaches.
 #[derive(Clone, Copy, Debug)]
-enum Scope {
+enum Contexts {
     All,
     Domain(u16),
     /// The functions whose Requester IDs match `sid` outside `mask`.
-    Functions {
-        sid: u16,
-        mask: u16,
-    },
-    /// The IOVAs `range` in a domain.
-    Pages {
-        domain: u16,
-        range: (u64, u64),
-    },
+    Functions { sid: u16, mask: u16 },
 }
 
-/// A function the unit translates.
+/// The translations an IOTLB invalidation reaches.
+#[derive(Clone, Debug)]
+enum Translations {
+    All,
+    Domain(u16),
+    Pages { domain: u16, range: Range<u64> },
+}
+
+/// A function the unit translates, and its context when last read.
 #[derive(Debug)]
 struct Function {
     requester: Arc<Requester>,
-    /// The context last read, none before the first.
-    context: Option<Context>,
-    /// What `requester` maps, by IOVA, while translated.
-    pages: BTreeMap<u64, Page>,
+    context: Context,
 }
 
 /// A DMA remapping hardware unit; the registers are `SIZE` bytes.
@@ -210,13 +205,10 @@ impl RemappingUnit {
         s.functions
             .retain(|sid, f| now.get(sid).is_some_and(|r| Arc::ptr_eq(r, &f.requester)));
         for (sid, requester) in now {
-            if let Entry::Vacant(e) = s.functions.entry(sid) {
-                e.insert(Function {
-                    requester,
-                    context: None,
-                    pages: BTreeMap::new(),
-                });
-                s.reload(sid);
+            if !s.functions.contains_key(&sid) {
+                let context = s.context(sid);
+                s.functions.insert(sid, Function { requester, context });
+                s.follow(sid);
             }
         }
     }
@@ -261,13 +253,13 @@ impl State {
             RTADDR => self.root_table,
             CCMD => self.context_command,
             FSTS => pair(0, self.fault_status),
-            FECTL => pair(self.fault_event.control, self.fault_event.data),
+            FECTL => pair(self.fault_event.control(), self.fault_event.data),
             FEADDR => self.fault_event.addr,
             IQH => self.queue_head,
             IQT => self.queue_tail,
             IQA => self.queue_address,
             ICS => pair(0, self.completion_status),
-            IECTL => pair(self.completion_event.control, self.completion_event.data),
+            IECTL => pair(self.completion_event.control(), self.completion_event.data),
             IEADDR => self.completion_event.addr,
             IVA => self.invalidate_address,
             IOTLB => self.iotlb_command,
@@ -285,10 +277,9 @@ impl State {
             GCMD if low => self.command(lo),
             RTADDR => self.root_table = merge(self.root_table),
             CCMD => {
-                let command = merge(self.context_command);
-                self.context_command = command;
-                if command & ICC != 0 {
-                    self.invalidate_contexts(command);
+                self.context_command = merge(self.context_command);
+                if self.context_command & ICC != 0 {
+                    self.context_command_done();
                 }
             }
             FSTS if high => {
@@ -321,10 +312,9 @@ impl State {
             IEADDR => self.completion_event.addr = merge(self.completion_event.addr),
             IVA => self.invalidate_address = merge(self.invalidate_address),
             IOTLB => {
-                let command = merge(self.iotlb_command);
-                self.iotlb_command = command;
-                if command & IVT != 0 {
-                    self.invalidate_iotlb(command);
+                self.iotlb_command = merge(self.iotlb_command);
+                if self.iotlb_command & IVT != 0 {
+                    self.iotlb_command_done();
                 }
             }
             _ => {}
@@ -349,7 +339,7 @@ impl State {
         }
         self.status = self.status & !(TE | QIE | CFI) | command & (TE | QIE | CFI);
         if (was ^ self.status) & TE != 0 {
-            self.invalidate(Scope::All, true);
+            self.invalidate_contexts(Contexts::All);
         }
     }
 
@@ -364,84 +354,81 @@ impl State {
         }
     }
 
-    /// Reads the context of `sid` again, and its tables if it has any.
-    fn reload(&mut self, sid: u16) {
-        let context = self.context(sid);
-        let Some(f) = self.functions.get_mut(&sid) else {
-            return;
-        };
-        if f.context == Some(context) {
-            if let Context::Translated { table, levels, .. } = context {
-                update(&self.ram, f, table, levels, &(0..tables::span(levels)));
-            }
-            return;
-        }
-        f.context = Some(context);
-        f.pages.clear();
-        match context {
+    /// Has `sid` reach what its cached context does.
+    fn follow(&self, sid: u16) {
+        let f = &self.functions[&sid];
+        match f.context {
             Context::Off | Context::PassThrough { .. } => f.requester.bypass(),
             Context::Blocked => f.requester.set([]),
             Context::Translated { table, levels, .. } => {
-                f.pages = tables::pages(&self.ram, table, levels, &(0..tables::span(levels)));
-                f.requester.set(f.pages.iter().map(|(&iova, p)| mapping(iova, p)));
+                f.requester
+                    .set(tables::mappings(&self.ram, table, levels, &ALL));
             }
         }
     }
 
-    /// Has the functions `scope` reaches follow their tables again: their
-    /// contexts too, if `contexts`.
-    fn invalidate(&mut self, scope: Scope, contexts: bool) {
+    /// Reads the contexts `scope` reaches again, and their tables.
+    fn invalidate_contexts(&mut self, scope: Contexts) {
         let sids: Vec<u16> = self.functions.keys().copied().collect();
         for sid in sids {
-            let cached = self.functions[&sid].context;
+            let now = self.context(sid);
+            let f = self.functions.get_mut(&sid).expect("listed");
             let reached = match scope {
-                Scope::All => true,
-                Scope::Domain(d) | Scope::Pages { domain: d, .. } => {
-                    cached.and_then(Context::domain) == Some(d)
-                        || (contexts && self.context(sid).domain() == Some(d))
-                }
-                Scope::Functions { sid: s, mask } => sid & !mask == s & !mask,
+                Contexts::All => true,
+                Contexts::Domain(d) => [f.context, now].iter().any(|c| c.domain() == Some(d)),
+                Contexts::Functions { sid: s, mask } => sid & !mask == s & !mask,
             };
-            if !reached {
-                continue;
-            }
-            if contexts {
-                self.reload(sid);
-            } else if let Some(Context::Translated { table, levels, .. }) = cached {
-                let range = match scope {
-                    Scope::Pages { range, .. } => range.0..range.1,
-                    Scope::All | Scope::Domain(_) | Scope::Functions { .. } => {
-                        0..tables::span(levels)
-                    }
-                };
-                let f = self.functions.get_mut(&sid).expect("listed");
-                update(&self.ram, f, table, levels, &range);
+            if reached {
+                f.context = now;
+                self.follow(sid);
             }
         }
     }
 
-    /// A context-cache invalidation by CCMD.
-    fn invalidate_contexts(&mut self, command: u64) {
+    /// Reads the tables again where `scope` reaches.
+    fn invalidate_iotlb(&self, scope: &Translations) {
+        for f in self.functions.values() {
+            let Context::Translated {
+                domain,
+                table,
+                levels,
+            } = f.context
+            else {
+                continue;
+            };
+            let range = match scope {
+                Translations::All => ALL,
+                Translations::Domain(d) if *d == domain => ALL,
+                Translations::Pages { domain: d, range } if *d == domain => range.clone(),
+                Translations::Domain(_) | Translations::Pages { .. } => continue,
+            };
+            let mappings = tables::mappings(&self.ram, table, levels, &range);
+            f.requester.update(&range, mappings);
+        }
+    }
+
+    /// Carries out the context-cache invalidation CCMD asks for.
+    fn context_command_done(&mut self) {
+        let command = self.context_command;
         let granularity = (command >> 61) & 3;
-        let scope = match granularity {
-            2 => Scope::Domain(command as u16),
-            3 => function_scope(command >> 16),
-            _ => Scope::All,
-        };
-        self.invalidate(scope, true);
+        self.invalidate_contexts(match granularity {
+            2 => Contexts::Domain(command as u16),
+            3 => functions(command >> 16),
+            _ => Contexts::All,
+        });
         self.context_command = command & !(ICC | 3 << 59) | granularity.max(1) << 59;
     }
 
-    /// An IOTLB invalidation by the IOTLB register.
-    fn invalidate_iotlb(&mut self, command: u64) {
+    /// Carries out the IOTLB invalidation the IOTLB register asks for.
+    fn iotlb_command_done(&mut self) {
+        let command = self.iotlb_command;
         let granularity = (command >> 60) & 3;
         let domain = (command >> 32) as u16;
-        let scope = match granularity {
-            2 => Scope::Domain(domain),
-            3 => page_scope(domain, self.invalidate_address),
-            _ => Scope::All,
-        };
-        self.invalidate(scope, false);
+        self.invalidate_iotlb(&match granularity {
+            2 => Translations::Domain(domain),
+            3 => pages(domain, self.invalidate_address),
+            _ => Translations::All,
+        });
         self.iotlb_command = command & !(IVT | 3 << 57) | granularity.max(1) << 57;
     }
 
@@ -473,13 +460,13 @@ impl State {
         let domain = (lo >> 16) as u16;
         match (lo & 0xf, granularity) {
             // Context-cache.
-            (1, 1) => self.invalidate(Scope::All, true),
-            (1, 2) => self.invalidate(Scope::Domain(domain), true),
-            (1, 3) => self.invalidate(function_scope(lo >> 32), true),
+            (1, 1) => self.invalidate_contexts(Contexts::All),
+            (1, 2) => self.invalidate_contexts(Contexts::Domain(domain)),
+            (1, 3) => self.invalidate_contexts(functions(lo >> 32)),
             // IOTLB.
-            (2, 1) => self.invalidate(Scope::All, false),
-            (2, 2) => self.invalidate(Scope::Domain(domain), false),
-            (2, 3) if hi & 0x3f <= MAMV => self.invalidate(page_scope(domain, hi), false),
+            (2, 1) => self.invalidate_iotlb(&Translations::All),
+            (2, 2) => self.invalidate_iotlb(&Translations::Domain(domain)),
+            (2, 3) if hi & 0x3f <= MAMV => self.invalidate_iotlb(&pages(domain, hi)),
             // Device-TLB and interrupt entry cache: there are none.
             (3 | 4, _) => {}
             // Invalidation wait.
@@ -506,8 +493,8 @@ impl State {
 
 /// The functions a Source ID and Function Mask, as a context-cache
 /// invalidation gives them in bits 15:0 and 17:16, reach.
-const fn function_scope(bits: u64) -> Scope {
-    Scope::Functions {
+const fn functions(bits: u64) -> Contexts {
+    Contexts::Functions {
         sid: bits as u16,
         mask: [0, 0b100, 0b110, 0b111][(bits >> 16) as usize & 3],
     }
@@ -515,44 +502,12 @@ const fn function_scope(bits: u64) -> Scope {
 
 /// The pages a page-selective invalidation of `domain` reaches: `bits`
 /// has the address in 63:12, and the address mask in 5:0.
-const fn page_scope(domain: u16, bits: u64) -> Scope {
+const fn pages(domain: u16, bits: u64) -> Translations {
     let len = 4096 << (bits & 0x3f);
     let start = bits & !0xfff & !(len - 1);
-    Scope::Pages {
+    Translations::Pages {
         domain,
-        range: (start, start + len),
-    }
-}
-
-const fn mapping(iova: u64, p: &Page) -> Mapping {
-    Mapping {
-        iova,
-        len: p.len,
-        gpa: p.gpa,
-        perm: p.perm,
-    }
-}
-
-/// Has `f` follow its tables over `range`: unmaps what changed, then maps
-/// what is new.
-fn update(ram: &GuestMemoryMmap, f: &mut Function, table: u64, levels: u32, range: &Range<u64>) {
-    let now = tables::pages(ram, table, levels, range);
-    let largest = 1 << 30;
-    let was: Vec<u64> = (f.pages.range(range.start.saturating_sub(largest)..range.end))
-        .filter(|&(iova, p)| iova + p.len > range.start)
-        .map(|(&iova, _)| iova)
-        .collect();
-    for iova in was {
-        if now.get(&iova) != f.pages.get(&iova) {
-            f.pages.remove(&iova);
-            f.requester.unmap(iova);
-        }
-    }
-    for (iova, p) in now {
-        if !f.pages.contains_key(&iova) {
-            f.requester.map(mapping(iova, &p));
-            f.pages.insert(iova, p);
-        }
+        range: start..start + len,
     }
 }
 

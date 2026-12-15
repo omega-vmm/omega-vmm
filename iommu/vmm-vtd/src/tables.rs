@@ -1,8 +1,8 @@
 //! The root, context and second-level page tables in guest memory.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
+use vmm_pci::dma::Mapping;
 
 const PRESENT: u64 = 1;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -36,14 +36,6 @@ impl Context {
             Self::PassThrough { domain } | Self::Translated { domain, .. } => Some(domain),
         }
     }
-}
-
-/// A leaf of the second-level tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Page {
-    pub gpa: u64,
-    pub len: u64,
-    pub perm: Permissions,
 }
 
 fn read(ram: &GuestMemoryMmap, at: u64) -> Option<u64> {
@@ -81,20 +73,16 @@ pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
     }
 }
 
-/// The span of the tables of `levels` levels.
-pub(crate) const fn span(levels: u32) -> u64 {
-    1 << (12 + 9 * levels)
-}
-
-/// The leaves of the tables at `table`, of `levels` levels, that map any
-/// of `range`, by IOVA, each with the permissions of every entry above it.
-pub(crate) fn pages(
+/// What the tables at `table`, of `levels` levels, map in `range`: a
+/// mapping for each page that overlaps it, with the permissions of every
+/// entry on the way, in IOVA order.
+pub(crate) fn mappings(
     ram: &GuestMemoryMmap,
     table: u64,
     levels: u32,
     range: &Range<u64>,
-) -> BTreeMap<u64, Page> {
-    let mut out = BTreeMap::new();
+) -> Vec<Mapping> {
+    let mut out = Vec::new();
     walk(ram, table, levels, 0, range, Permissions::ReadWrite, &mut out);
     out
 }
@@ -106,10 +94,10 @@ fn walk(
     base: u64,
     range: &Range<u64>,
     perm: Permissions,
-    out: &mut BTreeMap<u64, Page>,
+    out: &mut Vec<Mapping>,
 ) {
     let shift = 12 + 9 * (level - 1);
-    let end = base + span(level);
+    let end = base + (512 << shift);
     if range.end <= base || range.start >= end {
         return;
     }
@@ -131,7 +119,12 @@ fn walk(
             (1, _) | (2 | 3, true) => {
                 let len = 1 << shift;
                 let gpa = e & ADDR & !(len - 1);
-                out.insert(iova, Page { gpa, len, perm });
+                out.push(Mapping {
+                    iova,
+                    len,
+                    gpa,
+                    perm,
+                });
             }
             (_, true) => {}
             (_, false) => walk(ram, e & ADDR, level - 1, iova, range, perm, out),
