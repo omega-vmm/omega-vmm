@@ -42,8 +42,7 @@ enum Test {
     /// and TLP links on Unix sockets and TCP.
     Fabric,
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
-    /// and build/nvidia.cpio, behind an IOMMU: the VMM's own, then served by
-    /// omega-vfio over vfio-user, then on a TLP link.
+    /// and build/nvidia.cpio, behind an IOMMU.
     Vfio { device: String },
     /// 2 sockets of 2 dies of 2 cores of 2 threads, a NUMA node per
     /// socket, and the VMM's virtio-blk on node 1's host bridge, behind an
@@ -185,52 +184,20 @@ fn vfio(device: &str) -> Result<u8> {
     );
     let nvidia = Path::new(TOP).join("build/nvidia.cpio");
     let nvidia = nvidia.to_str().context("a UTF-8 path")?;
-    for name in ["vfio", "vfio-user", "vfio-tlp"] {
-        let mut run = Run::new(name)?;
-        let sock = run.socket("device")?;
-        let server = ["--device", device].map(String::from);
-        let attach = match name {
-            "vfio" => format!("--vfio=device={device},bus=rp0"),
-            "vfio-user" => {
-                run.server(
-                    &release("omega-vfio"),
-                    "omega-vfio",
-                    "--vfio-user",
-                    &sock,
-                    &server,
-                )?;
-                format!("--vfio-user=socket={sock},bus=rp0")
-            }
-            _ => {
-                let addr = format!("unix:{sock}");
-                run.server(
-                    &release("omega-vfio"),
-                    "omega-vfio",
-                    "--tlp",
-                    &addr,
-                    &server,
-                )?;
-                format!("--tlp=addr={addr},bus=rp0")
-            }
-        };
-        let mut vm = run.boot(
-            &test,
-            &[
-                "--initramfs",
-                nvidia,
-                "--memory",
-                "4G",
-                "--root-port",
-                "id=rp0,iommu=on",
-                &attach,
-            ],
-        )?;
-        let status = vm.wait()?;
-        if status != 0 {
-            return Ok(status);
-        }
-    }
-    Ok(0)
+    let run = Run::new("vfio")?;
+    let mut vm = run.boot(
+        &test,
+        &[
+            "--initramfs",
+            nvidia,
+            "--memory",
+            "4G",
+            "--root-port",
+            "id=rp0,iommu=on",
+            &format!("--vfio=device={device},bus=rp0"),
+        ],
+    )?;
+    vm.wait()
 }
 
 fn topology() -> Result<u8> {

@@ -19,20 +19,9 @@ use vm_memory::{
 /// Guest memory at the addresses one function's DMA uses.
 pub type Memory = IommuMemory<GuestMemoryMmap, Requester>;
 
-/// For a device the VMM implements, which does its DMA itself.
+/// For a device whose DMA the VMM does.
 pub fn memory(ram: &GuestMemoryMmap) -> Memory {
     IommuMemory::new(ram.clone(), Requester::new(ram.clone(), None), true, ())
-}
-
-/// For a device whose DMA the VMM does, and which also reaches each mapping
-/// `mapper` hears of directly.
-pub fn mapped_memory(ram: &GuestMemoryMmap, mapper: Box<dyn Mapper>) -> Memory {
-    IommuMemory::new(
-        ram.clone(),
-        Requester::new(ram.clone(), Some(mapper)),
-        true,
-        (),
-    )
 }
 
 /// Device addresses `iova..iova + len` at guest physical `gpa`.

@@ -8,7 +8,6 @@ publish.workspace = true
 log.workspace = true
 pci-spec.workspace = true
 serde.workspace = true
-vmm-sys-util.workspace = true
 
 [lints]
 workspace = true

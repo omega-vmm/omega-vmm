@@ -1,5 +1,5 @@
 use crate::tlp::{self, Completion, Request};
-use crate::{Addr, Host, Map, Message, ROOT, Stream, Unmap};
+use crate::{Addr, Host, Message, ROOT, Stream};
 use log::{debug, warn};
 use std::collections::BTreeMap;
 use std::io;
@@ -37,7 +37,6 @@ struct State {
     next_tag: u8,
     completions: BTreeMap<u8, Completion>,
     resets: u64,
-    unmapped: Vec<Unmap>,
     closed: bool,
 }
 
@@ -114,33 +113,6 @@ impl DownstreamPort {
         self.wait(|s| (s.resets != before).then_some(()))
     }
 
-    /// Whether the link can carry `Map`s: it is a Unix socket.
-    pub fn shares_memory(&self) -> bool {
-        matches!(*self.tx.lock().unwrap(), Stream::Unix(_))
-    }
-
-    pub fn map(&self, m: Map) -> io::Result<()> {
-        debug!(
-            "-> map {:#x}+{:#x} for function {}",
-            m.iova, m.len, m.function
-        );
-        self.send(&Message::Map(m))
-    }
-
-    /// Returns once the device has `u` out of its reach.
-    pub fn unmap(&self, u: Unmap) -> io::Result<()> {
-        debug!(
-            "-> unmap {:#x}+{:#x} for function {}",
-            u.iova, u.len, u.function
-        );
-        self.send(&Message::Unmap(u))?;
-        self.wait(|s| {
-            let i = s.unmapped.iter().position(|&done| done == u)?;
-            s.unmapped.swap_remove(i);
-            Some(())
-        })
-    }
-
     fn wait<T>(&self, mut done: impl FnMut(&mut State) -> Option<T>) -> io::Result<T> {
         let deadline = Instant::now() + TIMEOUT;
         let mut s = self.state();
@@ -176,14 +148,6 @@ fn serve<H: Host>(mut rx: Stream, mut tx: Stream, shared: &Shared, mut host: H) 
             Ok(Some(Message::Tlp(tlp))) => tlp,
             Ok(Some(Message::Reset)) => {
                 shared.update(|s| s.resets += 1);
-                continue;
-            }
-            Ok(Some(Message::Unmap(u))) => {
-                shared.update(|s| s.unmapped.push(u));
-                continue;
-            }
-            Ok(Some(Message::Map(_))) => {
-                warn!("link: a device sent Map");
                 continue;
             }
             Ok(None) => break,

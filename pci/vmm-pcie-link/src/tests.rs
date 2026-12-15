@@ -31,39 +31,23 @@ const fn cfg_value(reg: u16) -> u32 {
     }
 }
 
-/// What memory the root gave a function, or took from it.
-#[derive(Debug, PartialEq, Eq)]
-enum Shared {
-    Map(u8, u64, u64),
-    Unmap(u8, u64, u64),
-}
-
 /// A device that completes each non-posted request, a read with `DATA` or
-/// what `cfg_value` gives, and passes on every request it gets, and every
-/// `Map` and `Unmap`.
-fn device() -> (Addr, Receiver<Request>, Receiver<Shared>) {
+/// what `cfg_value` gives, and passes on every request it gets.
+fn device() -> (Addr, Receiver<Request>) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let sock = std::env::temp_dir().join(format!("vmm-tlp-{}-{n}.sock", std::process::id()));
     let addr = Addr::Unix(sock.clone());
     let listener = addr.listen().unwrap();
     let (tx, rx) = mpsc::channel();
-    let (shared, rx_shared) = mpsc::channel();
     std::thread::spawn(move || {
         let mut link = listener.accept().unwrap();
         drop(std::fs::remove_file(&sock));
         while let Ok(Some(m)) = Message::read(&mut link) {
             let tlp = match m {
                 Message::Tlp(tlp) => tlp,
-                Message::Map(m) => {
-                    drop(shared.send(Shared::Map(m.function, m.iova, m.len)));
-                    continue;
-                }
-                m @ (Message::Reset | Message::Unmap(_)) => {
-                    if let Message::Unmap(u) = &m {
-                        drop(shared.send(Shared::Unmap(u.function, u.iova, u.len)));
-                    }
-                    m.write(&mut link).unwrap();
+                Message::Reset => {
+                    Message::Reset.write(&mut link).unwrap();
                     continue;
                 }
             };
@@ -100,7 +84,7 @@ fn device() -> (Addr, Receiver<Request>, Receiver<Shared>) {
             tx.send(req).unwrap();
         }
     });
-    (addr, rx, rx_shared)
+    (addr, rx)
 }
 
 fn ram() -> GuestMemoryMmap {
@@ -108,7 +92,7 @@ fn ram() -> GuestMemoryMmap {
 }
 
 fn connect(ram: &GuestMemoryMmap) -> (TlpDevice, Receiver<Request>, vmm_pci::Msis) {
-    let (addr, sent, _) = device();
+    let (addr, sent) = device();
     let (irq, msis) = recording_irq();
     let d = TlpDevice::connect(Tlp { addr }, irq, ram, MSI).unwrap();
     (d, sent, msis)
@@ -215,21 +199,4 @@ fn enabled_vfs_are_requesters_of_their_own() {
     assert!(!Arc::ptr_eq(&out[1].1, &out[2].1), "VFs translate apart");
     d.reset();
     assert_eq!(functions(&d), [0], "reset disables the VFs");
-}
-
-#[test]
-fn guest_memory_goes_down_a_unix_link() {
-    let ram = dma::ram(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    let (addr, _sent, shares) = device();
-    let (irq, _) = recording_irq();
-    let d = TlpDevice::connect(Tlp { addr }, irq, &ram, MSI).unwrap();
-    assert_eq!(
-        shares.recv().unwrap(),
-        Shared::Map(0, 0, 0x1_0000),
-        "all of RAM"
-    );
-    let mut out = Vec::new();
-    d.requesters(EP, &mut out);
-    out[0].1.set([]);
-    assert_eq!(shares.recv().unwrap(), Shared::Unmap(0, 0, 0x1_0000));
 }

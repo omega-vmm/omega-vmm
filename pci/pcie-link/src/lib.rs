@@ -5,11 +5,6 @@
 //! it in 23:0, then those DWs; every DW is big-endian, byte 0 first on the
 //! wire as for a TLP. A device answers `Reset` with `Reset` once out of
 //! reset.
-//!
-//! Over a Unix socket the root also sends `Map` and `Unmap`: memory that a
-//! function may reach directly instead of by TLPs, as a real device behind
-//! an IOMMU does. A device whose DMA is TLPs ignores `Map`; every device
-//! answers `Unmap` with `Unmap` once the memory is out of its reach.
 
 mod downstream_port;
 mod host;
@@ -21,70 +16,36 @@ pub use host::{Host, serve};
 use pci_spec::Bdf;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 /// The root complex's Requester and Completer ID.
 pub const ROOT: Bdf = Bdf::new(0, 0, 0);
 
 const TLP: u32 = 0;
 const RESET: u32 = 1;
-const MAP: u32 = 2;
-const UNMAP: u32 = 3;
 /// More than any TLP: 4 header DWs, 1024 of data and a prefix or two.
 const MAX_DWS: usize = 1100;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Tlp(Vec<u32>),
     Reset,
-    Map(Map),
-    Unmap(Unmap),
-}
-
-/// `len` bytes of `memory` from `offset`, at `iova` in what `function`
-/// reaches by DMA.
-#[derive(Debug)]
-pub struct Map {
-    pub function: u8,
-    pub iova: u64,
-    pub len: u64,
-    pub read: bool,
-    pub write: bool,
-    pub memory: File,
-    pub offset: u64,
-}
-
-/// `iova..iova + len`, which covers whole `Map`s, out of `function`'s reach.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unmap {
-    pub function: u8,
-    pub iova: u64,
-    pub len: u64,
-}
-
-const fn split(v: u64) -> [u32; 2] {
-    [(v >> 32) as u32, v as u32]
-}
-
-fn join(hi: u32, lo: u32) -> u64 {
-    u64::from(hi) << 32 | u64::from(lo)
 }
 
 impl Message {
     /// None if the far end closed the link between messages.
     pub fn read(s: &mut Stream) -> io::Result<Option<Self>> {
         let mut header = [0; 4];
-        let Some(fd) = s.read_with_fd(&mut header)? else {
+        let n = s.read(&mut header)?;
+        if n == 0 {
             return Ok(None);
-        };
+        }
+        s.read_exact(&mut header[n..])?;
         let header = u32::from_be_bytes(header);
         let len = (header & 0xff_ffff) as usize;
         if len > MAX_DWS {
@@ -100,59 +61,20 @@ impl Message {
         Ok(Some(match (header >> 24, dws.as_slice()) {
             (TLP, [_, ..]) => Self::Tlp(dws),
             (RESET, []) => Self::Reset,
-            (MAP, &[flags, iova_hi, iova_lo, len_hi, len_lo, off_hi, off_lo]) => Self::Map(Map {
-                function: flags as u8,
-                iova: join(iova_hi, iova_lo),
-                len: join(len_hi, len_lo),
-                read: flags & 1 << 8 != 0,
-                write: flags & 1 << 9 != 0,
-                memory: fd.ok_or_else(|| io::Error::other("Map without memory"))?,
-                offset: join(off_hi, off_lo),
-            }),
-            (UNMAP, &[function, iova_hi, iova_lo, len_hi, len_lo]) => Self::Unmap(Unmap {
-                function: function as u8,
-                iova: join(iova_hi, iova_lo),
-                len: join(len_hi, len_lo),
-            }),
             _ => return Err(bad()),
         }))
     }
 
     /// In one write, so that writers sharing a stream do not interleave.
     pub fn write(&self, s: &mut Stream) -> io::Result<()> {
-        let (kind, dws) = match self {
-            Self::Tlp(dws) => (TLP, dws.clone()),
-            Self::Reset => (RESET, Vec::new()),
-            Self::Map(m) => {
-                let flags =
-                    u32::from(m.function) | u32::from(m.read) << 8 | u32::from(m.write) << 9;
-                let mut dws = vec![flags];
-                dws.extend([m.iova, m.len, m.offset].into_iter().flat_map(split));
-                (MAP, dws)
-            }
-            Self::Unmap(u) => {
-                let mut dws = vec![u32::from(u.function)];
-                dws.extend([u.iova, u.len].into_iter().flat_map(split));
-                (UNMAP, dws)
-            }
+        let (kind, dws): (u32, &[u32]) = match self {
+            Self::Tlp(dws) => (TLP, dws),
+            Self::Reset => (RESET, &[]),
         };
         let mut bytes = Vec::with_capacity(4 + 4 * dws.len());
         bytes.extend((kind << 24 | dws.len() as u32).to_be_bytes());
         bytes.extend(dws.iter().flat_map(|d| d.to_be_bytes()));
-        match (self, s) {
-            (Self::Map(m), Stream::Unix(s)) => {
-                let sent = s.send_with_fd(bytes.as_slice(), m.memory.as_raw_fd());
-                match sent.map_err(io::Error::from)? {
-                    n if n == bytes.len() => Ok(()),
-                    _ => Err(io::ErrorKind::WriteZero.into()),
-                }
-            }
-            (Self::Map(_), Stream::Tcp(_)) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "memory cannot be shared over TCP",
-            )),
-            (_, s) => s.write_all(&bytes),
-        }
+        s.write_all(&bytes)
     }
 }
 
@@ -290,23 +212,6 @@ impl Stream {
     }
 }
 
-impl Stream {
-    /// Fills `buf`, and returns the file sent with its first byte, if any;
-    /// None if the far end closed the stream first.
-    #[expect(clippy::option_option, reason = "closed, or a file or not")]
-    fn read_with_fd(&mut self, buf: &mut [u8]) -> io::Result<Option<Option<File>>> {
-        let (n, fd) = match self {
-            Self::Unix(s) => s.recv_with_fd(buf).map_err(io::Error::from)?,
-            Self::Tcp(s) => (s.read(buf)?, None),
-        };
-        if n == 0 {
-            return Ok(None);
-        }
-        self.read_exact(&mut buf[n..])?;
-        Ok(Some(fd))
-    }
-}
-
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -335,7 +240,6 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::FileExt;
 
     fn pair() -> (Stream, Stream) {
         let (a, b) = UnixStream::pair().unwrap();
@@ -348,93 +252,15 @@ mod tests {
         let tlp = vec![0x4000_0001, 0x0000_000f, 0xfee0_0000, 0x1234_5678];
         Message::Tlp(tlp.clone()).write(&mut tx).unwrap();
         Message::Reset.write(&mut tx).unwrap();
-        let unmap = Unmap {
-            function: 3,
-            iova: 0x1_0000_0000,
-            len: 0x2000,
-        };
-        Message::Unmap(unmap).write(&mut tx).unwrap();
         drop(tx);
-        assert!(matches!(Message::read(&mut rx).unwrap(), Some(Message::Tlp(t)) if t == tlp));
-        assert!(matches!(
-            Message::read(&mut rx).unwrap(),
-            Some(Message::Reset)
-        ));
-        assert!(matches!(Message::read(&mut rx).unwrap(), Some(Message::Unmap(u)) if u == unmap));
-        assert!(Message::read(&mut rx).unwrap().is_none());
-    }
-
-    #[test]
-    fn maps_carry_memory() {
-        let (mut tx, mut rx) = pair();
-        let memory = tempfile();
-        memory.write_all_at(b"shared", 0x10).unwrap();
-        let map = Map {
-            function: 1,
-            iova: 0xfff0_0000_0000,
-            len: 0x1000,
-            read: true,
-            write: false,
-            memory,
-            offset: 0x10,
-        };
-        Message::Map(map).write(&mut tx).unwrap();
-        Message::Reset.write(&mut tx).unwrap();
-        let Some(Message::Map(m)) = Message::read(&mut rx).unwrap() else {
-            panic!("not a Map");
-        };
-        assert_eq!(
-            (m.function, m.iova, m.len, m.read, m.write, m.offset),
-            (1, 0xfff0_0000_0000, 0x1000, true, false, 0x10)
-        );
-        let mut b = [0; 6];
-        m.memory.read_exact_at(&mut b, m.offset).unwrap();
-        assert_eq!(&b, b"shared");
-        assert!(matches!(
-            Message::read(&mut rx).unwrap(),
-            Some(Message::Reset)
-        ));
-    }
-
-    #[test]
-    fn maps_need_a_unix_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut tx = Stream::Tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
-        let map = Map {
-            function: 0,
-            iova: 0,
-            len: 0x1000,
-            read: true,
-            write: true,
-            memory: tempfile(),
-            offset: 0,
-        };
-        let e = Message::Map(map).write(&mut tx).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-    }
-
-    fn tempfile() -> File {
-        let path = std::env::temp_dir().join(format!("pcie-link-{}", std::process::id()));
-        let f = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
-        f
+        assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Tlp(tlp)));
+        assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Reset));
+        assert_eq!(Message::read(&mut rx).unwrap(), None);
     }
 
     #[test]
     fn rejects_bad_headers() {
-        for header in [
-            [0, 0, 0, 0],
-            [1, 0, 0, 1],
-            [2, 0, 0, 7],
-            [3, 0, 0, 0],
-            [4, 0, 0, 0],
-        ] {
+        for header in [[0, 0, 0, 0], [1, 0, 0, 1], [2, 0, 0, 0], [3, 0, 0, 5]] {
             let (mut tx, mut rx) = pair();
             tx.write_all(&header).unwrap();
             tx.write_all(&[0; 28]).unwrap();
