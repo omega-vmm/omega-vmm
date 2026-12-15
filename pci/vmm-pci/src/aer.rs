@@ -123,15 +123,8 @@ impl Aer {
         }
     }
 
-    /// Logs `error`, and unless masked or disabled, sends a message of
-    /// its severity. False if this port cannot detect it.
-    pub(super) fn detect(&mut self, cfg: &mut ConfigSpace, error: PortError) -> bool {
-        self.log(cfg, error, None)
-    }
-
-    /// Logs an ACS Violation by a request with `header`, as its Completer,
-    /// which sent a Completion with CA if `completed` (§6.12.5): if the
-    /// violation is non-fatal, then an Advisory Non-Fatal Error (§6.2.4.3).
+    /// An ACS Violation completed with CA, if non-fatal, is an Advisory
+    /// Non-Fatal Error (§6.2.4.3).
     pub(super) fn acs_violation(
         &mut self,
         cfg: &mut ConfigSpace,
@@ -140,7 +133,7 @@ impl Aer {
     ) {
         let fatal = cfg.u32(self.cap + aer::UNCOR_SEVERITY) & ACS_VIOLATION != 0;
         if fatal || !completed {
-            self.log(cfg, PortError::AcsViolation, Some(header));
+            self.detect(cfg, PortError::AcsViolation, Some(header));
             return;
         }
         let devctl = self.pcie + pcie::DEVCTL;
@@ -158,9 +151,14 @@ impl Aer {
         }
     }
 
-    /// Logs `error`, of the TLP with `header` if it logs one, as Figure 6-2
-    /// has it. False if this port cannot detect it.
-    fn log(&mut self, cfg: &mut ConfigSpace, error: PortError, header: Option<[u32; 4]>) -> bool {
+    /// Logs and signals `error` as Figure 6-2 has it. False if this port
+    /// cannot detect it.
+    pub(super) fn detect(
+        &mut self,
+        cfg: &mut ConfigSpace,
+        error: PortError,
+        header: Option<[u32; 4]>,
+    ) -> bool {
         let (correctable, bit) = status(error);
         let (status, mask, supported) = if correctable {
             (aer::COR_STATUS, aer::COR_MASK, CORRECTABLE)
@@ -204,15 +202,15 @@ impl Aer {
         true
     }
 
-    /// Sets `bit` in the status register at `status`; what it held before.
+    /// Returns the register's value before.
     fn set(&self, cfg: &mut ConfigSpace, status: u16, bit: u32) -> u32 {
         let logged = cfg.u32(self.cap + status);
         cfg.set_u32(self.cap + status, logged | bit);
         logged
     }
 
-    /// Points the First Error Pointer at the uncorrectable error `bit`, and
-    /// logs `header`, unless it points at one still logged in `logged`.
+    /// Points the First Error Pointer at `bit` and logs `header`, unless it
+    /// points at an error still `logged`.
     fn first_error(&self, cfg: &mut ConfigSpace, logged: u32, bit: u32, header: Option<[u32; 4]>) {
         let first = self.cap + aer::CAP_CTRL;
         if logged & 1 << (cfg.u32(first) & 0x1f) != 0 {

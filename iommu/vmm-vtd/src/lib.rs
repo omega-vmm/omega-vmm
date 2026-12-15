@@ -12,6 +12,7 @@ mod tables;
 use log::warn;
 use pci_irq::Irq;
 use pci_spec::Bdf;
+use pcie_link::ats;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -67,7 +68,6 @@ const CAPABILITY: u64 = 6
     | 1 << 55;
 /// Coherent page walks, queued invalidation, Device-TLBs and pass-through.
 const EXTENDED_CAPABILITY: u64 = 1 | 1 << 1 | 1 << 2 | 1 << 6 | (IVA / 16) << 8;
-/// The address width: a Device-TLB invalidation of more reaches no more.
 const ADDRESS_BITS: u32 = 48;
 
 /// GCMD bits, and the GSTS bits that report them.
@@ -507,24 +507,14 @@ impl State {
         true
     }
 
-    /// Has function `sid` drop what it caches where `bits` says: the
-    /// address in 63:12, and with S in bit 0 a larger range, as an
-    /// Invalidate Request has it.
+    /// `bits` is an Invalidate Request's address field, but with S in bit 0.
     fn invalidate_device_tlb(&self, sid: u16, bits: u64) {
         let Some(f) = self.functions.get(&sid) else {
             return;
         };
-        let page = bits >> 12;
-        let shift = if bits & 1 == 0 {
-            12
-        } else {
-            13 + page.trailing_ones()
-        };
-        let (addr, size) = if shift < ADDRESS_BITS {
-            let size = 1 << shift;
-            ((page << 12) & !(size - 1), size)
-        } else {
-            (0, 1 << ADDRESS_BITS)
+        let (addr, size) = match ats::decode_range(bits & !0xfff | (bits & 1) << 11) {
+            (_, size) if size == 0 || size > 1 << ADDRESS_BITS => (0, 1 << ADDRESS_BITS),
+            range => range,
         };
         let function = Bdf::from_id(sid);
         if let Err(e) = f.requester.invalidate_device_tlb(function, addr, size) {

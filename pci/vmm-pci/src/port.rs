@@ -28,13 +28,10 @@ pub struct Port {
     iommu: bool,
     /// A root port's NUMA node.
     numa: u8,
-    /// The ACS Extended Capability.
     acs: u16,
 }
 
 impl Port {
-    /// With ACS, which can keep the slot's functions from reaching their
-    /// peers but through the Root Complex.
     pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
         let mut bridge = Bridge::new(pci, kind, port, Some(slot));
         let msi = bridge.cfg.msi_cap();
@@ -142,10 +139,7 @@ impl Port {
         self.bridge.detect(error)
     }
 
-    /// Logs and signals an ACS Violation by a request from below with
-    /// `header`, which the port completed with CA if `completed`
-    /// (§6.12.5). The Root Complex's `route_errors` delivers the message
-    /// it sends.
+    /// The Root Complex's `route_errors` delivers the message it sends.
     pub fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
         info!("{}: ACS Violation", self.id);
         self.bridge.acs_violation(header, completed);

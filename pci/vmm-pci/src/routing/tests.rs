@@ -37,7 +37,7 @@ fn bridge(window: RangeInclusive<u64>, buses: RangeInclusive<u8>) -> Bridge {
     Bridge {
         windows: vec![window],
         buses: Some(buses),
-        master: true,
+        bus_master: true,
     }
 }
 
@@ -95,8 +95,8 @@ fn is_peer(d: &Destination, link: &Arc<DownstreamPort>) -> bool {
     matches!(d, Destination::Peer(l) if Arc::ptr_eq(l, link))
 }
 
-fn is(d: &Destination, status: CplStatus) -> bool {
-    matches!(d, Destination::Rejected(s) if *s == status)
+fn is_ur(d: &Destination) -> bool {
+    matches!(d, Destination::UnsupportedRequest)
 }
 
 fn to_rc(d: &Destination) -> bool {
@@ -143,9 +143,8 @@ fn the_ingress_port_blocks_acs_violations() {
 
 #[test]
 fn a_request_for_its_own_port_needs_upstream_forwarding() {
-    let ur = CplStatus::UnsupportedRequest;
     let (r, a, _) = switched(0);
-    assert!(is(&r.upstream(&a, A, A_BAR, false), ur));
+    assert!(is_ur(&r.upstream(&a, A, A_BAR, false)));
     let (r, a, _) = switched(acs::UPSTREAM_FORWARDING);
     assert!(to_rc(&r.upstream(&a, A, A_BAR, false)));
 }
@@ -160,8 +159,7 @@ fn what_no_port_below_the_switch_claims_is_unsupported() {
         panic!("a root port above a switch")
     };
     upstream.windows = vec![A_BAR..=0xcfff_ffff];
-    let ur = CplStatus::UnsupportedRequest;
-    assert!(is(&r.upstream(&a, A, 0xc800_0000, false), ur));
+    assert!(is_ur(&r.upstream(&a, A, 0xc800_0000, false)));
 }
 
 #[test]
@@ -170,9 +168,8 @@ fn bus_master_enable_gates_requests_from_below() {
     let Node::Port { bridge, .. } = &mut r.root_ports[0] else {
         panic!("a root port above a switch")
     };
-    bridge.master = false;
-    let ur = CplStatus::UnsupportedRequest;
-    assert!(is(&r.upstream(&a, A, RAM, false), ur));
+    bridge.bus_master = false;
+    assert!(is_ur(&r.upstream(&a, A, RAM, false)));
 }
 
 #[test]

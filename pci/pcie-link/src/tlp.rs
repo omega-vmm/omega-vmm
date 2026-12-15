@@ -46,15 +46,6 @@ pub enum Request {
 const FMT_4DW: u32 = 0b001;
 const FMT_DATA: u32 = 0b010;
 
-/// The header of `tlp`: 4 DWs if its Fmt says so, else 3.
-///
-/// # Panics
-///
-/// If `tlp` is shorter than its header.
-pub fn header(tlp: &[u32]) -> &[u32] {
-    let fmt = tlp[0] >> 29;
-    &tlp[..if fmt & FMT_4DW != 0 { 4 } else { 3 }]
-}
 const TYPE_MEM: u32 = 0b00000;
 const TYPE_CFG0: u32 = 0b00100;
 const TYPE_CPL: u32 = 0b01010;
@@ -67,6 +58,21 @@ const AT_TRANSLATION_REQUEST: u32 = 0b01;
 const AT_TRANSLATED: u32 = 0b10;
 /// No Write, in a Translation Request's address bit 0.
 const NW: u32 = 1;
+
+/// Read Completion Boundary of the Root Complex.
+const RCB: u64 = 64;
+
+/// The header of `tlp` as the AER Header Log holds it, zero-padded to 4 DWs.
+///
+/// # Panics
+///
+/// If `tlp` is shorter than its header.
+pub fn header(tlp: &[u32]) -> [u32; 4] {
+    let n = if tlp[0] >> 29 & FMT_4DW != 0 { 4 } else { 3 };
+    let mut header = [0; 4];
+    header[..n].copy_from_slice(&tlp[..n]);
+    header
+}
 
 /// Payload DWs carry byte 0 (lowest address) first, i.e. in bits 31:24.
 const fn payload(data: u32) -> u32 {
@@ -464,6 +470,42 @@ impl DeviceRequest {
 }
 
 impl DeviceRequest {
+    /// The Requester ID and address of a memory request, and whether the
+    /// address is translated.
+    pub const fn memory(&self) -> Option<(Bdf, u64, bool)> {
+        match *self {
+            Self::Read {
+                requester,
+                addr,
+                translated,
+                ..
+            }
+            | Self::Write {
+                requester,
+                addr,
+                translated,
+                ..
+            } => Some((requester, addr, translated)),
+            Self::Translate { .. } | Self::InvalidateCompletion { .. } => None,
+        }
+    }
+
+    /// A memory request, sent on untranslated at `at`.
+    #[must_use]
+    pub fn untranslated(&self, at: u64) -> Self {
+        let mut req = self.clone();
+        if let Self::Read {
+            addr, translated, ..
+        }
+        | Self::Write {
+            addr, translated, ..
+        } = &mut req
+        {
+            (*addr, *translated) = (at, false);
+        }
+        req
+    }
+
     /// The TLP, as the hierarchy routes it on to the completer; an Invalidate
     /// Completion goes to the Root Complex.
     pub fn encode(&self) -> Vec<u32> {
@@ -575,7 +617,6 @@ pub fn translation_completion(
     tag: u8,
     translation: Option<Translation>,
 ) -> Vec<u32> {
-    const RCB: u8 = 64;
     let mut cpl = Completion {
         completer,
         status: CplStatus::UnsupportedRequest,
@@ -590,7 +631,7 @@ pub fn translation_completion(
     };
     cpl.status = CplStatus::Success;
     cpl.byte_count = 8;
-    cpl.lower_addr = RCB - 8;
+    cpl.lower_addr = RCB as u8 - 8;
     let entry: Vec<u8> = t.entry().iter().flat_map(|d| d.to_be_bytes()).collect();
     cpl.encode_with(&entry)
 }
@@ -643,7 +684,6 @@ pub fn read_completions(
     addr: u64,
     data: &[u8],
 ) -> Vec<Vec<u32>> {
-    const RCB: u64 = 64;
     let mut out = Vec::new();
     let mut at = 0;
     while at < data.len() {

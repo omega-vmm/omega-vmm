@@ -1,14 +1,7 @@
-//! Endpoints at the far end of a PCI Express link. Configuration and
-//! memory requests go down it as a root port sends them, a TLP for each
-//! access but where it crosses a 4 KiB page; the device keeps its own BARs,
-//! MSI-X tables and SR-IOV capability, and its DMA and MSIs come back up
-//! it. Each function's DMA is translated by its Requester ID: the PF's, and
-//! those of the VFs the PF has enabled. A function the IOMMU lets use
-//! Address Translation Services has its Translation Requests answered from
-//! its mappings, and its translated requests reach guest RAM; the IOMMU's
-//! Device-TLB invalidations go down the link as Invalidate Requests. The
-//! hierarchy routes the device's requests for its peers' memory to them,
-//! and their completions back. If the link goes down, the device is gone.
+//! Devices at the far end of a PCI Express link. Each function's DMA is
+//! translated by its Requester ID, the PF's and those of the VFs it has
+//! enabled. A function the IOMMU lets use ATS gets Translation Completions
+//! and Invalidate Requests. Requests for a peer's BAR route to it.
 
 use anyhow::Context;
 use log::warn;
@@ -41,11 +34,9 @@ pub struct LinkDevice {
 }
 
 /// Guest memory as each function reaches it, by function number: the
-/// device is device 0 on its bus, so that is the Requester ID's low byte.
-#[derive(Debug)]
-struct Functions(RwLock<BTreeMap<u8, dma::Memory>>);
+/// device is device 0 on its bus.
+type Functions = RwLock<BTreeMap<u8, dma::Memory>>;
 
-/// Guest memory as a function of the device on `link` reaches it.
 fn memory(ram: &GuestMemoryMmap, link: &Arc<DownstreamPort>) -> dma::Memory {
     let atc = Box::new(Atc(Arc::downgrade(link)));
     let requester = Requester::new(ram.clone(), None).with_device_tlb(atc);
@@ -60,17 +51,13 @@ impl DeviceTlb for Atc {
     fn invalidate(&self, function: Bdf, addr: u64, size: u64) -> io::Result<()> {
         match self.0.upgrade() {
             Some(link) if !link.is_closed() => link.invalidate(function, addr, size),
-            // A device that is gone caches nothing.
             _ => Ok(()),
         }
     }
 }
 
-/// What the device's requests reach: guest memory through the requester's
-/// IOMMU mappings, or at the addresses they translate to, the MSI window,
-/// and the devices on its peers' links.
-struct Upward {
-    /// The link the device's requests come up.
+/// What the device's requests reach.
+struct Upstream {
     link: Arc<OnceLock<Weak<DownstreamPort>>>,
     routing: Arc<RwLock<Routing>>,
     functions: Arc<Functions>,
@@ -80,108 +67,72 @@ struct Upward {
     events: Box<dyn Fn(Event) + Send>,
 }
 
-/// What the link tells the VMM, from a thread that cannot lock the
+/// What a link reports to the VMM, from a thread that cannot lock the
 /// hierarchy.
 #[derive(Debug)]
 pub enum Event {
-    /// The far end closed the link: the device may be gone.
+    /// The far end closed the link.
     Gone,
-    /// A port blocked a request from the device.
     AcsViolation(AcsViolation),
 }
 
-impl Upward {
+impl Upstream {
     fn memory(&self, requester: Bdf) -> Option<dma::Memory> {
-        let functions = self.functions.0.read().unwrap();
-        let mem = functions.get(&requester.devfn).cloned();
+        let mem = self
+            .functions
+            .read()
+            .unwrap()
+            .get(&requester.devfn)
+            .cloned();
         if mem.is_none() {
             warn!("DMA from {requester}, which is not a function");
         }
         mem
     }
 
-    /// Whether `requester` may make translated requests.
-    fn translates(&self, requester: Bdf) -> bool {
-        let ats = self.memory(requester).is_some_and(|m| m.iommu().ats());
-        if !ats {
-            warn!("translated request from {requester}, which may not use ATS");
+    /// `requester`'s IOMMU, if it lets the function use ATS.
+    fn ats(&self, requester: Bdf) -> Option<Arc<Requester>> {
+        let iommu = self.memory(requester).map(|m| Arc::clone(m.iommu()));
+        let iommu = iommu.filter(|i| i.ats());
+        if iommu.is_none() {
+            warn!("{requester} may not use ATS");
         }
-        ats
+        iommu
     }
-}
 
-impl Upward {
-    /// Where the Root Complex sends a request from `requester` for `addr`
-    /// that is not for memory or an interrupt: the peer that claims the
-    /// address the IOMMU translates it to, unless `translated` already.
-    fn root_complex(
-        &self,
-        routing: &Routing,
-        requester: Bdf,
-        addr: u64,
-        translated: bool,
-        iommu: bool,
-        write: bool,
-    ) -> Option<(Arc<DownstreamPort>, u64)> {
+    /// The peer the Root Complex sends `req` down to, at the address the
+    /// IOMMU translates it to.
+    fn root_complex(&self, routing: &Routing, req: &DeviceRequest, iommu: bool) -> Option<Route> {
+        let (requester, addr, translated) = req.memory()?;
         if !translated && self.msi.contains(&addr) {
             return None;
         }
         let at = if translated || !iommu {
             addr
         } else {
-            let mem = self.memory(requester)?;
-            let (page, perm) = mem.iommu().translation(addr)?;
+            let (page, perm) = self.memory(requester)?.iommu().translation(addr)?;
+            let write = matches!(req, DeviceRequest::Write { .. });
             let needed = if write {
                 Permissions::Write
             } else {
                 Permissions::Read
             };
-            if !perm.allow(needed) {
-                return None;
-            }
-            page | addr & 0xfff
+            perm.allow(needed).then_some(page | addr & 0xfff)?
         };
         if self.ram.address_in_range(GuestAddress(at)) {
             return None;
         }
         let peer = routing.downstream(at)?;
-        (!translated || self.translates(requester)).then_some((peer, at))
-    }
-}
-
-/// `req` sent on at `addr`, untranslated.
-fn at(req: &DeviceRequest, addr: u64) -> DeviceRequest {
-    match req.clone() {
-        DeviceRequest::Read {
-            requester,
-            tag,
-            len,
-            ..
-        } => DeviceRequest::Read {
-            requester,
-            tag,
-            addr,
-            len,
-            translated: false,
-        },
-        DeviceRequest::Write {
-            requester, data, ..
-        } => DeviceRequest::Write {
-            requester,
-            addr,
-            data,
-            translated: false,
-        },
-        other @ (DeviceRequest::Translate { .. } | DeviceRequest::InvalidateCompletion { .. }) => {
-            other
+        if translated && self.ats(requester).is_none() {
+            return None;
         }
+        Some(forward(&peer, &req.untranslated(at)))
     }
 }
 
-/// Sends `req`, as `sent`, down `peer`'s link.
-fn forward(peer: &DownstreamPort, req: &DeviceRequest, sent: &DeviceRequest) -> Route {
+fn forward(peer: &DownstreamPort, req: &DeviceRequest) -> Route {
     log::debug!("{req} -> peer");
-    match peer.forward(sent.encode()) {
+    match peer.forward(req.encode()) {
         Ok(()) => Route::Forwarded,
         Err(e) => {
             warn!("{req} to a peer: {e}");
@@ -190,50 +141,28 @@ fn forward(peer: &DownstreamPort, req: &DeviceRequest, sent: &DeviceRequest) -> 
     }
 }
 
-impl Host for Upward {
+impl Host for Upstream {
     fn route(&mut self, req: &DeviceRequest) -> Route {
-        let (requester, addr, translated, write) = match *req {
-            DeviceRequest::Read {
-                requester,
-                addr,
-                translated,
-                ..
-            } => (requester, addr, translated, false),
-            DeviceRequest::Write {
-                requester,
-                addr,
-                translated,
-                ..
-            } => (requester, addr, translated, true),
-            DeviceRequest::Translate { .. } | DeviceRequest::InvalidateCompletion { .. } => {
-                return Route::RootComplex;
-            }
+        let Some((requester, addr, translated)) = req.memory() else {
+            return Route::RootComplex;
         };
         let Some(link) = self.link.get().and_then(Weak::upgrade) else {
             return Route::RootComplex;
         };
         let routing = self.routing.read().unwrap();
         match routing.upstream(&link, requester, addr, translated) {
-            Destination::Peer(peer) => forward(&peer, req, req),
-            Destination::Rejected(status) => Route::Rejected(status),
+            Destination::Peer(peer) => forward(&peer, req),
+            Destination::UnsupportedRequest => Route::Rejected(CplStatus::UnsupportedRequest),
             Destination::AcsViolation { port } => {
-                let mut header = [0; 4];
-                let tlp = req.encode();
-                let logged = tlp::header(&tlp);
-                header[..logged.len()].copy_from_slice(logged);
-                let completed = matches!(req, DeviceRequest::Read { .. });
                 (self.events)(Event::AcsViolation(AcsViolation {
                     port,
-                    header,
-                    completed,
+                    header: tlp::header(&req.encode()),
+                    completed: matches!(req, DeviceRequest::Read { .. }),
                 }));
                 Route::Rejected(CplStatus::CompleterAbort)
             }
             Destination::RootComplex { iommu } => {
-                match self.root_complex(&routing, requester, addr, translated, iommu, write) {
-                    Some((peer, at_addr)) => forward(&peer, req, &at(req, at_addr)),
-                    None => Route::RootComplex,
-                }
+                (self.root_complex(&routing, req, iommu)).unwrap_or(Route::RootComplex)
             }
         }
     }
@@ -271,12 +200,7 @@ impl Host for Upward {
     }
 
     fn translate(&mut self, requester: Bdf, addr: u64, write: bool) -> Option<Translation> {
-        let mem = self.memory(requester)?;
-        if !mem.iommu().ats() {
-            warn!("Translation Request from {requester}, which may not use ATS");
-            return None;
-        }
-        let page = mem.iommu().translation(addr);
+        let page = self.ats(requester)?.translation(addr);
         Some(page.map_or(Translation::NONE, |(gpa, perm)| Translation {
             addr: gpa,
             size: 0x1000,
@@ -287,11 +211,11 @@ impl Host for Upward {
     }
 
     fn read_translated(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
-        self.translates(requester) && self.ram.read_slice(data, GuestAddress(addr)).is_ok()
+        self.ats(requester).is_some() && self.ram.read_slice(data, GuestAddress(addr)).is_ok()
     }
 
     fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
-        if self.translates(requester)
+        if self.ats(requester).is_some()
             && let Err(e) = self.ram.write_slice(data, GuestAddress(addr))
         {
             warn!(
@@ -318,9 +242,9 @@ impl LinkDevice {
         routing: Arc<RwLock<Routing>>,
         events: Box<dyn Fn(Event) + Send>,
     ) -> anyhow::Result<Self> {
-        let functions = Arc::new(Functions(RwLock::default()));
+        let functions = Arc::new(Functions::default());
         let this = Arc::new(OnceLock::new());
-        let up = Upward {
+        let up = Upstream {
             link: Arc::clone(&this),
             routing,
             functions: Arc::clone(&functions),
@@ -333,7 +257,7 @@ impl LinkDevice {
             .with_context(|| config.addr.to_string())?;
         let link = Arc::new(link);
         this.set(Arc::downgrade(&link)).expect("a new link");
-        (functions.0.write().unwrap()).insert(0, memory(ram, &link));
+        (functions.write().unwrap()).insert(0, memory(ram, &link));
         Ok(Self {
             config,
             link,
@@ -371,7 +295,7 @@ impl LinkDevice {
     /// each VF that is gone.
     fn sync_vfs(&self, bus: u8) {
         let vfs = self.vfs(bus);
-        let mut functions = self.functions.0.write().unwrap();
+        let mut functions = self.functions.write().unwrap();
         functions.retain(|&f, _| f == 0 || vfs.contains(&f));
         for f in vfs {
             functions
@@ -452,7 +376,7 @@ impl PciDevice for LinkDevice {
         if let Err(e) = self.link.reset() {
             warn!("{}: reset: {e}", self.config.addr);
         }
-        self.functions.0.write().unwrap().retain(|&f, _| f == 0);
+        self.functions.write().unwrap().retain(|&f, _| f == 0);
     }
 
     fn present(&self) -> bool {
@@ -468,7 +392,7 @@ impl PciDevice for LinkDevice {
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        for (&f, mem) in self.functions.0.read().unwrap().iter() {
+        for (&f, mem) in self.functions.read().unwrap().iter() {
             let id = Bdf { devfn: f, ..at };
             out.push((id, Arc::clone(mem.iommu())));
         }

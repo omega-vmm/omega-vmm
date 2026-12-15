@@ -123,7 +123,7 @@ fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below
         bridge: Bridge {
             windows,
             buses: Some(buses),
-            master: true,
+            bus_master: true,
         },
         acs: 0,
         iommu: false,
@@ -329,10 +329,10 @@ fn translations_come_from_the_functions_mappings() {
         perm: Permissions::Read,
     }]);
     let (irq, _) = recording_irq();
-    let mut up = Upward {
+    let mut up = Upstream {
         link: Arc::default(),
         routing: Arc::default(),
-        functions: Arc::new(Functions(RwLock::new(BTreeMap::from([(0, mem)])))),
+        functions: Arc::new(RwLock::new(BTreeMap::from([(0, mem)]))),
         ram: ram.clone(),
         irq,
         msi: MSI,
@@ -446,7 +446,7 @@ impl Peers {
             bridge: Bridge {
                 windows: vec![window],
                 buses: Some(bus..=bus),
-                master: true,
+                bus_master: true,
             },
             acs,
             iommu: false,
@@ -456,7 +456,7 @@ impl Peers {
             upstream: Bridge {
                 windows: vec![0xc000_0000..=0xc01f_ffff],
                 buses: Some(1..=3),
-                master: true,
+                bus_master: true,
             },
             ports: vec![
                 port("sw0.0", 2, 0xc000_0000..=0xc00f_ffff, &self.a),

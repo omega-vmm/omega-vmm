@@ -30,11 +30,10 @@ impl Bridge {
 
     /// False if the port cannot detect `error`.
     pub(super) fn detect(&mut self, error: PortError) -> bool {
-        self.aer.detect(&mut self.cfg, error)
+        self.aer.detect(&mut self.cfg, error, None)
     }
 
-    /// An ACS Violation by a request from below with `header`, completed
-    /// with CA if `completed`.
+    /// §6.12.5: the port completed the request with CA if `completed`.
     pub(super) fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
         let abort = spec::STATUS_SIGNALED_TARGET_ABORT;
         self.cfg.update(spec::SECONDARY_STATUS, abort, true);
@@ -92,7 +91,7 @@ impl Bridge {
         self.windows().iter().any(|w| w.contains(&addr))
     }
 
-    /// The memory and prefetchable memory windows, if memory space is on.
+    /// The memory and prefetchable memory windows.
     fn windows(&self) -> Vec<RangeInclusive<u64>> {
         if !self.cfg.mem_enabled() {
             return Vec::new();
@@ -111,12 +110,11 @@ impl Bridge {
         vec![mem, pref]
     }
 
-    /// What the bridge forwards, to routing.
     pub(super) fn routing(&self) -> routing::Bridge {
         routing::Bridge {
             windows: self.windows(),
             buses: self.buses(),
-            master: self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0,
+            bus_master: self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0,
         }
     }
 
