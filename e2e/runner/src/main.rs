@@ -1,5 +1,6 @@
-//! Boots a guest for an end-to-end test, runs `e2e-guest` there, and exits
-//! with its status. Logs go to build/TEST/.
+//! Boots a guest for an end-to-end test, runs `e2e-guest` there, or
+//! cloud-init's checks in Ubuntu's cloud image, and exits with its status.
+//! Logs go to build/TEST/.
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -54,6 +55,10 @@ enum Test {
     /// guest uses 2, and only their tap queues may be attached; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
+    /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
+    /// kernel and initrd, its root file system on virtio-blk, and
+    /// cloud-init, from a seed disk, checking what it booted from.
+    Ubuntu,
 }
 
 fn main() -> ExitCode {
@@ -63,6 +68,7 @@ fn main() -> ExitCode {
         Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
+        Test::Ubuntu => ubuntu(),
     };
     match status {
         Ok(status) => ExitCode::from(status),
@@ -335,6 +341,61 @@ fn echo_from_guest(socket: &str) -> Result<()> {
     Ok(())
 }
 
+/// The cloud-init configuration of `ubuntu`: checks in the e2e protocol on
+/// the console, then a power-off that stops no service, as the disk is
+/// thrown away.
+const UBUNTU_USER_DATA: &str = r#"#cloud-config
+runcmd:
+  - |
+    exec > /dev/ttyS0 2>&1
+    status=0
+    check() {
+        if sh -c "$2"; then echo "e2e: ok   $1"; else echo "e2e: FAIL: $1"; status=1; fi
+    }
+    check "root file system on virtio-blk" \
+        'disk=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)") &&
+         [ "$(basename "$(readlink "/sys/block/$disk/device/driver")")" = virtio_blk ]'
+    check "modules of kernel $(uname -r)" '[ -d "/lib/modules/$(uname -r)/kernel" ]'
+    echo "e2e: exit $status"
+  - systemctl poweroff --force
+"#;
+
+/// Without a NIC, nothing waits for the network.
+const UBUNTU_CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 systemd.mask=systemd-networkd-wait-online.service";
+
+fn ubuntu() -> Result<u8> {
+    let image = Path::new(TOP).join("build/cloudimg");
+    let run = Run::new("ubuntu")?;
+    let disk = run.tmp.join("disk.raw");
+    let copied = Command::new("cp")
+        .args(["--reflink=auto", "--sparse=always"])
+        .arg(image.join("disk.raw"))
+        .arg(&disk)
+        .status()?;
+    ensure!(copied.success(), "copying {}", image.display());
+    let user_data = run.tmp.join("user-data");
+    fs::write(&user_data, UBUNTU_USER_DATA)?;
+    let seed = run.tmp.join("seed.img");
+    let seeded = Command::new("cloud-localds")
+        .arg(&seed)
+        .arg(&user_data)
+        .status()
+        .context("cloud-localds")?;
+    ensure!(seeded.success(), "cloud-localds");
+    let mut vmm = Command::new(release("omega-vmm"));
+    vmm.arg("--kernel")
+        .arg(image.join("vmlinuz"))
+        .arg("--initramfs")
+        .arg(image.join("initrd"))
+        .args(["--cmdline", UBUNTU_CMDLINE, "--cpus", "2", "--memory", "2G"])
+        .args(["--root-port", "id=rp0", "--root-port", "id=rp1"])
+        .arg("--disk")
+        .arg(format!("path={},bus=rp0", disk.display()))
+        .arg("--disk")
+        .arg(format!("path={},readonly=on,bus=rp1", seed.display()));
+    run.start(vmm)?.wait()
+}
+
 /// A TCP port on the loopback interface that nothing listens on.
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
@@ -399,18 +460,23 @@ impl Run {
         Ok(())
     }
 
-    /// Boots a guest that runs `command`, with `args` for vmm, its console
-    /// echoed and kept in console.log.
+    /// Boots the guest image, running `command`, with `args` for vmm.
     fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
         let build = Path::new(TOP).join("build");
-        let mut child = Command::new(release("omega-vmm"))
-            .arg("--kernel")
+        let mut vmm = Command::new(release("omega-vmm"));
+        vmm.arg("--kernel")
             .arg(build.join("vmlinuz"))
             .arg("--initramfs")
             .arg(build.join("guest.cpio"))
             .arg("--cmdline")
             .arg(format!("console=ttyS0 panic=-1 run=\"{command}\""))
-            .args(args)
+            .args(args);
+        self.start(vmm)
+    }
+
+    /// Starts `vmm`, its console echoed and kept in console.log.
+    fn start(&self, mut vmm: Command) -> Result<Vm> {
+        let mut child = vmm
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
