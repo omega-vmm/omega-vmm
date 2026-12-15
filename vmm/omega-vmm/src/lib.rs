@@ -1,5 +1,5 @@
 //! A KVM VMM that boots Linux on a PCI Express hierarchy of devices on
-//! links or over vfio-user, optionally behind a virtio-iommu; `omega-vmm
+//! links or over vfio-user, optionally behind a virtio-iommu or VT-d; `omega-vmm
 //! --help` and `omega-remote --help` say how to use it.
 
 mod acpi;
@@ -17,7 +17,8 @@ use anyhow::{Context, Result, ensure};
 use device_manager::DeviceManager;
 use devices::acpi::AcpiShutdownDevice;
 use devices::serial::{SerialDevice, SerialInput};
-use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, MMIO64, PCI_CONFIG_IO};
+use devices::vtd::Registers;
+use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, MMIO64, PCI_CONFIG_IO, VTD};
 use log::{info, warn};
 use std::fs::File;
 use std::io::Write;
@@ -72,7 +73,7 @@ pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Resul
             input = Some(Box::new(pipe));
         }
     }
-    device_manager.boot(&config.pci)?;
+    device_manager.boot(&config.pci, config.iommu)?;
     if let Some(path) = api_socket {
         api::serve(path, Arc::clone(&device_manager), config.clone())?;
     }
@@ -85,12 +86,15 @@ pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Resul
     let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
         Arc::<DeviceManager>::clone(&device_manager);
     io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(&MMIO64)])?;
+    if let Some(unit) = device_manager.remapping_unit() {
+        io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
+    }
 
     let platform = acpi::Platform {
         topology,
         numa: &nodes,
         host_bridges: device_manager.host_bridges(),
-        viot: device_manager.viot(),
+        iommu: device_manager.iommu(),
     };
     let rsdp = acpi::write(&vm.mem, platform)?;
     let entry = boot::load(&vm.mem, config, rsdp)?;

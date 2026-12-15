@@ -40,7 +40,7 @@ enum Test {
         server_args: Vec<String>,
     },
     /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
-    /// and PCI Express links on Unix sockets and TCP.
+    /// and PCI Express links on Unix sockets and TCP, behind VT-d.
     Fabric,
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
     /// and build/nvidia.cpio, behind an IOMMU.
@@ -127,6 +127,8 @@ fn fabric() -> Result<u8> {
         &[
             "--api-socket",
             api,
+            "--iommu",
+            "intel",
             "--root-port",
             "id=rp0,iommu=on",
             "--switch",

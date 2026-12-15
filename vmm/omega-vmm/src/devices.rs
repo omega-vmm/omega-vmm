@@ -2,3 +2,4 @@
 
 pub(crate) mod acpi;
 pub(crate) mod serial;
+pub(crate) mod vtd;

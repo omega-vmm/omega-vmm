@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
-    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Node, Size,
+    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Iommu, Node, Size,
 };
 
 /// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over
@@ -36,7 +36,7 @@ struct Args {
         long,
         value_name = "FILE",
         conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "numa",
-                              "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
+                              "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.
@@ -70,6 +70,9 @@ struct Args {
         value_parser = config::numa_node
     )]
     numa: Vec<Node>,
+    /// The IOMMU behind root ports with iommu=on.
+    #[arg(long, value_name = "virtio|intel", default_value = "virtio")]
+    iommu: Iommu,
     #[command(flatten)]
     devices: Devices,
     /// The serial port, COM1: stdin and stdout, a file it writes to, or none.
@@ -100,6 +103,7 @@ impl Args {
             memory,
             cpus: self.cpus,
             numa: self.numa,
+            iommu: self.iommu,
             pci: self.devices.assemble()?,
         })
     }

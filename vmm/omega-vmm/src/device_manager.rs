@@ -1,3 +1,4 @@
+use crate::acpi;
 use crate::layout::{ECAM, MSI, PCI_CONFIG_IO};
 use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
@@ -10,7 +11,7 @@ use std::thread;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::{Device, PortError, Status};
+use vmm_api::config::{self, Device, PortError, Status};
 use vmm_pci::config_space::PortType;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
@@ -18,7 +19,8 @@ use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::LinkDevice;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
-use vmm_virtio::{Blk, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
+use vmm_virtio::{Blk, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
+use vmm_vtd::RemappingUnit;
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
@@ -46,6 +48,13 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+/// What translates DMA from below the root ports with an IOMMU.
+#[derive(Debug)]
+enum Iommu {
+    Virtio { at: Bdf, endpoints: Arc<Endpoints> },
+    Intel(Arc<RemappingUnit>),
+}
+
 /// The PCI Express hierarchy, and what it takes to add devices to it.
 /// It claims PCI configuration I/O ports, ECAM and the device memory
 /// windows.
@@ -59,8 +68,8 @@ pub(crate) struct DeviceManager {
     /// The doorbells the hypervisor signals: those the root complex can
     /// reach as configuration last left it.
     doorbells: Mutex<Vec<Doorbell>>,
-    /// The virtio-iommu, if a root port has one, and where it is.
-    iommu: OnceLock<(Bdf, Arc<Endpoints>)>,
+    /// The IOMMU, if a root port has one.
+    iommu: OnceLock<Iommu>,
     /// Signals that a device may be gone without being unplugged.
     gone: Sender<()>,
 }
@@ -110,18 +119,30 @@ impl DeviceManager {
         Ok(Bdf::new(0, n, 0))
     }
 
-    /// What the VIOT table describes: the virtio-iommu, and the buses
-    /// whose requests it translates.
-    pub(crate) fn viot(&self) -> Option<(Bdf, Vec<RangeInclusive<u8>>)> {
-        let &(at, _) = self.iommu.get()?;
-        Some((at, self.root.lock().unwrap().iommu_buses()))
+    /// The IOMMU as ACPI describes it.
+    pub(crate) fn iommu(&self) -> Option<acpi::Iommu> {
+        let root = self.root.lock().unwrap();
+        Some(match self.iommu.get()? {
+            &Iommu::Virtio { at, .. } => acpi::Iommu::Virtio(at, root.iommu_buses()),
+            Iommu::Intel(_) => acpi::Iommu::Intel(root.iommu_ports()),
+        })
+    }
+
+    /// The VT-d remapping unit, if it is the IOMMU.
+    pub(crate) fn remapping_unit(&self) -> Option<Arc<RemappingUnit>> {
+        match self.iommu.get()? {
+            Iommu::Intel(unit) => Some(Arc::clone(unit)),
+            Iommu::Virtio { .. } => None,
+        }
     }
 
     /// Tells the hypervisor and the IOMMU what `root` now reaches.
     fn sync(&self, root: &RootComplex) {
         self.sync_doorbells(root);
-        if let Some((_, endpoints)) = self.iommu.get() {
-            endpoints.sync(root.translated());
+        match self.iommu.get() {
+            Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(root.translated()),
+            Some(Iommu::Intel(unit)) => unit.sync(root.translated()),
+            None => {}
         }
     }
 
@@ -145,10 +166,10 @@ impl DeviceManager {
     }
 
     /// Adds the root buses' devices: a root port on NUMA node n > 0 to
-    /// that node's own host bridge, the rest to bus 0, and a virtio-iommu
-    /// after them if a root port has one. Then numbers the buses as
-    /// firmware would.
-    pub(crate) fn boot(&self, pci: &[Device]) -> anyhow::Result<()> {
+    /// that node's own host bridge, the rest to bus 0, and `iommu` if a
+    /// root port has one: a virtio-iommu after them. Then numbers the
+    /// buses as firmware would.
+    pub(crate) fn boot(&self, pci: &[Device], iommu: config::Iommu) -> anyhow::Result<()> {
         self.check_ids(pci)?;
         let built = pci
             .iter()
@@ -167,11 +188,23 @@ impl DeviceManager {
             .iter()
             .any(|d| matches!(d, Device::RootPort(rp) if rp.iommu))
         {
-            let endpoints = Arc::new(Endpoints::new(MSI));
-            let iommu = Box::new(Iommu::new(Arc::clone(&endpoints)));
-            let n = root.add(0, self.virtio(iommu, true)?)?;
+            let iommu = match iommu {
+                config::Iommu::Virtio => {
+                    let endpoints = Arc::new(Endpoints::new(MSI));
+                    let dev = Box::new(vmm_virtio::Iommu::new(Arc::clone(&endpoints)));
+                    let n = root.add(0, self.virtio(dev, true)?)?;
+                    Iommu::Virtio {
+                        at: Bdf::new(0, n, 0),
+                        endpoints,
+                    }
+                }
+                config::Iommu::Intel => {
+                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone());
+                    Iommu::Intel(Arc::new(unit))
+                }
+            };
             self.iommu
-                .set((Bdf::new(0, n, 0), endpoints))
+                .set(iommu)
                 .map_err(|_| anyhow!("the devices boot once"))?;
         }
         root.number_buses()?;

@@ -179,6 +179,20 @@ impl RootComplex {
         ports.filter_map(PciDevice::buses).collect()
     }
 
+    /// The root ports whose requests an IOMMU translates.
+    pub fn iommu_ports(&self) -> Vec<Bdf> {
+        let mut out = Vec::new();
+        for root in &self.roots {
+            let Some(number) = root.number else { continue };
+            for (n, d) in root.bus.0.iter().enumerate() {
+                if d.iommu() {
+                    out.push(Bdf::new(number, n as u8, 0));
+                }
+            }
+        }
+        out
+    }
+
     /// The functions whose requests an IOMMU translates.
     pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
         let mut out = Vec::new();

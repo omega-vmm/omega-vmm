@@ -114,7 +114,7 @@ fn json(value: impl Serialize) -> Value {
 mod tests {
     use super::*;
     use vm_memory::GuestAddress;
-    use vmm_api::config::{RootPort, Size, State};
+    use vmm_api::config::{Iommu, RootPort, Size, State};
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
 
@@ -130,7 +130,7 @@ mod tests {
             })
         };
         let pci = vec![rp("rp0"), rp("rp1")];
-        device_manager.boot(&pci).unwrap();
+        device_manager.boot(&pci, Iommu::Virtio).unwrap();
         let vm = Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
@@ -138,6 +138,7 @@ mod tests {
             memory: Size(1 << 30),
             cpus: "2".parse().unwrap(),
             numa: Vec::new(),
+            iommu: Iommu::Virtio,
             pci: Vec::new(),
         };
         (device_manager, vm)

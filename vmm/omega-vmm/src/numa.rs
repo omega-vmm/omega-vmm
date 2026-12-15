@@ -129,6 +129,7 @@ mod tests {
             memory: Size(numa.iter().map(|n| n.memory.0).sum()),
             cpus: cpus.parse().unwrap(),
             numa,
+            iommu: config::Iommu::Virtio,
             pci: Vec::new(),
         }
     }

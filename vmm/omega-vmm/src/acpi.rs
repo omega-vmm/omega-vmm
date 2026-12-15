@@ -1,10 +1,12 @@
 //! Hardware-reduced ACPI: the PCI Express host bridges and their ECAM, the
 //! local APICs and IO-APIC, COM1, the sleep and reset registers, the NUMA
-//! nodes of CPUs, memory and host bridges, and the virtio-iommu's place in
-//! the hierarchy.
+//! nodes of CPUs, memory and host bridges, and the IOMMU's place in the
+//! hierarchy.
 
 use crate::devices::acpi::{RESET_VALUE, S5};
-use crate::layout::{ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64};
+use crate::layout::{
+    ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64, VTD,
+};
 use crate::numa::Node;
 use crate::topology::Topology;
 use acpi_tables::Aml;
@@ -37,9 +39,16 @@ pub(crate) struct Platform<'a> {
     pub numa: &'a [Node],
     /// Each host bridge's NUMA node and buses, host bridge 0's first.
     pub host_bridges: Vec<(u8, RangeInclusive<u8>)>,
+    pub iommu: Option<Iommu>,
+}
+
+/// An IOMMU, and what it translates.
+pub(crate) enum Iommu {
     /// A virtio-iommu's address, and the buses whose requests it
     /// translates.
-    pub viot: Option<(Bdf, Vec<RangeInclusive<u8>>)>,
+    Virtio(Bdf, Vec<RangeInclusive<u8>>),
+    /// The root ports whose requests the VT-d remapping unit translates.
+    Intel(Vec<Bdf>),
 }
 
 /// Writes the tables; returns the RSDP's address.
@@ -89,8 +98,12 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
         xsdt.add_entry(tables.put(srat(&p.topology, p.numa).as_slice())?);
         xsdt.add_entry(tables.put(slit(p.numa).as_slice())?);
     }
-    if let Some((iommu, buses)) = p.viot {
-        xsdt.add_entry(tables.put(&bytes(&viot_table(iommu, buses)))?);
+    match p.iommu {
+        Some(Iommu::Virtio(at, buses)) => {
+            xsdt.add_entry(tables.put(&bytes(&viot_table(at, buses)))?);
+        }
+        Some(Iommu::Intel(ports)) => xsdt.add_entry(tables.put(dmar(&ports).as_slice())?),
+        None => {}
     }
     let xsdt = tables.put(&bytes(&xsdt))?;
     mem.write_slice(&bytes(&Rsdp::new(OEM, xsdt)), GuestAddress(rsdp_at))?;
@@ -133,6 +146,26 @@ fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
         viot.add_pci_range(PciRange::new(pci(first), pci(last), &handle));
     }
     viot
+}
+
+/// One remapping unit, at `VTD`, for what is below `ports`.
+fn dmar(ports: &[Bdf]) -> Sdt {
+    const HOST_ADDRESS_WIDTH: u8 = 48;
+    const DRHD: u16 = 0;
+    const PCI_SUB_HIERARCHY: u8 = 2;
+    let mut dmar = Sdt::new(*b"DMAR", 48, 1, OEM, TABLE, 1);
+    dmar.write_u8(36, HOST_ADDRESS_WIDTH - 1);
+    let mut drhd = Vec::new();
+    drhd.extend(DRHD.to_le_bytes());
+    drhd.extend((16 + 8 * ports.len() as u16).to_le_bytes());
+    drhd.extend([0, 0]);
+    drhd.extend(0_u16.to_le_bytes());
+    drhd.extend(VTD.start.to_le_bytes());
+    for p in ports {
+        drhd.extend([PCI_SUB_HIERARCHY, 8, 0, 0, 0, p.bus, p.dev(), p.func()]);
+    }
+    dmar.append_slice(&drhd);
+    dmar
 }
 
 fn io_register(port: u16) -> GAS {

@@ -18,6 +18,8 @@ pub(crate) const HIMEM: u64 = 0x0010_0000;
 pub(crate) const MMIO32: Range<u64> = 0xc000_0000..0xe000_0000;
 pub(crate) const ECAM: Range<u64> = 0xe000_0000..0xf000_0000;
 pub(crate) const IOAPIC: u64 = 0xfec0_0000;
+/// The VT-d remapping unit's registers.
+pub(crate) const VTD: Range<u64> = 0xfed9_0000..0xfed9_0000 + vmm_vtd::SIZE;
 pub(crate) const LAPIC: u64 = 0xfee0_0000;
 /// Where a device's memory write is a message signalled interrupt.
 pub(crate) const MSI: RangeInclusive<u64> = LAPIC..=0xfeef_ffff;

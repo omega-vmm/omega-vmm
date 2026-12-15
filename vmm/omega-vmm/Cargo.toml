@@ -27,6 +27,7 @@ vmm-pcie-link.workspace = true
 vmm-vfio.workspace = true
 vmm-sys-util.workspace = true
 vmm-virtio.workspace = true
+vmm-vtd.workspace = true
 
 [lints]
 workspace = true

@@ -32,6 +32,9 @@ pub struct Vm {
     /// and all memory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numa: Vec<Node>,
+    /// The IOMMU behind the root ports with `iommu`.
+    #[serde(default, skip_serializing_if = "Iommu::is_default")]
+    pub iommu: Iommu,
     /// Bus 0, after the host bridge and the virtio console, if any.
     #[serde(default)]
     pub pci: Vec<Device>,
@@ -57,6 +60,29 @@ impl Vm {
     }
 }
 
+/// The IOMMU that translates DMA from below the root ports with `iommu`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Iommu {
+    /// A virtio-iommu on bus 0.
+    #[default]
+    Virtio,
+    /// An Intel VT-d DMA remapping hardware unit.
+    Intel,
+}
+
+impl Iommu {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde passes a reference"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Device {
@@ -76,7 +102,7 @@ pub enum Device {
 #[serde(deny_unknown_fields)]
 pub struct RootPort {
     pub id: String,
-    /// The virtio-iommu translates DMA from everything below.
+    /// The VM's IOMMU translates DMA from everything below.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub iommu: bool,
     /// The NUMA node of everything below.
@@ -590,8 +616,8 @@ pub struct Placed {
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Devices {
     /// A root port, a hot-plug slot: on bus 0, where root ports come
-    /// first, or on NUMA node N's own host bridge. With iommu=on, a
-    /// virtio-iommu translates DMA from below it.
+    /// first, or on NUMA node N's own host bridge. With iommu=on, the
+    /// IOMMU --iommu names translates DMA from below it.
     #[arg(
         long = "root-port",
         value_name = "id=ID[,iommu=on][,numa=N]",
