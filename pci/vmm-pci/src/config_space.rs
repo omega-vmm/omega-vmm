@@ -239,8 +239,12 @@ impl ConfigSpace {
         self.reg(off + DEVCAP, 1 << 15, 0);
         self.reg(off + DEVCTL, 0x2810, 0x7fff);
         self.w1c(off + DEVCTL, 0xf << 16);
-        let dll_reporting = u32::from(downstream) << 20;
-        let linkcap = u32::from(port) << 24 | dll_reporting | 0x11;
+        let reporting = if downstream {
+            pcie::SURPRISE_DOWN_REPORTING | 1 << 20
+        } else {
+            0
+        };
+        let linkcap = u32::from(port) << 24 | reporting | 0x11;
         self.reg(off + LINKCAP, linkcap, 0);
         self.reg(off + LINKCTL, 0x0011 << 16 | 1 << 28, 0x0fdb);
         if let Some(n) = slot {

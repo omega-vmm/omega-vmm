@@ -1,12 +1,12 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
-use super::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice, ROOT_PORT};
+use super::{Access, Bdf, ConfigRequest, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT};
 use crate::dma::Requester;
 use log::info;
 use pci_spec::{self as spec, acs, pcie};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use vmm_api::config::{self, State, Status};
+use vmm_api::config::{self, PortError, State, Status};
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
 /// switch it finds there.
@@ -118,14 +118,23 @@ impl Port {
     }
 
     /// Empties the slot if its device is gone, as if pulled from it: the
-    /// guest hears presence and link state change together.
+    /// guest hears presence and link state change together, and a Surprise
+    /// Down error.
     pub fn detect_removal(&mut self) {
         if self.link.as_ref().is_some_and(|d| !d.present()) {
             info!("{}: surprise removal", self.id);
             self.remove();
             self.sync_link();
+            self.bridge.detect(PortError::SurpriseDownError);
             self.update_irq();
         }
+    }
+
+    /// As if the port detected `error`; false if it cannot. The Root
+    /// Complex's `route_errors` delivers the message it sends.
+    pub fn detect(&mut self, error: PortError) -> bool {
+        info!("{}: {error}", self.id);
+        self.bridge.detect(error)
     }
 
     fn remove(&mut self) {
@@ -152,19 +161,20 @@ impl Port {
         }
     }
 
-    /// MSI on each rise of any enabled slot event (`PCIe` 6.7.3.4).
+    /// MSI on each rise of any enabled slot event (`PCIe` 6.7.3.4), and of
+    /// an error a root port receives that it is enabled to interrupt for.
     fn update_irq(&mut self) {
         let slot = self.bridge.reg(pcie::SLOTCTL);
         let (ctl, status) = (slot & 0xffff, slot >> 16);
         let enabled = ctl & 0x1f | (ctl >> 12 & 1) << 8;
-        let on = ctl & pcie::SLOT_HPIE != 0 && status & enabled != 0;
-        if on
-            && !self.asserted
+        let hot_plug = ctl & pcie::SLOT_HPIE != 0 && status & enabled != 0;
+        let error = self.bridge.error_interrupt();
+        if (hot_plug && !self.asserted || error)
             && let Some((addr, data)) = self.bridge.cfg.msi_message(self.msi)
         {
             self.irq.msi(addr, data);
         }
-        self.asserted = on;
+        self.asserted = hot_plug;
     }
 
     /// What is in the slot.
@@ -240,7 +250,7 @@ impl PciDevice for Port {
     }
 
     fn reset(&mut self) {
-        self.bridge.cfg.reset();
+        self.bridge.reset();
         self.asserted = false;
         self.ejecting = false;
         if let Some(mut dev) = self.link.take() {
@@ -284,6 +294,18 @@ impl PciDevice for Port {
 
     fn iommu(&self) -> bool {
         self.iommu
+    }
+
+    fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
+        let mut received = Vec::new();
+        let up = self.link_up();
+        if let Some(dev) = self.link.as_mut().filter(|_| up)
+            && let Some(bus) = self.bridge.secondary()
+        {
+            dev.route_errors(Bdf::new(bus, 0, 0), &mut received);
+        }
+        self.bridge.route_errors(at, received, out);
+        self.update_irq();
     }
 
     fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {

@@ -10,7 +10,7 @@ use std::thread;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::{Device, Status};
+use vmm_api::config::{Device, PortError, Status};
 use vmm_pci::config_space::PortType;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
@@ -98,6 +98,7 @@ impl DeviceManager {
                 port.detect_removal();
             }
         }
+        root.route_errors();
         self.sync(&root);
     }
 
@@ -210,6 +211,18 @@ impl DeviceManager {
             return Err(Error::Empty(id.into()));
         }
         self.sync(&root);
+        drop(root);
+        self.port(id)
+    }
+
+    /// As if the port detected `error`, which it reports up the hierarchy.
+    pub(crate) fn inject(&self, id: &str, error: PortError) -> Result<Status, Error> {
+        let mut root = self.root.lock().unwrap();
+        let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
+        if !port.detect(error) {
+            return Err(Error::Invalid(anyhow!("{id} cannot detect {error}")));
+        }
+        root.route_errors();
         drop(root);
         self.port(id)
     }

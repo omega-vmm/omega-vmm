@@ -3,6 +3,7 @@
 //! windows, so anything on the far side of a link, a switch included, sees
 //! only the requests a real link would carry.
 
+mod aer;
 mod bridge;
 mod bus;
 pub mod config_space;
@@ -11,6 +12,7 @@ pub mod port;
 pub mod root;
 pub mod switch;
 
+pub use aer::{ErrorMessage, Severity};
 pub use bus::Bus;
 pub use pci_irq::{Access, Irq, Msis, recording_irq};
 
@@ -97,6 +99,9 @@ pub trait PciDevice: Send + fmt::Debug {
     fn iommu(&self) -> bool {
         false
     }
+    /// Routes the Error Messages at or below this device, which is at
+    /// `at`, toward the Root Complex: appends those it sends upstream.
+    fn route_errors(&mut self, _at: Bdf, _out: &mut Vec<ErrorMessage>) {}
 }
 
 /// An address whose writes only signal `fd`, so the hypervisor can signal

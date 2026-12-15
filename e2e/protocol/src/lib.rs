@@ -43,9 +43,13 @@ impl<T: fmt::Display> fmt::Display for Line<T> {
 
 /// The steps, by the test that asks for them.
 pub mod step {
-    /// `fabric`: the host plugs a chip into sw0.1, unplugs it, plugs into
-    /// rp1 a switch with a chip in sw1.0, plugs a chip into sw1.1, kills
-    /// that chip's server, and unplugs rp1.
+    /// `fabric`, in order.
+    ///
+    /// The host injects a Receiver Error into rp0 and a Bad TLP into
+    /// sw0.0, plugs a chip into sw0.1, unplugs it, plugs into rp1 a switch
+    /// with a chip in sw1.0, plugs a chip into sw1.1, kills that chip's
+    /// server, and unplugs rp1.
+    pub const INJECT_ERRORS: &str = "inject-errors";
     pub const PLUG_SW0_1: &str = "plug-sw0.1";
     pub const UNPLUG_SW0_1: &str = "unplug-sw0.1";
     pub const PLUG_RP1: &str = "plug-rp1";

@@ -144,6 +144,18 @@ impl RootComplex {
         self.roots.iter_mut().find_map(|r| r.bus.port(id))
     }
 
+    /// Delivers the Error Messages that ports have sent to the root ports
+    /// above them. Those of integrated endpoints are lost: there is no
+    /// Root Complex Event Collector.
+    pub fn route_errors(&mut self) {
+        let mut lost = Vec::new();
+        for root in &mut self.roots {
+            if let Some(number) = root.number {
+                root.bus.route_errors(number, &mut lost);
+            }
+        }
+    }
+
     fn devices(&self) -> impl Iterator<Item = &dyn PciDevice> {
         self.roots.iter().flat_map(|r| r.bus.0.iter().map(|d| &**d))
     }

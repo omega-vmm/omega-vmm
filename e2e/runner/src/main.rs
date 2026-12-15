@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
 use e2e_protocol::step::{
-    KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1, VSOCK,
+    INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1,
+    VSOCK,
 };
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use pci_host::pattern;
@@ -137,6 +138,13 @@ fn fabric() -> Result<u8> {
         ],
     )?;
     let steps = [
+        (
+            INJECT_ERRORS,
+            vec![
+                "inject-error rp0 receiver-error".to_owned(),
+                "inject-error sw0.0 bad-tlp".to_owned(),
+            ],
+        ),
         (
             PLUG_SW0_1,
             vec![format!("plug sw0.1 --vfio-user socket={hot0}")],

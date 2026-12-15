@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use vmm_api::config::{Devices, State, Status};
+use vmm_api::config::{Devices, PortError, State, Status};
 use vmm_api::request;
 
 /// Control a running omega-vmm through its REST API (omega-vmm --api-socket), which
@@ -39,6 +39,9 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 30)]
         timeout: u64,
     },
+    /// Have PORT detect ERROR, which it reports by Advanced Error
+    /// Reporting as the guest has it configured.
+    InjectError { port: String, error: PortError },
 }
 
 fn main() -> ExitCode {
@@ -94,6 +97,15 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+        }
+        Command::InjectError { port, error } => {
+            let error = serde_json::to_value(error)?;
+            request(
+                socket,
+                "POST",
+                &format!("/v1/ports/{port}/errors"),
+                Some(&error),
+            )?;
         }
     }
     Ok(())

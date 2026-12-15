@@ -417,6 +417,40 @@ impl fmt::Display for State {
     }
 }
 
+/// An error a port can detect, to inject: one of the Correctable or
+/// Uncorrectable Error Status bits of Advanced Error Reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PortError {
+    ReceiverError,
+    BadTlp,
+    BadDllp,
+    ReplayNumRollover,
+    ReplayTimerTimeout,
+    CorrectedInternalError,
+    DataLinkProtocolError,
+    /// The link went down unexpectedly; a downstream port's only.
+    SurpriseDownError,
+    PoisonedTlpReceived,
+    FlowControlProtocolError,
+    CompletionTimeout,
+    CompleterAbort,
+    UnexpectedCompletion,
+    ReceiverOverflow,
+    MalformedTlp,
+    UnsupportedRequestError,
+    /// A downstream port's only.
+    AcsViolation,
+    UncorrectableInternalError,
+}
+
+impl fmt::Display for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = clap::ValueEnum::to_possible_value(self).expect("every error has a name");
+        f.write_str(name.get_name())
+    }
+}
+
 /// Where a console goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsoleOutput {

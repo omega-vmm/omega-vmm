@@ -8,6 +8,8 @@
 //!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it
 //!   DELETE /v1/ports/{id}/device   press the attention button; the port is
 //!                                  `ejecting` until the guest powers it off
+//!   POST   /v1/ports/{id}/errors   the port detects an error, such as
+//!                                  `"bad-tlp"`, and reports it by AER
 //!
 //! Errors are `{"error": "<why>"}`.
 
@@ -20,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use tiny_http::{Header, Response, Server};
-use vmm_api::config::{Device, Vm};
+use vmm_api::config::{Device, PortError, Vm};
 
 pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> Result<()> {
     drop(std::fs::remove_file(path));
@@ -81,7 +83,14 @@ fn handle(
         ("DELETE", ["v1", "ports", id, "device"]) => {
             device_manager.unplug(id).map(|p| (202, json(p)))
         }
-        (_, ["v1", "vm" | "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device"]) => {
+        ("POST", ["v1", "ports", id, "errors"]) => serde_json::from_str::<PortError>(body)
+            .map_err(|e| Error::Invalid(e.into()))
+            .and_then(|error| device_manager.inject(id, error))
+            .map(|p| (200, json(p))),
+        (
+            _,
+            ["v1", "vm" | "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device" | "errors"],
+        ) => {
             return error(405, format!("{method} {url} is not allowed"));
         }
         _ => return error(404, format!("no resource {url}")),
@@ -178,6 +187,10 @@ mod tests {
         assert_eq!(status("PUT", "/v1/ports/rp0/device", rp), 400);
         assert_eq!(status("PUT", "/v1/ports/rp9/device", rp), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0", ""), 405);
+        assert_eq!(status("POST", "/v1/ports/rp0/errors", r#""bad-tlp""#), 200);
+        assert_eq!(status("POST", "/v1/ports/rp0/errors", r#""bad""#), 400);
+        assert_eq!(status("POST", "/v1/ports/rp9/errors", r#""bad-tlp""#), 404);
+        assert_eq!(status("GET", "/v1/ports/rp0/errors", ""), 405);
         assert_eq!(status("POST", "/v1/vm", ""), 405);
         assert_eq!(status("GET", "/v2/vm", ""), 404);
     }

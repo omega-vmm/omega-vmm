@@ -1,22 +1,52 @@
+use super::aer::{Aer, ErrorMessage};
 use super::config_space::{ConfigSpace, PciId, PortType};
 use super::{Access, Bdf, ConfigRequest};
 use log::warn;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
+use vmm_api::config::PortError;
 
-/// The type 1 header and PCI Express Capability every switch port and root
-/// port has, and the routing they imply.
+/// The type 1 header, PCI Express Capability and Advanced Error Reporting
+/// every switch port and root port has, and the routing they imply.
 #[derive(Debug)]
 pub(super) struct Bridge {
     pub cfg: ConfigSpace,
     pcie: u16,
+    aer: Aer,
 }
 
 impl Bridge {
     pub(super) fn new(id: PciId, kind: PortType, port: u8, slot: Option<u16>) -> Self {
         let mut cfg = ConfigSpace::bridge(id);
         let pcie = cfg.pcie_cap(kind, port, slot);
-        Self { cfg, pcie }
+        let aer = Aer::new(&mut cfg, pcie, kind);
+        Self { cfg, pcie, aer }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.cfg.reset();
+        self.aer.reset();
+    }
+
+    /// False if the port cannot detect `error`.
+    pub(super) fn detect(&mut self, error: PortError) -> bool {
+        self.aer.detect(&mut self.cfg, error)
+    }
+
+    /// Routes Error Messages: this bridge's, at `at`, and those `received`
+    /// from below.
+    pub(super) fn route_errors(
+        &mut self,
+        at: Bdf,
+        received: Vec<ErrorMessage>,
+        out: &mut Vec<ErrorMessage>,
+    ) {
+        self.aer.route(&mut self.cfg, at, received, out);
+    }
+
+    /// Whether a root port is to interrupt for errors received.
+    pub(super) fn error_interrupt(&mut self) -> bool {
+        self.aer.interrupt(&self.cfg)
     }
 
     /// Accesses the bridge's own registers; true if a write starts a

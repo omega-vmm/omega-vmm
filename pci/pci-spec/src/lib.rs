@@ -17,6 +17,8 @@ pub const EXT_CAPS: u16 = 0x100;
 
 /// Type 1 (bridge) header registers.
 pub const BUS_NUMBERS: u16 = 0x18;
+/// I/O Base and Limit, and in its upper half Secondary Status.
+pub const SECONDARY_STATUS: u16 = 0x1c;
 pub const MEM_WINDOW: u16 = 0x20;
 pub const PREF_WINDOW: u16 = 0x24;
 pub const PREF_BASE_HI: u16 = 0x28;
@@ -25,7 +27,12 @@ pub const BRIDGE_CONTROL: u16 = 0x3c;
 
 pub const CMD_MEM: u32 = 1 << 1;
 pub const CMD_BUS_MASTER: u32 = 1 << 2;
+pub const CMD_SERR: u32 = 1 << 8;
 pub const STATUS_CAP_LIST: u32 = 1 << 20;
+/// Signaled System Error in Status; Received System Error in Secondary
+/// Status.
+pub const STATUS_SYSTEM_ERROR: u32 = 1 << 30;
+pub const BRIDGE_SERR: u32 = 1 << 17;
 pub const HEADER_TYPE: u32 = 0x7f << 16;
 pub const BRIDGE_SBR: u32 = 1 << 22;
 pub const BAR_IO: u32 = 0b1;
@@ -35,6 +42,7 @@ pub const CAP_MSI: u8 = 0x05;
 pub const CAP_VENDOR: u8 = 0x09;
 pub const CAP_PCIE: u8 = 0x10;
 pub const CAP_MSIX: u8 = 0x11;
+pub const EXT_CAP_AER: u16 = 0x01;
 pub const EXT_CAP_ACS: u16 = 0x0d;
 pub const EXT_CAP_ARI: u16 = 0x0e;
 pub const EXT_CAP_SRIOV: u16 = 0x10;
@@ -56,7 +64,17 @@ pub mod pcie {
     pub const LEN: u16 = 0x3c;
 
     pub const LINK_ACTIVE: u32 = 1 << 29;
+    pub const SURPRISE_DOWN_REPORTING: u32 = 1 << 19;
     pub const ARI_FORWARDING: u32 = 1 << 5;
+
+    /// Device Control's Correctable, Non-Fatal and Fatal Error Reporting
+    /// Enables; in Device Status, the same errors Detected, then
+    /// Unsupported Request Detected.
+    pub const COR_ERR: u32 = 1 << 0;
+    pub const NONFATAL_ERR: u32 = 1 << 1;
+    pub const FATAL_ERR: u32 = 1 << 2;
+    pub const DETECTED_SHIFT: u32 = 16;
+    pub const UR_DETECTED: u32 = 1 << 19;
 
     /// Slot Control, and in its upper half Slot Status.
     pub const SLOT_ABP: u32 = 1 << 0;
@@ -89,6 +107,34 @@ pub mod msix {
     /// The Vector Control word of an entry, and its mask bit.
     pub const ENTRY_CONTROL: usize = 12;
     pub const ENTRY_MASKED: u32 = 1;
+}
+
+/// The Advanced Error Reporting Extended Capability.
+pub mod aer {
+    pub const UNCOR_STATUS: u16 = 0x04;
+    pub const UNCOR_MASK: u16 = 0x08;
+    pub const UNCOR_SEVERITY: u16 = 0x0c;
+    pub const COR_STATUS: u16 = 0x10;
+    pub const COR_MASK: u16 = 0x14;
+    /// Advanced Error Capabilities and Control: the First Error Pointer.
+    pub const CAP_CTRL: u16 = 0x18;
+    pub const ROOT_COMMAND: u16 = 0x2c;
+    pub const ROOT_STATUS: u16 = 0x30;
+    /// The first `ERR_COR`'s Requester ID, and in the upper half the first
+    /// `ERR_FATAL`'s or `ERR_NONFATAL`'s.
+    pub const SOURCE_ID: u16 = 0x34;
+    /// Without the root port registers.
+    pub const LEN: u16 = 0x2c;
+    pub const ROOT_LEN: u16 = 0x38;
+
+    /// Root Error Status.
+    pub const ROOT_COR: u32 = 1 << 0;
+    pub const ROOT_MULTIPLE_COR: u32 = 1 << 1;
+    pub const ROOT_UNCOR: u32 = 1 << 2;
+    pub const ROOT_MULTIPLE_UNCOR: u32 = 1 << 3;
+    pub const ROOT_FIRST_FATAL: u32 = 1 << 4;
+    pub const ROOT_NONFATAL: u32 = 1 << 5;
+    pub const ROOT_FATAL: u32 = 1 << 6;
 }
 
 /// The ACS Extended Capability: ACS Capability, and in its upper half ACS

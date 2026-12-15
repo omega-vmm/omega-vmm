@@ -5,11 +5,11 @@ use super::switch::Switch;
 use super::{
     Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, recording_irq,
 };
-use pci_spec::{self as spec, pcie};
+use pci_spec::{self as spec, aer, pcie};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use vmm_api::config::State;
+use vmm_api::config::{PortError, State};
 
 const EP: PciId = PciId {
     vendor: 0x1234,
@@ -444,11 +444,126 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
     assert!(msis.lock().unwrap().is_empty(), "still there");
     gone.store(true, Ordering::Relaxed);
     rc.port("rp0").unwrap().detect_removal();
+    rc.route_errors();
     assert_eq!(msis.lock().unwrap().len(), 1);
+    let errors = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    assert_eq!(errors, 1 << 5, "Surprise Down");
     let status = read(&mut rc, root, pcie + pcie::SLOTCTL) >> 16;
     assert_eq!(status & 0x148, 0x108, "absent; presence and link changed");
     let link = read(&mut rc, root, pcie + pcie::LINKCTL);
     assert_eq!(link & pcie::LINK_ACTIVE, 0);
     let port = rc.port("rp0").unwrap();
     assert_eq!(port.status(None).state, State::Empty);
+}
+
+const AER: u16 = spec::EXT_CAPS;
+
+/// Enables `port`'s MSI and the interrupts of its Root Error Command.
+fn enable_error_interrupts(rc: &mut RootComplex, port: Bdf) {
+    let pcie = read(rc, port, spec::CAP_PTR) as u16;
+    let msi = (read(rc, port, pcie) >> 8 & 0xff) as u16;
+    write(rc, port, msi + 4, 0xfee0_0000);
+    write(rc, port, msi, 1 << 16);
+    write(rc, port, AER + aer::ROOT_COMMAND, 0x7);
+}
+
+/// Device Control, and in the upper half Device Status.
+fn devctl(rc: &mut RootComplex, f: Bdf) -> u16 {
+    read(rc, f, spec::CAP_PTR) as u16 + pcie::DEVCTL
+}
+
+/// Sets Device Control's error reporting enables `enables`.
+fn report_errors(rc: &mut RootComplex, f: Bdf, enables: u32) {
+    let devctl = devctl(rc, f);
+    let value = read(rc, f, devctl) & 0xffff | enables;
+    write(rc, f, devctl, value);
+}
+
+#[test]
+fn errors_cross_a_switch_to_the_root_port() {
+    let (irq, msis) = recording_irq();
+    let mut rp = Port::root("rp0", 3, irq.clone(), false);
+    rp.insert(Box::new(Switch::new("sw0", 2, 1, &irq)));
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(rp)).unwrap();
+    rc.number_buses().unwrap();
+    let (root, up, down) = (Bdf::new(0, 1, 0), Bdf::new(1, 0, 0), Bdf::new(2, 0, 0));
+    assert_eq!(
+        read(&mut rc, up, AER) & 0xffff,
+        u32::from(spec::EXT_CAP_AER)
+    );
+    enable_error_interrupts(&mut rc, root);
+    let inject = |rc: &mut RootComplex, error| {
+        assert!(rc.port("sw0.0").unwrap().detect(error));
+        rc.route_errors();
+        read(rc, root, AER + aer::ROOT_STATUS)
+    };
+
+    assert_eq!(inject(&mut rc, PortError::BadTlp), 0, "reporting disabled");
+    assert_eq!(read(&mut rc, down, AER + aer::COR_STATUS), 1 << 6);
+    let at = devctl(&mut rc, down);
+    let devsta = read(&mut rc, down, at);
+    assert_eq!(devsta >> 16, 1, "Correctable Error Detected");
+    report_errors(&mut rc, down, pcie::COR_ERR);
+    assert_eq!(
+        inject(&mut rc, PortError::ReceiverError),
+        0,
+        "the switch does not forward it"
+    );
+    for bridge in [up, root] {
+        write(&mut rc, bridge, spec::BRIDGE_CONTROL, spec::BRIDGE_SERR);
+    }
+    assert_eq!(inject(&mut rc, PortError::BadDllp), aer::ROOT_COR);
+    assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0200);
+    assert_eq!(msis.lock().unwrap().len(), 1);
+    assert_eq!(
+        inject(&mut rc, PortError::ReplayTimerTimeout),
+        aer::ROOT_COR | aer::ROOT_MULTIPLE_COR
+    );
+    assert_eq!(msis.lock().unwrap().len(), 1, "until software clears it");
+    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    assert_eq!(inject(&mut rc, PortError::BadTlp), aer::ROOT_COR);
+    assert_eq!(msis.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_root_port_logs_its_own_uncorrectable_errors() {
+    let (irq, msis) = recording_irq();
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+        .unwrap();
+    let root = Bdf::new(0, 1, 0);
+    enable_error_interrupts(&mut rc, root);
+    report_errors(&mut rc, root, pcie::NONFATAL_ERR | pcie::FATAL_ERR);
+    let inject = |rc: &mut RootComplex, error| {
+        assert!(rc.port("rp0").unwrap().detect(error));
+        rc.route_errors();
+        read(rc, root, AER + aer::ROOT_STATUS)
+    };
+
+    let nonfatal = aer::ROOT_UNCOR | aer::ROOT_NONFATAL;
+    assert_eq!(
+        inject(&mut rc, PortError::UnsupportedRequestError),
+        nonfatal
+    );
+    assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0008 << 16);
+    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 20);
+    let both = nonfatal | aer::ROOT_MULTIPLE_UNCOR | aer::ROOT_FATAL;
+    assert_eq!(inject(&mut rc, PortError::MalformedTlp), both);
+    assert_eq!(
+        inject(&mut rc, PortError::UncorrectableInternalError),
+        both,
+        "masked"
+    );
+    let errors = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    assert_eq!(errors, 1 << 22 | 1 << 20 | 1 << 18);
+    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 20, "first");
+    let at = devctl(&mut rc, root);
+    let devsta = read(&mut rc, root, at);
+    assert_eq!(
+        devsta >> 16,
+        0b1110,
+        "non-fatal, fatal, unsupported request"
+    );
+    assert_eq!(msis.lock().unwrap().len(), 1);
 }
