@@ -57,9 +57,13 @@ pub mod step {
     pub const KILL_SW1_1: &str = "kill-sw1.1";
     pub const UNPLUG_RP1: &str = "unplug-rp1";
 
-    /// `chip`: the guest on a link but link 0 is ready for link 0's, which
-    /// the host then boots; it runs until link 0's is done.
+    /// `chip`: the guest on a link but link 0 is ready for link 0's.
+    ///
+    /// The host then boots link 0's. Once it is done, the host writes
+    /// `DONE` on the console of each other link's guest, which finishes its
+    /// checks.
     pub const READY: &str = "ready";
+    pub const DONE: &str = "done";
 
     /// `virtio`: the host counts the tap queues virtio-net attached, while the
     /// guest holds them.

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
 use e2e_protocol::step::{
-    INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, READY, UNPLUG_RP1,
+    DONE, INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, READY, UNPLUG_RP1,
     UNPLUG_SW0_1, VSOCK,
 };
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
@@ -16,7 +16,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,9 +37,9 @@ enum Test {
     /// `--pcie-link` says, and CHECK, the `e2e-guest` command that checks
     /// it. `cargo chip e2e` runs this.
     ///
-    /// A chip of more links has a guest on each, which boots first, asks
-    /// for step `ready` before link 0's boots, and runs until link 0's is
-    /// done.
+    /// A chip of more links has a guest on each, which boots first and asks
+    /// for step `ready` before link 0's boots; once link 0's is done, each
+    /// is told `done` on its console, finishes its checks and exits.
     Chip {
         /// intel for a chip with Address Translation Services, which
         /// virtio-iommu lacks.
@@ -50,6 +50,10 @@ enum Test {
         /// The name and check of each link but link 0, in order.
         #[arg(long = "link", value_name = "NAME=CHECK", value_parser = link)]
         links: Vec<(String, String)>,
+        /// A link whose guest is Ubuntu's cloud image, as `ubuntu`'s, with
+        /// the out-of-tree drivers and `e2e-guest` on its seed disk.
+        #[arg(long, value_name = "NAME")]
+        ubuntu: Vec<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         server: Vec<String>,
     },
@@ -85,8 +89,9 @@ fn main() -> ExitCode {
             iommu,
             check,
             links,
+            ubuntu,
             server,
-        } => chip(&iommu, &check, &links, &server),
+        } => chip(&iommu, &check, &links, &ubuntu, &server),
         Test::Fabric => fabric(),
         Test::P2p => p2p(),
         Test::Vfio { device } => vfio(&device),
@@ -108,7 +113,13 @@ fn link(arg: &str) -> Result<(String, String), &'static str> {
     Ok((name.to_owned(), check.to_owned()))
 }
 
-fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String]) -> Result<u8> {
+fn chip(
+    iommu: &str,
+    check: &str,
+    links: &[(String, String)],
+    ubuntu: &[String],
+    server: &[String],
+) -> Result<u8> {
     let program = Path::new(&server[0]);
     let name = program.file_name().context("a server program")?;
     let mut run = Run::new(&name.to_string_lossy())?;
@@ -131,7 +142,14 @@ fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String])
             "--pcie-link",
             &link,
         ];
-        run.boot_as(console, &format!("e2e-guest {check}"), &args)
+        match console {
+            Some(name) if ubuntu.iter().any(|u| u == name) => {
+                let mut vmm = run.ubuntu(name, &ubuntu_check(check), &guest_files()?)?;
+                vmm.args(args);
+                run.start_as(console, vmm)
+            }
+            _ => run.boot_as(console, &format!("e2e-guest {check}"), &args),
+        }
     };
     let mut others = Vec::new();
     for ((name, check), addr) in links.iter().zip(&addrs[1..]) {
@@ -142,7 +160,7 @@ fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String])
         }
         others.push(vm);
     }
-    let status = boot(&run, None, check, &addrs[0])?.wait()?;
+    let mut status = boot(&run, None, check, &addrs[0])?.wait()?;
     for ((name, _), vm) in links.iter().zip(&mut others) {
         if vm.child.try_wait()?.is_some() {
             println!(
@@ -151,8 +169,45 @@ fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String])
             );
             return Ok(1);
         }
+        vm.tell(DONE)?;
+        let other = vm.wait()?;
+        if status == 0 {
+            status = other;
+        }
     }
     Ok(status)
+}
+
+/// cloud-init's configuration of a link's guest on Ubuntu: it loads the
+/// drivers on its seed disk, once udev has settled runs `e2e-guest CHECK`
+/// with the console for its input and output, and powers off.
+fn ubuntu_check(check: &str) -> String {
+    format!(
+        r#"#cloud-config
+runcmd:
+  - |
+    exec > /dev/ttyS0 2>&1 < /dev/ttyS0
+    mkdir -p /run/e2e
+    mount -o ro /dev/disk/by-label/cidata /run/e2e
+    for ko in /run/e2e/*.ko; do insmod "$ko"; done
+    udevadm settle
+    /run/e2e/e2e-guest {check}
+    echo "e2e: exit $?"
+  - systemctl poweroff --force
+"#
+    )
+}
+
+/// `e2e-guest` and the out-of-tree drivers, as `make guest` builds them.
+fn guest_files() -> Result<Vec<PathBuf>> {
+    let top = Path::new(TOP);
+    let mut files = vec![top.join("target/x86_64-unknown-linux-musl/release/e2e-guest")];
+    for driver in fs::read_dir(top.join("drivers"))? {
+        let driver = driver?.path();
+        let name = driver.file_name().context("a driver")?.to_owned();
+        files.push(driver.join(name).with_extension("ko"));
+    }
+    Ok(files)
 }
 
 /// The hierarchy `e2e-guest fabric` describes, hot-plugging at each step it
@@ -447,39 +502,14 @@ runcmd:
   - systemctl poweroff --force
 "#;
 
-/// Without a NIC, nothing waits for the network.
-const UBUNTU_CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 systemd.mask=systemd-networkd-wait-online.service";
+/// Without a NIC, nothing waits for the network; and no getty takes the
+/// console's input from a check.
+const UBUNTU_CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 \
+    systemd.mask=systemd-networkd-wait-online.service systemd.mask=serial-getty@ttyS0.service";
 
 fn ubuntu() -> Result<u8> {
-    let image = Path::new(TOP).join("build/cloudimg");
     let run = Run::new("ubuntu")?;
-    let disk = run.tmp.join("disk.raw");
-    let copied = Command::new("cp")
-        .args(["--reflink=auto", "--sparse=always"])
-        .arg(image.join("disk.raw"))
-        .arg(&disk)
-        .status()?;
-    ensure!(copied.success(), "copying {}", image.display());
-    let user_data = run.tmp.join("user-data");
-    fs::write(&user_data, UBUNTU_USER_DATA)?;
-    let seed = run.tmp.join("seed.img");
-    let seeded = Command::new("cloud-localds")
-        .arg(&seed)
-        .arg(&user_data)
-        .status()
-        .context("cloud-localds")?;
-    ensure!(seeded.success(), "cloud-localds");
-    let mut vmm = Command::new(release("omega-vmm"));
-    vmm.arg("--kernel")
-        .arg(image.join("vmlinuz"))
-        .arg("--initramfs")
-        .arg(image.join("initrd"))
-        .args(["--cmdline", UBUNTU_CMDLINE, "--cpus", "2", "--memory", "2G"])
-        .args(["--root-port", "id=rp0", "--root-port", "id=rp1"])
-        .arg("--disk")
-        .arg(format!("path={},bus=rp0", disk.display()))
-        .arg("--disk")
-        .arg(format!("path={},readonly=on,bus=rp1", seed.display()));
+    let vmm = run.ubuntu("ubuntu", UBUNTU_USER_DATA, &[])?;
     run.start(vmm)?.wait()
 }
 
@@ -539,6 +569,48 @@ impl Run {
         Ok(())
     }
 
+    /// omega-vmm booting a copy of Ubuntu's cloud image, thrown away after,
+    /// from its own kernel and initrd; its disk on root port rp1, and on
+    /// rp2 a seed disk of cloud-init's `user_data` and `files`.
+    fn ubuntu(&self, name: &str, user_data: &str, files: &[PathBuf]) -> Result<Command> {
+        let image = Path::new(TOP).join("build/cloudimg");
+        let disk = self.tmp.join(format!("{name}-disk.raw"));
+        let copied = Command::new("cp")
+            .args(["--reflink=auto", "--sparse=always"])
+            .arg(image.join("disk.raw"))
+            .arg(&disk)
+            .status()?;
+        ensure!(copied.success(), "copying {}", image.display());
+        let dir = self.tmp.join(format!("{name}-seed"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("user-data"), user_data)?;
+        fs::write(dir.join("meta-data"), format!("instance-id: {name}\n"))?;
+        for file in files {
+            let to = dir.join(file.file_name().context("a file name")?);
+            fs::copy(file, to).with_context(|| file.display().to_string())?;
+        }
+        let seed = self.tmp.join(format!("{name}-seed.iso"));
+        let made = Command::new("genisoimage")
+            .args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"])
+            .arg(&seed)
+            .arg(&dir)
+            .status()
+            .context("genisoimage")?;
+        ensure!(made.success(), "genisoimage");
+        let mut vmm = Command::new(release("omega-vmm"));
+        vmm.arg("--kernel")
+            .arg(image.join("vmlinuz"))
+            .arg("--initramfs")
+            .arg(image.join("initrd"))
+            .args(["--cmdline", UBUNTU_CMDLINE, "--cpus", "2", "--memory", "2G"])
+            .args(["--root-port", "id=rp1", "--root-port", "id=rp2"])
+            .arg("--disk")
+            .arg(format!("path={},bus=rp1", disk.display()))
+            .arg("--disk")
+            .arg(format!("path={},readonly=on,bus=rp2", seed.display()));
+        Ok(vmm)
+    }
+
     /// Boots the guest image, running `command`, with `args` for vmm.
     fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
         self.boot_as(None, command, args)
@@ -567,10 +639,11 @@ impl Run {
     /// after `NAME: `.
     fn start_as(&self, console: Option<&str>, mut vmm: Command) -> Result<Vm> {
         let mut child = vmm
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("omega-vmm")?;
+        let stdin = child.stdin.take().context("vmm's input")?;
         let stdout = child.stdout.take().context("vmm's output")?;
         let (log, prefix) = console.map_or_else(
             || ("console.log".to_owned(), String::new()),
@@ -597,6 +670,7 @@ impl Run {
         let deadline = Instant::now() + TIMEOUT;
         Ok(Vm {
             child,
+            stdin,
             lines: rx,
             deadline,
             status: None,
@@ -617,6 +691,8 @@ impl Drop for Run {
 
 struct Vm {
     child: Child,
+    /// The guest's console input.
+    stdin: ChildStdin,
     lines: Receiver<String>,
     deadline: Instant,
     /// The guest's exit status, once it gives it.
@@ -624,6 +700,12 @@ struct Vm {
 }
 
 impl Vm {
+    /// Writes `line` on the guest's console.
+    fn tell(&mut self, line: &str) -> Result<()> {
+        writeln!(self.stdin, "{line}")?;
+        Ok(())
+    }
+
     /// Reads the console until the guest asks for step `name`, or, for
     /// none, until it gives its exit status; false if it stopped first.
     fn step(&mut self, name: Option<&str>) -> bool {

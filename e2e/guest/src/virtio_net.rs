@@ -6,6 +6,9 @@ use crate::pci;
 use anyhow::{Context, Result, ensure};
 use std::process::Command;
 
+/// The echo requests `run` sends.
+pub(crate) const PINGS: u64 = 3 + 3 + 50;
+
 pub(crate) fn run() -> Result<()> {
     let dev = pci::find("0x1af4", "0x1041")?;
     expect("driver", &pci::driver(&dev), "virtio-pci")?;
