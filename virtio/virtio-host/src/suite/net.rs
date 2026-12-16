@@ -27,7 +27,7 @@ pub fn nop<F: Function>(d: &mut Driver<F>) -> (Vec<Buf>, u32) {
     (vec![d.data(&b, 0)], 0)
 }
 
-const SIZES: [usize; 8] = [14, 15, 16, 17, 60, 61, 1000, FRAME_MAX];
+const SIZES: [usize; 12] = [14, 15, 16, 17, 60, 61, 63, 64, 65, 128, 1000, FRAME_MAX];
 
 /// 5.1.4.1: `status` holds only the bits defined, `VIRTIO_NET_S_ANNOUNCE`
 /// only with `VIRTIO_NET_F_GUEST_ANNOUNCE`.
