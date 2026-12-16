@@ -16,6 +16,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use virtio_bindings::virtio_ids::VIRTIO_ID_VSOCK;
+use virtio_spec::features::bit;
 use virtio_spec::vsock::{
     F_STREAM, HOST_CID, Header, OP_CREDIT_REQUEST, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE,
     OP_RST, OP_RW, OP_SHUTDOWN, SHUTDOWN_F_RECEIVE, SHUTDOWN_F_SEND, TYPE_STREAM,
@@ -25,7 +26,7 @@ use vmm_api::config;
 use vmm_sys_util::epoll::EventSet;
 
 const QUEUE_SIZES: [u16; 3] = [256; 3];
-pub(super) const FEATURES: u64 = 1 << F_STREAM;
+pub(super) const FEATURES: u64 = bit(F_STREAM);
 /// What the device holds of each connection's stream from the guest.
 const BUF_ALLOC: u32 = 256 << 10;
 /// The first host port a host program's connection gets.

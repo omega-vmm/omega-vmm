@@ -72,6 +72,21 @@ impl Port {
         self.bridge.reg(pcie::LINKCTL) & pcie::LINK_ACTIVE != 0
     }
 
+    /// The device in the slot, if its link is up.
+    fn below(&self) -> Option<&dyn PciDevice> {
+        self.link.as_deref().filter(|_| self.link_up())
+    }
+
+    fn below_mut(&mut self) -> Option<&mut (dyn PciDevice + 'static)> {
+        let up = self.link_up();
+        self.link.as_deref_mut().filter(|_| up)
+    }
+
+    /// Where the device in the slot is: device 0 on the secondary bus.
+    fn below_at(&self) -> Option<Bdf> {
+        self.bridge.secondary().map(|bus| Bdf::new(bus, 0, 0))
+    }
+
     fn slot_event(&mut self, events: u32, on: bool) {
         self.bridge.update(pcie::SLOTCTL, events << 16, on);
     }
@@ -174,7 +189,12 @@ impl Port {
     fn update_irq(&mut self) {
         let slot = self.bridge.reg(pcie::SLOTCTL);
         let (ctl, status) = (slot & 0xffff, slot >> 16);
-        let enabled = ctl & 0x1f | (ctl >> 12 & 1) << 8;
+        let dllsc = if ctl & pcie::SLOT_DLLSCE != 0 {
+            pcie::SLOT_DLLSC
+        } else {
+            0
+        };
+        let enabled = ctl & 0x1f | dllsc;
         let hot_plug = ctl & pcie::SLOT_HPIE != 0 && status & enabled != 0;
         let error = self.bridge.error_interrupt();
         if (hot_plug && !self.asserted || error)
@@ -226,8 +246,8 @@ impl PciDevice for Port {
             }
             ConfigRequest::Type0 { .. } => false,
             ConfigRequest::Type1(bdf) => {
-                let to = self.bridge.route(bdf).filter(|_| self.link_up());
-                match (to, &mut self.link) {
+                let to = self.bridge.route(bdf);
+                match (to, self.below_mut()) {
                     (Some(to), Some(dev)) => dev.config_request(to, off, access),
                     _ => false,
                 }
@@ -236,11 +256,9 @@ impl PciDevice for Port {
     }
 
     fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
-        let forwards = self.bridge.forwards(addr) && self.link_up();
-        forwards
+        self.bridge.forwards(addr)
             && self
-                .link
-                .as_mut()
+                .below_mut()
                 .is_some_and(|d| d.memory_request(addr, access))
     }
 
@@ -285,7 +303,7 @@ impl PciDevice for Port {
     }
 
     fn doorbells(&self, out: &mut Vec<Doorbell>) {
-        if let Some(dev) = self.link.as_ref().filter(|_| self.link_up()) {
+        if let Some(dev) = self.below() {
             let from = out.len();
             dev.doorbells(out);
             forwarded(&self.bridge, out, from);
@@ -293,10 +311,10 @@ impl PciDevice for Port {
     }
 
     fn requesters(&self, _at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        if let Some(dev) = self.link.as_ref().filter(|_| self.link_up())
-            && let Some(bus) = self.bridge.secondary()
+        if let Some(dev) = self.below()
+            && let Some(at) = self.below_at()
         {
-            dev.requesters(Bdf::new(bus, 0, 0), out);
+            dev.requesters(at, out);
         }
     }
 
@@ -305,23 +323,21 @@ impl PciDevice for Port {
     }
 
     fn routing(&self) -> Option<routing::Node> {
-        let below = self.link.as_ref().filter(|_| self.link_up());
         Some(routing::Node::Port {
             id: self.id.clone(),
             bridge: self.bridge.routing(),
             acs: self.bridge.cfg.u32(self.acs + acs::CAP) >> 16,
             iommu: self.iommu,
-            below: below.and_then(|d| d.routing()).map(Box::new),
+            below: self.below().and_then(PciDevice::routing).map(Box::new),
         })
     }
 
     fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
         let mut received = Vec::new();
-        let up = self.link_up();
-        if let Some(dev) = self.link.as_mut().filter(|_| up)
-            && let Some(bus) = self.bridge.secondary()
+        if let Some(at) = self.below_at()
+            && let Some(dev) = self.below_mut()
         {
-            dev.route_errors(Bdf::new(bus, 0, 0), &mut received);
+            dev.route_errors(at, &mut received);
         }
         self.bridge.route_errors(at, received, out);
         self.update_irq();
@@ -330,8 +346,7 @@ impl PciDevice for Port {
     fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {
         out.push(self.status(at));
         if let Some(dev) = &self.link {
-            let below = self.bridge.secondary().map(|bus| Bdf::new(bus, 0, 0));
-            dev.ports(below, out);
+            dev.ports(self.below_at(), out);
         }
     }
 }

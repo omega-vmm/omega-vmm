@@ -15,11 +15,11 @@ pub use blk::Blk;
 pub use console::Console;
 pub use iommu::{Endpoints, Iommu};
 pub use net::Net;
-pub(crate) use queue::pieces;
-pub use queue::{Broken, DescriptorChain, IoVecs, Virtqueue};
+pub use queue::Virtqueue;
+pub(crate) use queue::{Broken, DescriptorChain, IoVecs, pieces};
 pub use vsock::Vsock;
-pub(crate) use worker::readable;
-pub use worker::{Handler, Poll, Worker};
+pub use worker::Worker;
+pub(crate) use worker::{Handler, Poll, readable};
 
 use log::{debug, warn};
 use pci_irq::msix::{Location, Msix};
@@ -33,13 +33,14 @@ use virtio_bindings::virtio_config::{
 };
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::{Queue, QueueT};
+use virtio_spec::features::bit;
 use virtio_spec::platform::REQUIRED;
 use virtio_spec::transport::common::{
     CONFIG_GENERATION, CONFIG_MSIX_VECTOR, DEVICE_FEATURE, DEVICE_FEATURE_SELECT, DEVICE_STATUS,
     DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
     QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
 };
-use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR};
+use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, VENDOR_ID, device_id};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
@@ -47,7 +48,10 @@ use vmm_pci::dma::{self, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
-const VENDOR: u16 = 0x1af4;
+/// What every device offers: the features the platform requires, and the
+/// ring features `Virtqueue` implements.
+pub(crate) const COMMON_FEATURES: u64 =
+    REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX) | bit(VIRTIO_RING_F_INDIRECT_DESC);
 const BAR_SIZE: u64 = 0x8000;
 const COMMON: u64 = 0x0000;
 const ISR: u64 = 0x1000;
@@ -182,12 +186,12 @@ impl VirtioPci {
         irq: Irq,
     ) -> io::Result<Self> {
         let id = PciId {
-            vendor: VENDOR,
-            device: 0x1040 + dev.device_type() as u16,
+            vendor: VENDOR_ID,
+            device: device_id(dev.device_type()),
             class: dev.class_code(),
             revision: 1,
         };
-        let mut cfg = ConfigSpace::endpoint(id, VENDOR, id.device);
+        let mut cfg = ConfigSpace::endpoint(id, VENDOR_ID, id.device);
         cfg.pcie_cap(kind, 0, None);
         cfg.bar(spec::BAR0, BAR_SIZE, 0);
         let n = dev.queue_max_sizes().len();
@@ -268,11 +272,8 @@ impl VirtioPci {
         self.irq.reset();
     }
 
-    /// The ring features `Virtqueue` implements for every device, and the
-    /// device's own.
     fn device_features(&self) -> u64 {
-        let ring = 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
-        self.dev.features() | REQUIRED | ring
+        self.dev.features() | COMMON_FEATURES
     }
 
     fn status(&self) -> u8 {
@@ -319,7 +320,7 @@ impl VirtioPci {
                 warn!("queue {index}: invalid size or alignment");
                 return self.irq.needs_reset();
             }
-            queue.set_event_idx(features & 1 << VIRTIO_RING_F_EVENT_IDX != 0);
+            queue.set_event_idx(features & bit(VIRTIO_RING_F_EVENT_IDX) != 0);
             queue.set_ready(r.enable);
             let kick = Arc::clone(&self.kicks[index]);
             let irq = self.irq.clone();

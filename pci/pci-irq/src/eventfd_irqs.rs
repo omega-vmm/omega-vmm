@@ -88,7 +88,7 @@ impl EventfdIrqs {
         let msi = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSI)
             .map(|at| Cap::new(at, Msi::new(at, irq.clone())));
         let msix = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSIX).map(|at| {
-            let vectors = (f.config_u32(at) >> 16 & 0x7ff) as u16 + 1;
+            let vectors = spec::msix::table_size(f.config_u32(at)) as u16;
             let table = Location::from_register(f.config_u32(at + spec::msix::TABLE));
             let pba = Location::from_register(f.config_u32(at + spec::msix::PBA));
             Cap::new(at, Msix::new(vectors, table, pba, irq.clone()))

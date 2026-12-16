@@ -27,10 +27,14 @@ pub trait Host {
     fn route_completion(&mut self, cpl: Completion) {
         warn!("dropped: {cpl} for {}", cpl.requester);
     }
-    /// False if `requester` cannot read all of it.
+    /// Reads `data` from memory at `addr`; false if `requester` cannot
+    /// read all of it.
     fn read(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool;
+    /// Writes `data` to memory at `addr`.
     fn write(&mut self, requester: Bdf, addr: u64, data: &[u8]);
+    /// Whether `addr` is in the MSI window.
     fn is_msi(&self, addr: u64) -> bool;
+    /// Delivers the MSI of `data` written to `addr`.
     fn msi(&mut self, addr: u64, data: u32);
     /// The translation of the page at `addr`; `Translation::NONE` if
     /// unmapped. None without a Translation Agent: Unsupported Request.
@@ -38,10 +42,12 @@ pub trait Host {
         _ = (requester, addr, write);
         None
     }
+    /// `read`, at a translated address.
     fn read_translated(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
         _ = (requester, addr, data);
         false
     }
+    /// `write`, at a translated address.
     fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
         warn!(
             "dropped: translated MWr {addr:#x} {} bytes from {requester}",
@@ -157,7 +163,7 @@ fn failed(req: &DeviceRequest, status: CplStatus) -> Vec<Vec<u32>> {
         requester,
         tag,
         lower_addr: addr as u8,
-        data: Vec::new(),
+        ..Completion::default()
     };
     vec![cpl.encode()]
 }

@@ -8,7 +8,8 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-const SECTOR: usize = 512;
+/// Linux's sector, the unit of block device sizes.
+pub(crate) const SECTOR: usize = 512;
 
 /// The disk a block device should present.
 #[derive(Args, Debug)]

@@ -18,13 +18,14 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, virtio_blk_config,
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
+use virtio_spec::features::bit;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_api::config;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 pub(super) const QUEUE_SIZE: u16 = 128;
-pub(super) const FEATURES: u64 = 1 << VIRTIO_BLK_F_FLUSH | 1 << VIRTIO_BLK_F_SEG_MAX;
+pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
 const SECTOR: u64 = 512;
 const HEADER: u64 = 16;
 const KICK: u64 = 0;
@@ -84,10 +85,10 @@ impl VirtioDevice for Blk {
     fn features(&self) -> u64 {
         let mut f = FEATURES;
         if self.config.readonly {
-            f |= 1 << VIRTIO_BLK_F_RO;
+            f |= bit(VIRTIO_BLK_F_RO);
         }
         if self.queue_max_sizes.len() > 1 {
-            f |= 1 << VIRTIO_BLK_F_MQ;
+            f |= bit(VIRTIO_BLK_F_MQ);
         }
         f
     }
@@ -108,7 +109,7 @@ impl VirtioDevice for Blk {
 
     fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
         // 5.2.6.2: without a flush to ask for, every write is durable.
-        let write_flags = if features & 1 << VIRTIO_BLK_F_FLUSH == 0 {
+        let write_flags = if features & bit(VIRTIO_BLK_F_FLUSH) == 0 {
             libc::RWF_DSYNC
         } else {
             0

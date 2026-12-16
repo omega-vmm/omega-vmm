@@ -9,6 +9,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_ids::VIRTIO_ID_IOMMU;
+use virtio_spec::features::bit;
 use virtio_spec::iommu::{
     ATTACH_F_BYPASS, ATTACH_LEN, DETACH_LEN, F_BYPASS_CONFIG, F_INPUT_RANGE, F_MAP_UNMAP, F_PROBE,
     MAP_F_READ, MAP_F_WRITE, MAP_LEN, PROBE_LEN, PROBE_T_RESV_MEM, RESV_MEM_LEN, RESV_MEM_T_MSI,
@@ -28,7 +29,7 @@ const PAGE: u64 = 4096;
 const INPUT: RangeInclusive<u64> = 0..=(1 << 48) - 1;
 const PROBE_SIZE: usize = 64;
 pub(super) const FEATURES: u64 =
-    1 << F_INPUT_RANGE | 1 << F_MAP_UNMAP | 1 << F_PROBE | 1 << F_BYPASS_CONFIG;
+    bit(F_INPUT_RANGE) | bit(F_MAP_UNMAP) | bit(F_PROBE) | bit(F_BYPASS_CONFIG);
 
 pub struct Iommu(Arc<Endpoints>);
 

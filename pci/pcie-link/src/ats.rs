@@ -15,7 +15,9 @@ pub struct Translation {
     pub addr: u64,
     /// A power of 2, at least 4 KiB.
     pub size: u64,
+    /// Reads may use it.
     pub read: bool,
+    /// Writes may use it.
     pub write: bool,
     /// The range is reached only by untranslated requests.
     pub untranslated_only: bool,
@@ -41,6 +43,7 @@ impl Translation {
         [(range >> 32) as u32, range as u32 | flags]
     }
 
+    /// The translation a Translation Completion Data Entry gives.
     pub fn from_entry([hi, lo]: [u32; 2]) -> Self {
         let (addr, size) = decode_range(u64::from(hi) << 32 | u64::from(lo));
         Self {

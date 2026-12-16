@@ -1,5 +1,7 @@
 //! Tap interfaces: Ethernet frames to and from the host's network stack.
 
+#![deny(missing_docs)]
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -19,10 +21,13 @@ const IFF_VNET_HDR: i16 = 0x4000;
 /// `struct virtio_net_hdr_v1`, which a virtio tap puts before each frame.
 pub const VNET_HDR_LEN: usize = 12;
 
-/// Offloads for `set_offload`.
+/// Offload for `set_offload`: partial checksums.
 pub const TUN_F_CSUM: u32 = 0x01;
+/// Offload for `set_offload`: TCP segmentation over IPv4.
 pub const TUN_F_TSO4: u32 = 0x02;
+/// Offload for `set_offload`: TCP segmentation over IPv6.
 pub const TUN_F_TSO6: u32 = 0x04;
+/// Offload for `set_offload`: TCP segmentation with ECN.
 pub const TUN_F_TSO_ECN: u32 = 0x08;
 
 #[repr(C)]

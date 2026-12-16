@@ -2,11 +2,13 @@
 //! table and the rings is, given where the driver put them and the queue's
 //! size, and a descriptor's bytes.
 
-/// A descriptor's length, and a used element's.
+/// struct `virtq_desc`'s length.
 pub const DESC_LEN: u64 = 16;
+/// struct `virtq_used_elem`'s length.
 pub const USED_ELEM_LEN: u64 = 8;
-/// `flags` and `idx`, at the start of either ring.
+/// Offset of `flags` in either ring.
 pub const FLAGS: u64 = 0;
+/// Offset of `idx` in either ring.
 pub const IDX: u64 = 2;
 
 /// Descriptor `i` of the table at `desc`.

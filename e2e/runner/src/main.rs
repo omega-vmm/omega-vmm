@@ -290,11 +290,11 @@ fn fabric() -> Result<u8> {
             run.kill("hot2")?;
         }
         for command in commands {
-            let status = Command::new(release("omega-remote"))
-                .args(["--api-socket", api])
-                .args(command.split(' '))
-                .status()?;
-            ensure!(status.success(), "omega-remote {command}");
+            run_ok(
+                Command::new(release("omega-remote"))
+                    .args(["--api-socket", api])
+                    .args(command.split(' ')),
+            )?;
         }
     }
     vm.wait()
@@ -524,6 +524,13 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// Runs `command`, which must succeed.
+fn run_ok(command: &mut Command) -> Result<()> {
+    let status = command.status().with_context(|| format!("{command:?}"))?;
+    ensure!(status.success(), "{command:?}: {status}");
+    Ok(())
+}
+
 fn release(name: &str) -> PathBuf {
     Path::new(TOP).join("target/release").join(name)
 }
@@ -581,12 +588,12 @@ impl Run {
     fn ubuntu(&self, name: &str, user_data: &str, files: &[PathBuf]) -> Result<Command> {
         let image = Path::new(TOP).join("build/cloudimg");
         let disk = self.tmp.join(format!("{name}-disk.raw"));
-        let copied = Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always"])
-            .arg(image.join("disk.raw"))
-            .arg(&disk)
-            .status()?;
-        ensure!(copied.success(), "copying {}", image.display());
+        run_ok(
+            Command::new("cp")
+                .args(["--reflink=auto", "--sparse=always"])
+                .arg(image.join("disk.raw"))
+                .arg(&disk),
+        )?;
         let dir = self.tmp.join(format!("{name}-seed"));
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("user-data"), user_data)?;
@@ -596,13 +603,12 @@ impl Run {
             fs::copy(file, to).with_context(|| file.display().to_string())?;
         }
         let seed = self.tmp.join(format!("{name}-seed.iso"));
-        let made = Command::new("genisoimage")
-            .args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"])
-            .arg(&seed)
-            .arg(&dir)
-            .status()
-            .context("genisoimage")?;
-        ensure!(made.success(), "genisoimage");
+        run_ok(
+            Command::new("genisoimage")
+                .args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"])
+                .arg(&seed)
+                .arg(&dir),
+        )?;
         let mut vmm = Command::new(release("omega-vmm"));
         vmm.arg("--kernel")
             .arg(image.join("vmlinuz"))

@@ -3,29 +3,25 @@
 
 use crate::check::expect;
 use crate::pci;
-use anyhow::{Context, Result, ensure};
+use crate::sys;
+use anyhow::{Context, Result};
 use std::process::Command;
+use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 
 /// The echo requests `run` sends.
 pub(crate) const PINGS: u64 = 3 + 3 + 50;
 
 pub(crate) fn run() -> Result<()> {
-    let dev = pci::find("0x1af4", "0x1041")?;
+    let dev = pci::virtio(VIRTIO_ID_NET)?;
     expect("driver", &pci::driver(&dev), "virtio-pci")?;
     let ifc = pci::virtio_child(&dev, "net").context("no network interface")?;
-    ip(&["link", "set", &ifc, "up"])?;
-    ip(&["addr", "add", "10.0.0.2/24", "dev", &ifc])?;
+    sys::run("ip", &["link", "set", &ifc, "up"])?;
+    sys::run("ip", &["addr", "add", "10.0.0.2/24", "dev", &ifc])?;
     expect("replies to 3 pings", &replies(&["-c", "3"])?, &3)?;
     let full = replies(&["-c", "3", "-s", "1472"])?;
     expect("replies to 3 full-size pings", &full, &3)?;
     let quick = replies(&["-c", "50", "-i", "0.01", "-s", "200"])?;
     expect("replies to 50 quick pings", &quick, &50)
-}
-
-fn ip(args: &[&str]) -> Result<()> {
-    let status = Command::new("ip").args(args).status()?;
-    ensure!(status.success(), "ip {}", args.join(" "));
-    Ok(())
 }
 
 /// How many of the pings `args` asks for were answered.

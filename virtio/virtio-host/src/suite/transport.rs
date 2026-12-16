@@ -16,7 +16,7 @@ use virtio_spec::transport::common::{
     DRIVER_FEATURE, DRIVER_FEATURE_SELECT, LEN, NUM_QUEUES, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
     QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
 };
-use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, first};
+use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, VENDOR_ID, device_id, first};
 
 /// The size of the memory BAR at `bar`, 0 if none.
 fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
@@ -44,14 +44,14 @@ fn bar_size<F: Function>(dev: &mut F, bar: u8) -> u64 {
     (!(high | mask)).wrapping_add(1)
 }
 
-/// 4.1.2.1: vendor 0x1AF4, device 0x1040 plus the device ID; and as it
-/// recommends for a device with no transitional ID, revision 1 or more and
-/// subsystem ID 0x40 or more.
+/// 4.1.2.1: the vendor and device IDs; and as it recommends for a device
+/// with no transitional ID, revision 1 or more and subsystem ID 0x40 or
+/// more.
 pub fn pci_identity<F: Function>(dev: &Virtio<F>) {
     let mut f = (dev.new)();
     let id = f.cfg_read(ID);
-    assert_eq!(id & 0xffff, 0x1af4, "vendor ID");
-    assert_eq!(id >> 16, 0x1040 + u32::from(dev.id), "device ID");
+    assert_eq!(id & 0xffff, u32::from(VENDOR_ID), "vendor ID");
+    assert_eq!(id >> 16, u32::from(device_id(dev.id.into())), "device ID");
     assert!(f.cfg_read(pci_spec::CLASS) & 0xff >= 1, "revision ID");
     assert!(f.cfg_read(SUBSYSTEM) >> 16 >= 0x40, "subsystem ID");
 }

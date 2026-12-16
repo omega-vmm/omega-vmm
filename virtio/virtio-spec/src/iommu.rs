@@ -1,5 +1,10 @@
 //! The IOMMU device (virtio 1.4, 5.13).
 
+#![expect(
+    missing_docs,
+    reason = "each is the specification's `VIRTIO_IOMMU_` constant or field of that name"
+)]
+
 pub const F_INPUT_RANGE: u32 = 0;
 pub const F_MAP_UNMAP: u32 = 2;
 pub const F_PROBE: u32 = 4;

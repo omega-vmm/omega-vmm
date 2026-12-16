@@ -6,6 +6,8 @@
 //! wire as for a TLP. A device answers `Reset` with `Reset` once out of
 //! reset.
 
+#![deny(missing_docs)]
+
 pub mod ats;
 mod downstream_port;
 mod host;
@@ -32,9 +34,12 @@ const RESET: u32 = 1;
 /// More than any TLP: 4 header DWs, 1024 of data and a prefix or two.
 const MAX_DWS: usize = 1100;
 
+/// A message on the link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    /// A TLP.
     Tlp(Vec<u32>),
+    /// The fundamental reset, from the port; from the device, the end of it.
     Reset,
 }
 
@@ -83,26 +88,40 @@ impl Message {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Addr {
+    /// A Unix socket's path.
     Unix(PathBuf),
+    /// A TCP `HOST:PORT`.
     Tcp(String),
 }
 
-impl FromStr for Addr {
-    type Err = String;
+/// A string that is not `unix:PATH` or `tcp:HOST:PORT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddrParseError(String);
 
-    fn from_str(s: &str) -> Result<Self, String> {
+impl fmt::Display for AddrParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} is not unix:PATH or tcp:HOST:PORT", self.0)
+    }
+}
+
+impl std::error::Error for AddrParseError {}
+
+impl FromStr for Addr {
+    type Err = AddrParseError;
+
+    fn from_str(s: &str) -> Result<Self, AddrParseError> {
         match s.split_once(':') {
             Some(("unix", path)) if !path.is_empty() => Ok(Self::Unix(path.into())),
             Some(("tcp", addr)) if addr.contains(':') => Ok(Self::Tcp(addr.into())),
-            _ => Err(format!("{s:?} is not unix:PATH or tcp:HOST:PORT")),
+            _ => Err(AddrParseError(s.into())),
         }
     }
 }
 
 impl TryFrom<String> for Addr {
-    type Error = String;
+    type Error = AddrParseError;
 
-    fn try_from(s: String) -> Result<Self, String> {
+    fn try_from(s: String) -> Result<Self, AddrParseError> {
         s.parse()
     }
 }
@@ -123,6 +142,7 @@ impl fmt::Display for Addr {
 }
 
 impl Addr {
+    /// Listens on it, replacing a stale Unix socket.
     pub fn listen(&self) -> io::Result<Listener> {
         Ok(match self {
             Self::Unix(path) => {
@@ -133,6 +153,7 @@ impl Addr {
         })
     }
 
+    /// Connects to it.
     pub fn connect(&self) -> io::Result<Stream> {
         Ok(match self {
             Self::Unix(path) => Stream::Unix(UnixStream::connect(path)?),
@@ -158,13 +179,17 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     }
 }
 
+/// A listening socket of an `Addr`.
 #[derive(Debug)]
 pub enum Listener {
+    /// On a Unix socket.
     Unix(UnixListener),
+    /// On TCP.
     Tcp(TcpListener),
 }
 
 impl Listener {
+    /// Accepts a connection.
     pub fn accept(&self) -> io::Result<Stream> {
         Ok(match self {
             Self::Unix(l) => Stream::Unix(l.accept()?.0),
@@ -189,13 +214,17 @@ impl Listener {
     }
 }
 
+/// A connection of an `Addr`.
 #[derive(Debug)]
 pub enum Stream {
+    /// On a Unix socket.
     Unix(UnixStream),
+    /// On TCP.
     Tcp(TcpStream),
 }
 
 impl Stream {
+    /// Another handle to the same connection.
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Unix(s) => Self::Unix(s.try_clone()?),

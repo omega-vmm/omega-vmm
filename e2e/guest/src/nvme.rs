@@ -3,7 +3,7 @@
 //! private namespace of its own.
 
 use crate::check::{expect, ok, until};
-use crate::disk::{self, Disk};
+use crate::disk::{self, Disk, SECTOR};
 use crate::pci;
 use crate::sys::{attr, link, names, set_attr};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,8 +14,6 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use vmm_sys_util::ioctl::ioctl_with_mut_ref;
 use vmm_sys_util::ioctl_iowr_nr;
-
-const SECTOR: usize = 512;
 
 /// The kernel's `struct nvme_passthru_cmd`.
 #[repr(C)]

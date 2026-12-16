@@ -24,9 +24,8 @@ impl Switch {
     pub fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
-            let name = format!("{id}.{n}");
             Box::new(Port::new(
-                &name,
+                &config::port_id(id, n.into()),
                 DOWNSTREAM_PORT,
                 kind,
                 n,

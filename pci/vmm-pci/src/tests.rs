@@ -220,8 +220,8 @@ fn configuration_mechanism_1() {
     assert_eq!(b, [0xff; 4]);
 }
 
-const SLOT_EVENTS: u32 = 0x1 | 0x8 | 0x20 | 0x1000; // ABP, PDC, HPI, DLLSC enables
-const POWER_OFF: u32 = 1 << 10;
+/// Data Link Layer State Changed Enable.
+const SLOT_EVENTS: u32 = pcie::SLOT_ABP | pcie::SLOT_PDC | pcie::SLOT_HPIE | pcie::SLOT_DLLSCE;
 
 #[test]
 fn hot_plug_and_attention_button_eject() {
@@ -235,12 +235,16 @@ fn hot_plug_and_attention_button_eject() {
     let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
     let slot = pcie + pcie::SLOTCTL;
     assert_eq!(read(&mut rc, root, pcie + pcie::SLOTCAP) >> 19, 7);
-    assert_eq!(read(&mut rc, root, slot), POWER_OFF, "empty and off");
+    assert_eq!(
+        read(&mut rc, root, slot),
+        pcie::SLOT_POWER_OFF,
+        "empty and off"
+    );
 
     write(&mut rc, root, msi + 4, 0xfee0_0000);
     write(&mut rc, root, msi + 12, 0x31);
-    write(&mut rc, root, msi, 1 << 16);
-    write(&mut rc, root, slot, POWER_OFF | SLOT_EVENTS);
+    write(&mut rc, root, msi, spec::msi::ENABLE);
+    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
 
     let (ep, resets) = Endpoint::boxed();
     rc.port("rp0").unwrap().plug(ep).unwrap();
@@ -256,7 +260,12 @@ fn hot_plug_and_attention_button_eject() {
         "link down until powered"
     );
 
-    write(&mut rc, root, slot, 0x49 << 16 | POWER_OFF | SLOT_EVENTS);
+    write(
+        &mut rc,
+        root,
+        slot,
+        0x49 << 16 | pcie::SLOT_POWER_OFF | SLOT_EVENTS,
+    );
     assert_eq!(read(&mut rc, root, slot) >> 16, 0x40);
     assert_eq!(*resets.lock().unwrap(), 0);
     write(&mut rc, root, slot, SLOT_EVENTS);
@@ -278,7 +287,7 @@ fn hot_plug_and_attention_button_eject() {
     write(&mut rc, root, slot, 0x1 << 16 | SLOT_EVENTS);
     let state = |rc: &mut RootComplex| rc.port("rp0").unwrap().status(None).state;
     assert_eq!(state(&mut rc), State::Ejecting);
-    write(&mut rc, root, slot, POWER_OFF | SLOT_EVENTS);
+    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
     assert_eq!(state(&mut rc), State::Empty);
     assert_eq!(
         read(&mut rc, root, slot) >> 16 & 0x48,
@@ -314,7 +323,7 @@ fn unplugging_a_powered_off_slot_empties_it() {
     rc.add(0, Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
     let slot = read(&mut rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
-    write(&mut rc, root, slot, POWER_OFF);
+    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF);
     let port = rc.port("rp0").unwrap();
     assert_eq!(port.status(None).state, State::Off);
     assert!(port.unplug());
@@ -437,7 +446,7 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
     let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
     let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
     write(&mut rc, root, msi + 4, 0xfee0_0000);
-    write(&mut rc, root, msi, 1 << 16);
+    write(&mut rc, root, msi, spec::msi::ENABLE);
     write(&mut rc, root, pcie + pcie::SLOTCTL, SLOT_EVENTS);
 
     rc.port("rp0").unwrap().detect_removal();

@@ -4,6 +4,7 @@
 
 use super::Bdf;
 use super::config_space::{ConfigSpace, PortType};
+use pci_spec::aer::{cor, uncor};
 use pci_spec::{
     self as spec, BRIDGE_CONTROL, BRIDGE_SERR, CMD_SERR, COMMAND, SECONDARY_STATUS,
     STATUS_SIGNALED_TARGET_ABORT, STATUS_SYSTEM_ERROR, aer, pcie,
@@ -25,45 +26,58 @@ pub enum Severity {
     Fatal,
 }
 
-const SURPRISE_DOWN: u32 = 1 << 5;
-const UNSUPPORTED_REQUEST: u32 = 1 << 20;
-const ACS_VIOLATION: u32 = 1 << 21;
-const UNCORRECTABLE_INTERNAL: u32 = 1 << 22;
 /// Every uncorrectable error of `PortError`.
-const UNCORRECTABLE: u32 = 0x0077_f030;
-/// The specification's: Data Link Protocol, Surprise Down, Flow Control
-/// Protocol, Receiver Overflow, Malformed TLP and Uncorrectable Internal
-/// errors are fatal.
-const FATAL: u32 = 0x0046_2030;
-const ADVISORY_NONFATAL: u32 = 1 << 13;
-const CORRECTED_INTERNAL: u32 = 1 << 14;
+const UNCORRECTABLE: u32 = uncor::DATA_LINK_PROTOCOL_ERROR
+    | uncor::SURPRISE_DOWN_ERROR
+    | uncor::POISONED_TLP_RECEIVED
+    | uncor::FLOW_CONTROL_PROTOCOL_ERROR
+    | uncor::COMPLETION_TIMEOUT
+    | uncor::COMPLETER_ABORT
+    | uncor::UNEXPECTED_COMPLETION
+    | uncor::RECEIVER_OVERFLOW
+    | uncor::MALFORMED_TLP
+    | uncor::UNSUPPORTED_REQUEST_ERROR
+    | uncor::ACS_VIOLATION
+    | uncor::UNCORRECTABLE_INTERNAL_ERROR;
+/// The specification's default severity: these are fatal.
+const FATAL: u32 = uncor::DATA_LINK_PROTOCOL_ERROR
+    | uncor::SURPRISE_DOWN_ERROR
+    | uncor::FLOW_CONTROL_PROTOCOL_ERROR
+    | uncor::RECEIVER_OVERFLOW
+    | uncor::MALFORMED_TLP
+    | uncor::UNCORRECTABLE_INTERNAL_ERROR;
 /// Every correctable error of `PortError`, and Advisory Non-Fatal.
-const CORRECTABLE: u32 = 0x71c1;
+const CORRECTABLE: u32 = cor::RECEIVER_ERROR
+    | cor::BAD_TLP
+    | cor::BAD_DLLP
+    | cor::REPLAY_NUM_ROLLOVER
+    | cor::REPLAY_TIMER_TIMEOUT
+    | cor::ADVISORY_NON_FATAL_ERROR
+    | cor::CORRECTED_INTERNAL_ERROR;
 
 /// Which status register `error` sets, and its bit there.
 const fn status(error: PortError) -> (bool, u32) {
     use PortError as E;
-    let (correctable, bit) = match error {
-        E::ReceiverError => (true, 0),
-        E::BadTlp => (true, 6),
-        E::BadDllp => (true, 7),
-        E::ReplayNumRollover => (true, 8),
-        E::ReplayTimerTimeout => (true, 12),
-        E::CorrectedInternalError => (true, 14),
-        E::DataLinkProtocolError => (false, 4),
-        E::SurpriseDownError => (false, 5),
-        E::PoisonedTlpReceived => (false, 12),
-        E::FlowControlProtocolError => (false, 13),
-        E::CompletionTimeout => (false, 14),
-        E::CompleterAbort => (false, 15),
-        E::UnexpectedCompletion => (false, 16),
-        E::ReceiverOverflow => (false, 17),
-        E::MalformedTlp => (false, 18),
-        E::UnsupportedRequestError => (false, 20),
-        E::AcsViolation => (false, 21),
-        E::UncorrectableInternalError => (false, 22),
-    };
-    (correctable, 1 << bit)
+    match error {
+        E::ReceiverError => (true, cor::RECEIVER_ERROR),
+        E::BadTlp => (true, cor::BAD_TLP),
+        E::BadDllp => (true, cor::BAD_DLLP),
+        E::ReplayNumRollover => (true, cor::REPLAY_NUM_ROLLOVER),
+        E::ReplayTimerTimeout => (true, cor::REPLAY_TIMER_TIMEOUT),
+        E::CorrectedInternalError => (true, cor::CORRECTED_INTERNAL_ERROR),
+        E::DataLinkProtocolError => (false, uncor::DATA_LINK_PROTOCOL_ERROR),
+        E::SurpriseDownError => (false, uncor::SURPRISE_DOWN_ERROR),
+        E::PoisonedTlpReceived => (false, uncor::POISONED_TLP_RECEIVED),
+        E::FlowControlProtocolError => (false, uncor::FLOW_CONTROL_PROTOCOL_ERROR),
+        E::CompletionTimeout => (false, uncor::COMPLETION_TIMEOUT),
+        E::CompleterAbort => (false, uncor::COMPLETER_ABORT),
+        E::UnexpectedCompletion => (false, uncor::UNEXPECTED_COMPLETION),
+        E::ReceiverOverflow => (false, uncor::RECEIVER_OVERFLOW),
+        E::MalformedTlp => (false, uncor::MALFORMED_TLP),
+        E::UnsupportedRequestError => (false, uncor::UNSUPPORTED_REQUEST_ERROR),
+        E::AcsViolation => (false, uncor::ACS_VIOLATION),
+        E::UncorrectableInternalError => (false, uncor::UNCORRECTABLE_INTERNAL_ERROR),
+    }
 }
 
 /// A port's Advanced Error Reporting Capability, and the Error Messages it
@@ -90,19 +104,23 @@ impl Aer {
         let downstream = matches!(kind, PortType::RootPort | PortType::Downstream);
         let mut uncorrectable = UNCORRECTABLE;
         if !downstream {
-            uncorrectable &= !(SURPRISE_DOWN | ACS_VIOLATION);
+            uncorrectable &= !(uncor::SURPRISE_DOWN_ERROR | uncor::ACS_VIOLATION);
         }
         let len = if root { aer::ROOT_LEN } else { aer::LEN };
         let cap = cfg.ext_cap(spec::EXT_CAP_AER, 1, len);
         cfg.w1c(cap + aer::UNCOR_STATUS, uncorrectable);
-        cfg.reg(cap + aer::UNCOR_MASK, UNCORRECTABLE_INTERNAL, uncorrectable);
+        cfg.reg(
+            cap + aer::UNCOR_MASK,
+            uncor::UNCORRECTABLE_INTERNAL_ERROR,
+            uncorrectable,
+        );
         cfg.reg(
             cap + aer::UNCOR_SEVERITY,
             FATAL & uncorrectable,
             uncorrectable,
         );
         cfg.w1c(cap + aer::COR_STATUS, CORRECTABLE);
-        let masked = CORRECTED_INTERNAL | ADVISORY_NONFATAL;
+        let masked = cor::CORRECTED_INTERNAL_ERROR | cor::ADVISORY_NON_FATAL_ERROR;
         cfg.reg(cap + aer::COR_MASK, masked, CORRECTABLE);
         cfg.w1c(COMMAND, STATUS_SYSTEM_ERROR);
         cfg.w1c(
@@ -131,20 +149,20 @@ impl Aer {
         header: [u32; 4],
         completed: bool,
     ) {
-        let fatal = cfg.u32(self.cap + aer::UNCOR_SEVERITY) & ACS_VIOLATION != 0;
+        let fatal = cfg.u32(self.cap + aer::UNCOR_SEVERITY) & uncor::ACS_VIOLATION != 0;
         if fatal || !completed {
             self.detect(cfg, PortError::AcsViolation, Some(header));
             return;
         }
         let devctl = self.pcie + pcie::DEVCTL;
         cfg.update(devctl, pcie::COR_ERR << pcie::DETECTED_SHIFT, true);
-        self.set(cfg, aer::COR_STATUS, ADVISORY_NONFATAL);
-        if cfg.u32(self.cap + aer::COR_MASK) & ADVISORY_NONFATAL != 0 {
+        self.set(cfg, aer::COR_STATUS, cor::ADVISORY_NON_FATAL_ERROR);
+        if cfg.u32(self.cap + aer::COR_MASK) & cor::ADVISORY_NON_FATAL_ERROR != 0 {
             return;
         }
-        let logged = self.set(cfg, aer::UNCOR_STATUS, ACS_VIOLATION);
-        if cfg.u32(self.cap + aer::UNCOR_MASK) & ACS_VIOLATION == 0 {
-            self.first_error(cfg, logged, ACS_VIOLATION, Some(header));
+        let logged = self.set(cfg, aer::UNCOR_STATUS, uncor::ACS_VIOLATION);
+        if cfg.u32(self.cap + aer::UNCOR_MASK) & uncor::ACS_VIOLATION == 0 {
+            self.first_error(cfg, logged, uncor::ACS_VIOLATION, Some(header));
         }
         if cfg.u32(devctl) & pcie::COR_ERR != 0 {
             self.unsent.push(Severity::Correctable);
@@ -170,7 +188,7 @@ impl Aer {
         }
         let logged = self.set(cfg, status, bit);
         let devctl = self.pcie + pcie::DEVCTL;
-        if bit == UNSUPPORTED_REQUEST {
+        if bit == uncor::UNSUPPORTED_REQUEST_ERROR {
             cfg.update(devctl, pcie::UR_DETECTED, true);
         }
         let severity = if correctable {

@@ -26,6 +26,7 @@ use virtio_bindings::virtio_net::{
 };
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 
+/// Feature bit `feature` as a mask.
 pub const fn bit(feature: u32) -> u64 {
     1 << feature
 }
@@ -73,7 +74,9 @@ pub type Needs = &'static [(u32, &'static [&'static [u32]])];
 /// A device type's feature bits (5.x.3) below 64.
 #[derive(Clone, Copy, Debug)]
 pub struct Type {
+    /// The bits it defines.
     pub defined: u64,
+    /// What each of them needs.
     pub needs: Needs,
 }
 
@@ -196,6 +199,7 @@ pub const VSOCK: Type = Type {
     needs: &[],
 };
 
+/// The feature bits of device type `id`, a `VIRTIO_ID_*`.
 pub fn of(id: u16) -> Type {
     match u32::from(id) {
         VIRTIO_ID_NET => NET,

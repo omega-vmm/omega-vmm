@@ -22,6 +22,7 @@ use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET,
 };
+use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 use virtio_spec::platform::REQUIRED;
 use virtio_spec::ring;
@@ -36,7 +37,7 @@ const RING: u64 = 1 << 40;
 const DATA: u64 = RING + 0x10_0000;
 
 pub(crate) fn run(want: &Disk) -> Result<()> {
-    let dev = pci::find("0x1af4", "0x1042")?;
+    let dev = pci::virtio(VIRTIO_ID_BLOCK)?;
     expect("driver", &pci::driver(&dev), "virtio-pci")?;
     linux(&dev, want, 1)?;
     iommu(&dev, &want.serial)?;
@@ -138,10 +139,7 @@ impl<'a> Blk<'a> {
     fn new(vfio: &'a VfioDevice, ring: &'a Pages) -> Result<Self> {
         let mut cfg = [0; 256];
         vfio.region_read(CONFIG, &mut cfg, 0);
-        let dw = |reg: u16| {
-            let at = usize::from(reg);
-            u32::from_le_bytes([cfg[at], cfg[at + 1], cfg[at + 2], cfg[at + 3]])
-        };
+        let dw = |reg| pci::config_dw(&cfg, reg);
         let caps = transport::caps(dw);
         let common = transport::first(&caps, COMMON_CFG).context("no common configuration")?;
         let notify = transport::first(&caps, NOTIFY_CFG).context("no notification structure")?;

@@ -97,6 +97,7 @@ fn device() -> (Addr, Receiver<Request>) {
                 tag,
                 lower_addr: 0,
                 data,
+                ..Completion::default()
             };
             Message::Tlp(cpl.encode()).write(&mut link).unwrap();
             tx.send(req).unwrap();

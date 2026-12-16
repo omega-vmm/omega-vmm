@@ -1,8 +1,8 @@
 use super::*;
-use pci_irq::{Msis, recording_irq};
 use std::sync::Mutex;
 use vm_memory::Permissions;
 use vmm_pci::dma::{self, ram};
+use vmm_pci::{Msis, recording_irq};
 
 const RAM: u64 = 0x40_0000;
 const ROOT: u64 = 0x1000;

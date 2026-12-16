@@ -8,6 +8,7 @@ use crate::pci;
 use crate::sys::attr;
 use anyhow::Result;
 use std::path::Path;
+use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Shape {
@@ -88,7 +89,7 @@ pub(crate) fn run(shape: &Shape, distance: u8) -> Result<()> {
             &distances.join(" "),
         )?;
     }
-    let blk = pci::find("0x1af4", "0x1042")?;
+    let blk = pci::virtio(VIRTIO_ID_BLOCK)?;
     let last = (shape.sockets - 1).to_string();
     expect("virtio-blk's node", &attr(&blk, "numa_node")?, &last)?;
     expect("virtio-blk's driver", &pci::driver(&blk), "virtio-pci")

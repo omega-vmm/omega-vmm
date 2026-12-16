@@ -1,9 +1,9 @@
 //! The virtio suites the chips pass, against the VMM's own devices.
 
 use super::{
-    Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock, blk::FEATURES as BLK,
-    blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ,
-    vsock::FEATURES as VSOCK,
+    Blk, COMMON_FEATURES as COMMON, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
+    blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET,
+    net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
 };
 use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
 use std::fs::File;
@@ -16,14 +16,13 @@ use virtio_bindings::virtio_ids::{
     VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
-    VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_CTRL_VQ,
-    VIRTIO_NET_F_MQ, VIRTIO_NET_OK,
+    VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_OK,
 };
-use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_pci::driver::blk::SECTOR;
 use virtio_pci::driver::net::{RX_BUF, TXQ};
 use virtio_pci::suite::{blk, net};
 use virtio_pci::{Driver, Virtio};
+use virtio_spec::features::bit;
 use virtio_spec::iommu::{T_UNMAP, UNMAP_LEN};
 use virtio_spec::platform::REQUIRED;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
@@ -32,9 +31,6 @@ use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::Mapping;
 use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, recording_irq};
-
-/// What every device offers.
-const COMMON: u64 = REQUIRED | 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_RING_F_INDIRECT_DESC;
 
 /// A device alone with RAM at `HOST`, which it reaches at `IOVA`, settled
 /// after every write.
@@ -334,7 +330,7 @@ mod read_only_blk_device {
     const VIRTIO: Virtio<Bench> = Virtio {
         new: read_only_disk_bench,
         id: VIRTIO_ID_BLOCK as u16,
-        features: BLK | 1 << VIRTIO_BLK_F_RO | COMMON,
+        features: BLK | bit(VIRTIO_BLK_F_RO) | COMMON,
         sizes: &[QUEUE_SIZE],
         nop_queue: 0,
         nop: blk::nop,
@@ -360,7 +356,7 @@ mod two_queue_blk_device {
     const VIRTIO: Virtio<Bench> = Virtio {
         new: two_queue_disk_bench,
         id: VIRTIO_ID_BLOCK as u16,
-        features: BLK | 1 << VIRTIO_BLK_F_MQ | COMMON,
+        features: BLK | bit(VIRTIO_BLK_F_MQ) | COMMON,
         sizes: &[QUEUE_SIZE; 2],
         nop_queue: 1,
         nop: blk::nop,
@@ -388,8 +384,7 @@ mod queue_pairs {
 
     fn two_pairs() -> (Driver<Bench>, UnixDatagram) {
         let (bench, mut wires) = net_device(2);
-        let mq = 1 << VIRTIO_NET_F_CTRL_VQ | 1 << VIRTIO_NET_F_MQ;
-        (Driver::ready(bench, REQUIRED | mq), wires.remove(0))
+        (Driver::ready(bench, REQUIRED | MQ), wires.remove(0))
     }
 
     /// The device's ack.

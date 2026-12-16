@@ -1,61 +1,98 @@
+//! Transaction Layer Packets (PCI Express Base 6.0, chapter 2), as DWs:
+//! the requests the root complex and a device make, and their completions.
+
 use crate::ats::{self, Translation};
 use pci_spec::Bdf;
 use std::fmt;
 use std::ops::Range;
 
-/// A request from the root complex. A memory request is of `len` DWs from
-/// DW address `addr`, `first_be` and `last_be` enabling bytes of the first
-/// and last; `last_be` is 0 for one DW.
+/// A request from the root complex.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    /// A Type 0 Configuration Read.
     CfgRd {
+        /// The function.
         bdf: Bdf,
+        /// The register's byte offset.
         reg: u16,
+        /// Its byte enables.
         be: u8,
     },
+    /// A Type 0 Configuration Write.
     CfgWr {
+        /// The function.
         bdf: Bdf,
+        /// The register's byte offset.
         reg: u16,
+        /// Its byte enables.
         be: u8,
+        /// The DW as software sees it, byte 0 lowest.
         data: u32,
     },
+    /// A Memory Read.
     MemRd {
+        /// The address of its first DW.
         addr: u64,
+        /// Its Length, in DWs.
         len: u16,
+        /// The First DW Byte Enables.
         first_be: u8,
+        /// The Last DW Byte Enables, 0 for one DW.
         last_be: u8,
     },
-    /// Each DW of `data` as software sees it, byte 0 lowest.
+    /// A Memory Write.
     MemWr {
+        /// The address of its first DW.
         addr: u64,
+        /// The First DW Byte Enables.
         first_be: u8,
+        /// The Last DW Byte Enables, 0 for one DW.
         last_be: u8,
+        /// Each DW as software sees it, byte 0 lowest.
         data: Vec<u32>,
     },
     /// An Invalidate Request: `device` must drop the translations it
     /// caches of the `size` bytes at `addr`, then send an Invalidate
     /// Completion with `itag`.
     Invalidate {
+        /// The function whose translations it invalidates.
         device: Bdf,
+        /// The `ITag`.
         itag: u8,
+        /// The untranslated address of the range.
         addr: u64,
+        /// The size of the range, a power of 2 of at least 4 KiB.
         size: u64,
     },
 }
 
-const FMT_4DW: u32 = 0b001;
-const FMT_DATA: u32 = 0b010;
+/// Fmt: a 4-DW header.
+pub const FMT_4DW: u32 = 0b001;
+/// Fmt: with data.
+pub const FMT_DATA: u32 = 0b010;
+/// Fmt: a TLP Prefix.
+pub const FMT_PREFIX: u32 = 0b100;
 
-const TYPE_MEM: u32 = 0b00000;
-const TYPE_CFG0: u32 = 0b00100;
-const TYPE_CPL: u32 = 0b01010;
-/// A message routed by ID.
-const TYPE_MSG_ID: u32 = 0b10010;
-const INVALIDATE_REQUEST: u32 = 0x01;
-const INVALIDATE_COMPLETION: u32 = 0x02;
-/// The Address Type of a memory request, in DW0 bits 11:10.
-const AT_TRANSLATION_REQUEST: u32 = 0b01;
-const AT_TRANSLATED: u32 = 0b10;
+/// Type: a Memory Read or Write.
+pub const TYPE_MEM: u32 = 0b00000;
+/// Type: a Type 0 Configuration Read or Write.
+pub const TYPE_CFG0: u32 = 0b00100;
+/// Type: a Completion.
+pub const TYPE_CPL: u32 = 0b01010;
+/// Type: a Message, its routing in bits 2:0.
+pub const TYPE_MSG: u32 = 0b10000;
+/// A Message's routing: by ID.
+pub const ROUTE_BY_ID: u32 = 0b010;
+/// Type: a Message routed by ID.
+pub const TYPE_MSG_ID: u32 = TYPE_MSG | ROUTE_BY_ID;
+/// Message Code: Invalidate Request.
+pub const INVALIDATE_REQUEST: u8 = 0x01;
+/// Message Code: Invalidate Completion.
+pub const INVALIDATE_COMPLETION: u8 = 0x02;
+/// Address Type, in DW0 bits 11:10: a Translation Request.
+pub const AT_TRANSLATION_REQUEST: u32 = 0b01;
+/// Address Type: translated.
+pub const AT_TRANSLATED: u32 = 0b10;
 /// No Write, in a Translation Request's address bit 0.
 const NW: u32 = 1;
 
@@ -128,10 +165,12 @@ impl Request {
         }
     }
 
+    /// Whether it is posted: no completion answers it.
     pub const fn is_posted(&self) -> bool {
         matches!(self, Self::MemWr { .. } | Self::Invalidate { .. })
     }
 
+    /// The TLP, from `requester` with `tag`.
     pub fn encode(&self, requester: Bdf, tag: u8) -> Vec<u32> {
         let (ty, len, first_be, last_be, data): (_, _, _, _, &[u32]) = match self {
             &Self::Invalidate {
@@ -145,7 +184,7 @@ impl Request {
                     (FMT_4DW | FMT_DATA) << 29 | TYPE_MSG_ID << 24 | 2,
                     u32::from(requester.id()) << 16
                         | u32::from(itag & 0x1f) << 8
-                        | INVALIDATE_REQUEST,
+                        | u32::from(INVALIDATE_REQUEST),
                     u32::from(device.id()) << 16,
                     0,
                     (range >> 32) as u32,
@@ -215,13 +254,13 @@ fn span(addr: u64, len: usize) -> (u8, u8, Vec<(u64, usize, usize)>) {
 
 impl Request {
     /// A request as `encode` makes it, with its requester and tag.
-    pub fn decode(dws: &[u32]) -> Result<(Self, Bdf, u8), String> {
-        let malformed = || format!("malformed request: {dws:08x?}");
+    pub fn decode(dws: &[u32]) -> Result<(Self, Bdf, u8), DecodeError> {
+        let malformed = || DecodeError::Malformed(dws.to_vec());
         let &[dw0, dw1, dw2, ..] = dws else {
             return Err(malformed());
         };
         let fmt = dw0 >> 29;
-        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 & 0xff == INVALIDATE_REQUEST {
+        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 as u8 == INVALIDATE_REQUEST {
             let &[_, _, dw2, _, hi, lo] = dws else {
                 return Err(malformed());
             };
@@ -282,7 +321,7 @@ impl Request {
                 last_be,
                 data,
             },
-            _ => return Err(format!("not a request: {dws:08x?}")),
+            _ => return Err(DecodeError::Unexpected(dws.to_vec())),
         };
         Ok((req, Bdf::from_id((dw1 >> 16) as u16), (dw1 >> 8) as u8))
     }
@@ -336,46 +375,63 @@ impl fmt::Display for Request {
 /// enables select, which must be contiguous.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceRequest {
-    /// `translated` if the address is one a Translation Agent gave.
+    /// A Memory Read.
     Read {
+        /// The Requester ID.
         requester: Bdf,
+        /// The Tag.
         tag: u8,
+        /// The address of its first byte.
         addr: u64,
+        /// Its bytes.
         len: usize,
+        /// The address is one a Translation Agent gave.
         translated: bool,
     },
+    /// A Memory Write.
     Write {
+        /// The Requester ID.
         requester: Bdf,
+        /// The address of its first byte.
         addr: u64,
+        /// Its bytes.
         data: Vec<u8>,
+        /// The address is one a Translation Agent gave.
         translated: bool,
     },
-    /// A Translation Request for the page at `addr`, for writing too
-    /// unless No Write.
+    /// A Translation Request for the page at `addr`.
     Translate {
+        /// The Requester ID.
         requester: Bdf,
+        /// The Tag.
         tag: u8,
+        /// The untranslated address of the page.
         addr: u64,
+        /// For writing too: No Write is clear.
         write: bool,
     },
     /// The Invalidate Requests to `requester` whose `ITag`s `itags` sets
     /// are done; `count` such messages complete them.
     InvalidateCompletion {
+        /// The Requester ID.
         requester: Bdf,
+        /// The `ITag` Vector.
         itags: u32,
+        /// The Completion Count.
         count: u8,
     },
 }
 
 impl DeviceRequest {
-    pub fn decode(dws: &[u32]) -> Result<Self, String> {
-        let malformed = || format!("malformed request: {dws:08x?}");
+    /// The request `encode` makes.
+    pub fn decode(dws: &[u32]) -> Result<Self, DecodeError> {
+        let malformed = || DecodeError::Malformed(dws.to_vec());
         let &[dw0, dw1, ..] = dws else {
             return Err(malformed());
         };
         let fmt = dw0 >> 29;
         let requester = Bdf::from_id((dw1 >> 16) as u16);
-        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 & 0xff == INVALIDATE_COMPLETION {
+        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 as u8 == INVALIDATE_COMPLETION {
             let &[_, _, dw2, itags] = dws else {
                 return Err(malformed());
             };
@@ -393,7 +449,7 @@ impl DeviceRequest {
             });
         }
         if dw0 >> 24 & 0x1f != TYPE_MEM || fmt & !(FMT_4DW | FMT_DATA) != 0 {
-            return Err(format!("not a memory request: {dws:08x?}"));
+            return Err(DecodeError::Unexpected(dws.to_vec()));
         }
         let len = match dw0 & 0x3ff {
             0 => 1024,
@@ -546,7 +602,7 @@ impl DeviceRequest {
                 count,
             } => vec![
                 FMT_4DW << 29 | TYPE_MSG_ID << 24,
-                u32::from(requester.id()) << 16 | INVALIDATE_COMPLETION,
+                u32::from(requester.id()) << 16 | u32::from(INVALIDATE_COMPLETION),
                 u32::from(crate::ROOT.id()) << 16 | u32::from(count & 7),
                 itags,
             ],
@@ -620,11 +676,9 @@ pub fn translation_completion(
     let mut cpl = Completion {
         completer,
         status: CplStatus::UnsupportedRequest,
-        byte_count: 0,
         requester,
         tag,
-        lower_addr: 0,
-        data: Vec::new(),
+        ..Completion::default()
     };
     let Some(t) = translation else {
         return cpl.encode();
@@ -671,6 +725,51 @@ pub const fn byte_enables(at: usize, n: usize) -> u8 {
     (((1_u32 << n) - 1) << at) as u8
 }
 
+/// The bits of a DW that byte enables `be` enable.
+pub const fn byte_mask(be: u8) -> u32 {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < 4 {
+        if be >> i & 1 != 0 {
+            mask |= 0xff << (8 * i);
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// The first byte that `be` enables, 0 for none.
+const fn first_byte(be: u8) -> u32 {
+    if be == 0 { 0 } else { be.trailing_zeros() }
+}
+
+/// The Byte Count of a read of `len` DWs, as Table 2-38 of the
+/// specification calculates it from its Length and Byte Enables.
+pub fn byte_count(len: usize, first_be: u8, last_be: u8) -> u32 {
+    match (len, first_be) {
+        (1, 0) => 1,
+        (1, be) => 8 - be.leading_zeros() - be.trailing_zeros(),
+        (n, be) => 4 * n as u32 - first_byte(be) - (last_be << 4).leading_zeros().min(3),
+    }
+}
+
+/// The Byte Count of a completion of that read whose data starts at its
+/// DW `at`: the bytes left to return.
+pub fn remaining_byte_count(len: usize, first_be: u8, last_be: u8, at: usize) -> u32 {
+    if at == 0 {
+        byte_count(len, first_be, last_be)
+    } else {
+        byte_count(len, first_be, last_be) + first_byte(first_be) - 4 * at as u32
+    }
+}
+
+/// The Lower Address of the first completion of a read from DW address
+/// `addr`.
+pub const fn lower_addr(addr: u64, first_be: u8) -> u8 {
+    addr as u8 & 0x7c | first_byte(first_be) as u8
+}
+
+/// Whether `tlp` is a completion.
 pub fn is_completion(tlp: &[u32]) -> bool {
     tlp.first().is_some_and(|dw0| dw0 >> 24 & 0x1f == TYPE_CPL)
 }
@@ -691,12 +790,11 @@ pub fn read_completions(
         let n = ((RCB - a % RCB) as usize).min(data.len() - at);
         let cpl = Completion {
             completer,
-            status: CplStatus::Success,
             byte_count: (data.len() - at) as u16,
             requester,
             tag,
             lower_addr: a as u8,
-            data: Vec::new(),
+            ..Completion::default()
         };
         out.push(cpl.encode_with(&data[at..at + n]));
         at += n;
@@ -704,23 +802,31 @@ pub fn read_completions(
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A Completion Status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CplStatus {
+    /// Successful Completion.
+    #[default]
     Success,
+    /// Unsupported Request.
     UnsupportedRequest,
+    /// Configuration Request Retry Status.
     ConfigRetry,
+    /// Completer Abort.
     CompleterAbort,
+    /// A reserved encoding.
     Reserved(u8),
 }
 
 impl CplStatus {
-    fn bits(self) -> u32 {
+    /// Its 3-bit encoding.
+    pub const fn bits(self) -> u32 {
         match self {
             Self::Success => 0b000,
             Self::UnsupportedRequest => 0b001,
             Self::ConfigRetry => 0b010,
             Self::CompleterAbort => 0b100,
-            Self::Reserved(v) => u32::from(v),
+            Self::Reserved(v) => v as u32,
         }
     }
 }
@@ -737,48 +843,94 @@ impl From<u32> for CplStatus {
     }
 }
 
+/// A Completion: `Cpl`, or `CplD` with data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
+    /// The Completer ID.
     pub completer: Bdf,
+    /// The Completion Status.
     pub status: CplStatus,
+    /// The Byte Count: the bytes left to return, 0 for 4096.
     pub byte_count: u16,
+    /// The Requester ID.
     pub requester: Bdf,
+    /// The request's Tag.
     pub tag: u8,
+    /// The Lower Address: bits 6:0 of the first byte's address.
     pub lower_addr: u8,
+    /// The Traffic Class.
+    pub tc: u8,
+    /// The Attributes: ID-Based Ordering, Relaxed Ordering and No Snoop,
+    /// from bit 2.
+    pub attr: u8,
+    /// Poisoned: EP is set.
+    pub poisoned: bool,
     /// Each DW as software sees it, byte 0 lowest; none for a Cpl.
     pub data: Vec<u32>,
 }
 
-impl Completion {
-    pub fn decode(dws: &[u32]) -> Result<Self, String> {
-        if dws.len() < 3 {
-            return Err(format!("completion too short: {dws:08x?}"));
+impl Default for Completion {
+    /// A successful `Cpl` from the root complex to itself.
+    fn default() -> Self {
+        Self {
+            completer: crate::ROOT,
+            status: CplStatus::Success,
+            byte_count: 0,
+            requester: crate::ROOT,
+            tag: 0,
+            lower_addr: 0,
+            tc: 0,
+            attr: 0,
+            poisoned: false,
+            data: Vec::new(),
         }
-        let fmt = dws[0] >> 29;
-        let ty = dws[0] >> 24 & 0x1f;
-        let len = dws[0] & 0x3ff;
-        if ty != TYPE_CPL || fmt & FMT_4DW != 0 {
-            return Err(format!("not a completion: {dws:08x?}"));
-        }
-        let len = if len == 0 { 1024 } else { len as usize };
-        let data = match fmt {
-            0 if dws.len() == 3 => Vec::new(),
-            FMT_DATA if dws.len() == 3 + len => dws[3..].iter().map(|&d| payload(d)).collect(),
-            _ => return Err(format!("malformed completion: {dws:08x?}")),
-        };
-        Ok(Self {
-            completer: Bdf::from_id((dws[1] >> 16) as u16),
-            status: CplStatus::from(dws[1] >> 13 & 0x7),
-            byte_count: (dws[1] & 0xfff) as u16,
-            requester: Bdf::from_id((dws[2] >> 16) as u16),
-            tag: (dws[2] >> 8) as u8,
-            lower_addr: (dws[2] & 0x7f) as u8,
-            data,
-        })
     }
 }
 
+/// The Attr of a TLP whose DW0 is `dw0`: ID-Based Ordering, Relaxed
+/// Ordering and No Snoop, from bit 2.
+pub const fn attr(dw0: u32) -> u8 {
+    (dw0 >> 12 & 3 | (dw0 >> 18 & 1) << 2) as u8
+}
+
+/// The bits of DW0 for Attr `attr`.
+pub const fn attr_bits(attr: u8) -> u32 {
+    (attr as u32 & 3) << 12 | (attr as u32 >> 2 & 1) << 18
+}
+
 impl Completion {
+    /// The completion `encode` makes.
+    pub fn decode(dws: &[u32]) -> Result<Self, DecodeError> {
+        let &[dw0, dw1, dw2, ..] = dws else {
+            return Err(DecodeError::Malformed(dws.to_vec()));
+        };
+        let fmt = dw0 >> 29;
+        if dw0 >> 24 & 0x1f != TYPE_CPL || fmt & FMT_4DW != 0 {
+            return Err(DecodeError::Unexpected(dws.to_vec()));
+        }
+        let len = match dw0 & 0x3ff {
+            0 => 1024,
+            n => n as usize,
+        };
+        let data = match fmt {
+            0 if dws.len() == 3 => Vec::new(),
+            FMT_DATA if dws.len() == 3 + len => dws[3..].iter().map(|&d| payload(d)).collect(),
+            _ => return Err(DecodeError::Malformed(dws.to_vec())),
+        };
+        Ok(Self {
+            completer: Bdf::from_id((dw1 >> 16) as u16),
+            status: CplStatus::from(dw1 >> 13 & 0x7),
+            byte_count: (dw1 & 0xfff) as u16,
+            requester: Bdf::from_id((dw2 >> 16) as u16),
+            tag: (dw2 >> 8) as u8,
+            lower_addr: (dw2 & 0x7f) as u8,
+            tc: (dw0 >> 20 & 7) as u8,
+            attr: attr(dw0),
+            poisoned: dw0 >> 14 & 1 != 0,
+            data,
+        })
+    }
+
     /// The `len` bytes that a read of them from `addr` asked for, if this
     /// carries them.
     pub fn bytes(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
@@ -798,7 +950,12 @@ impl Completion {
         let fmt = if payload.is_empty() { 0 } else { FMT_DATA };
         let len = payload.len() as u32 / 4;
         let mut tlp = vec![
-            fmt << 29 | TYPE_CPL << 24 | len & 0x3ff,
+            fmt << 29
+                | TYPE_CPL << 24
+                | u32::from(self.tc & 7) << 20
+                | attr_bits(self.attr)
+                | u32::from(self.poisoned) << 14
+                | len & 0x3ff,
             u32::from(self.completer.id()) << 16
                 | self.status.bits() << 13
                 | u32::from(self.byte_count & 0xfff),
@@ -829,6 +986,26 @@ impl fmt::Display for Completion {
         Ok(())
     }
 }
+
+/// DWs that are not the TLP a decode wants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Too short, or its header and length disagree.
+    Malformed(Vec<u32>),
+    /// A TLP of another kind.
+    Unexpected(Vec<u32>),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(tlp) => write!(f, "malformed TLP: {tlp:08x?}"),
+            Self::Unexpected(tlp) => write!(f, "unexpected TLP: {tlp:08x?}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 #[cfg(test)]
 mod tests {
@@ -899,6 +1076,9 @@ mod tests {
             requester: root,
             tag: 9,
             lower_addr: 0,
+            tc: 3,
+            attr: 0b101,
+            poisoned: true,
             data: vec![0x1122_3344, 0x5566_7788],
         };
         assert!(Request::decode(&cpl.encode()).is_err());

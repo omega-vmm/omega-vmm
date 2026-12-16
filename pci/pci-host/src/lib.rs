@@ -2,6 +2,8 @@
 //! drives one through; where the host puts BAR0, its RAM and MSIs; and
 //! how it sets a function up.
 
+#![deny(missing_docs)]
+
 use pci_spec::{
     BAR0 as BAR0_REG, CAP_MSIX, CMD_BUS_MASTER, CMD_MEM, COMMAND, EXT_CAP_SRIOV, find_cap,
     find_ext_cap, msix, sriov,
@@ -14,11 +16,18 @@ use std::ops::Range;
 /// that RAM by DMA at `IOVA`. An access returns once the function has done
 /// the work it starts.
 pub trait Function {
+    /// The configuration DW at `reg`.
     fn cfg_read(&mut self, reg: u16) -> u32;
+    /// Writes the bytes of `data` that byte enables `be` select to the
+    /// configuration DW at `reg`.
     fn cfg_write(&mut self, reg: u16, be: u8, data: u32);
+    /// The memory DW at `addr`, its bytes in `be` read.
     fn mem_read(&mut self, addr: u64, be: u8) -> u32;
+    /// Writes the bytes of `data` in `be` to the memory DW at `addr`.
     fn mem_write(&mut self, addr: u64, be: u8, data: u32);
+    /// Fills `data` from host RAM at `addr`.
     fn ram_read(&mut self, addr: u64, data: &mut [u8]);
+    /// Writes `data` to host RAM at `addr`.
     fn ram_write(&mut self, addr: u64, data: &[u8]);
     /// The data of each MSI-X message sent since the last call.
     fn take_msis(&mut self) -> Vec<u32>;
@@ -37,10 +46,13 @@ pub const BAR0: u64 = 0x8000_0000;
 /// Where the host puts the VFs' BARs: VF n's at `n - 1` times BAR0's size
 /// past it.
 pub const VF_BAR0: u64 = 0x9000_0000;
-/// The host's RAM, and the first address past it.
+/// The host's RAM.
 pub const HOST: u64 = 0x1000_0000;
+/// The size of the host's RAM.
 pub const HOST_SIZE: u64 = 4 << 20;
+/// The first address past the host's RAM, where DMA reaches nothing.
 pub const NOWHERE: u64 = HOST + HOST_SIZE;
+/// The host's page size.
 pub const PAGE: u64 = 4096;
 /// Where a write is an MSI, as on x86.
 pub const MSI_WINDOW: Range<u64> = 0xfee0_0000..0xfef0_0000;
@@ -80,13 +92,18 @@ pub fn enable_vfs<F: Function>(f: &mut F, n: u16) -> u16 {
 /// which must be in BAR0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Msix {
+    /// The capability's offset.
     pub cap: u16,
+    /// Table Size, plus one.
     pub vectors: u32,
+    /// The table's address.
     pub table: u64,
+    /// The Pending Bit Array's address.
     pub pba: u64,
 }
 
 impl Msix {
+    /// The MSI-X capability of `f`.
     pub fn of<F: Function>(f: &mut F) -> Self {
         let cap = find_cap(|reg| f.cfg_read(reg), CAP_MSIX).expect("an MSI-X capability");
         let in_bar0 = |v: u32| {
@@ -95,15 +112,10 @@ impl Msix {
         };
         Self {
             cap,
-            vectors: (f.cfg_read(cap) >> 16 & 0x7ff) + 1,
+            vectors: msix::table_size(f.cfg_read(cap)),
             table: in_bar0(f.cfg_read(cap + msix::TABLE)),
             pba: in_bar0(f.cfg_read(cap + msix::PBA)),
         }
-    }
-
-    /// Vector `v` sends `data` to `addr`, unless masked.
-    pub fn set_entry<F: Function>(&self, f: &mut F, v: u32, addr: u64, data: u32, masked: bool) {
-        set_msix_entry(f, self.table, v, addr, data, masked);
     }
 
     /// Masks or unmasks vector `v`.
@@ -118,6 +130,7 @@ impl Msix {
         dw & 1 << (v % 32) != 0
     }
 
+    /// Sets or clears MSI-X Enable.
     pub fn set_enabled<F: Function>(&self, f: &mut F, on: bool) {
         f.cfg_write(self.cap, 0x8, if on { msix::ENABLE } else { 0 });
     }
@@ -137,14 +150,18 @@ pub fn set_msix_entry<F: Function>(
     f.mem_write(entry, 0xf, addr as u32);
     f.mem_write(entry + 4, 0xf, (addr >> 32) as u32);
     f.mem_write(entry + 8, 0xf, data);
-    f.mem_write(entry + 12, 0xf, u32::from(masked) * msix::ENTRY_MASKED);
+    f.mem_write(
+        entry + msix::ENTRY_CONTROL as u64,
+        0xf,
+        u32::from(masked) * msix::ENTRY_MASKED,
+    );
 }
 
 /// Turns MSI-X on, vector n sending data n to the MSI window.
 pub fn enable_msix<F: Function>(f: &mut F) -> Msix {
     let m = Msix::of(f);
     for v in 0..m.vectors {
-        m.set_entry(f, v, MSI_WINDOW.start, v, false);
+        set_msix_entry(f, m.table, v, MSI_WINDOW.start, v, false);
     }
     m.set_enabled(f, true);
     m

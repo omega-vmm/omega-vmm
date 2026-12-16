@@ -132,11 +132,13 @@ impl DownstreamPort {
         self.shared.send(&Message::Tlp(tlp))
     }
 
+    /// Sends `req`, a posted request.
     pub fn post(&self, req: &Request) -> io::Result<()> {
         debug!("-> {req}");
         self.shared.send(&Message::Tlp(req.encode(ROOT, 0)))
     }
 
+    /// Sends `req`, a non-posted request, and waits for its completion.
     pub fn request(&self, req: &Request) -> io::Result<Completion> {
         let tag = {
             let mut s = self.state();

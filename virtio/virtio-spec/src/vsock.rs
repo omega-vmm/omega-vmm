@@ -1,5 +1,10 @@
 //! The socket device (virtio 1.4, 5.10).
 
+#![expect(
+    missing_docs,
+    reason = "each is the specification's `VIRTIO_VSOCK_` constant or field of that name"
+)]
+
 pub const F_STREAM: u32 = 0;
 pub const F_SEQPACKET: u32 = 1;
 pub const F_NO_IMPLIED_STREAM: u32 = 2;
@@ -50,8 +55,10 @@ pub struct Header {
 }
 
 impl Header {
+    /// Its length.
     pub const LEN: usize = 44;
 
+    /// The header in little-endian bytes `b`.
     pub fn from_bytes(b: &[u8; Self::LEN]) -> Self {
         let u16_at = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
@@ -70,6 +77,7 @@ impl Header {
         }
     }
 
+    /// Its little-endian bytes.
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut b = [0; Self::LEN];
         b[0..8].copy_from_slice(&self.src_cid.to_le_bytes());

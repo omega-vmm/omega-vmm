@@ -180,30 +180,25 @@ impl RootComplex {
         ports.filter_map(PciDevice::buses).collect()
     }
 
+    /// The devices on the numbered root buses, by address, whose requests
+    /// an IOMMU translates.
+    fn translating(&self) -> impl Iterator<Item = (Bdf, &dyn PciDevice)> {
+        (self.roots.iter())
+            .filter_map(|r| Some(r.bus.devices(r.number?)))
+            .flatten()
+            .filter(|(_, d)| d.iommu())
+    }
+
     /// The root ports whose requests an IOMMU translates.
     pub fn iommu_ports(&self) -> Vec<Bdf> {
-        let mut out = Vec::new();
-        for root in &self.roots {
-            let Some(number) = root.number else { continue };
-            for (n, d) in root.bus.0.iter().enumerate() {
-                if d.iommu() {
-                    out.push(Bdf::new(number, n as u8, 0));
-                }
-            }
-        }
-        out
+        self.translating().map(|(at, _)| at).collect()
     }
 
     /// The functions whose requests an IOMMU translates.
     pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
         let mut out = Vec::new();
-        for root in &self.roots {
-            let Some(number) = root.number else { continue };
-            for (n, d) in root.bus.0.iter().enumerate() {
-                if d.iommu() {
-                    d.requesters(Bdf::new(number, n as u8, 0), &mut out);
-                }
-            }
+        for (at, d) in self.translating() {
+            d.requesters(at, &mut out);
         }
         out
     }

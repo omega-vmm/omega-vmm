@@ -25,7 +25,7 @@ use tiny_http::{Header, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
 
 pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> Result<()> {
-    drop(std::fs::remove_file(path));
+    pcie_link::remove_stale_socket(path)?;
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
     let json = Header::from_bytes("Content-Type", "application/json").unwrap();
@@ -109,7 +109,6 @@ fn json(value: impl Serialize) -> Value {
     serde_json::to_value(value).unwrap()
 }
 
-/// A request to the API at `socket`; a reply other than 2xx is an error.
 #[cfg(test)]
 mod tests {
     use super::*;

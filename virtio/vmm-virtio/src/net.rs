@@ -24,6 +24,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
     VIRTIO_NET_S_LINK_UP, virtio_net_config,
 };
+use virtio_spec::features::bit;
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
 use vmm_sys_util::epoll::EventSet;
@@ -43,10 +44,6 @@ const RX: u64 = 0;
 const TX: u64 = 1;
 const TAP: u64 = 2;
 const PAIRS: u64 = 3;
-
-const fn bit(feature: u32) -> u64 {
-    1 << feature
-}
 
 /// Offloads the guest takes, and the tap's flag for each.
 const GUEST_OFFLOADS: [(u32, u32); 4] = [

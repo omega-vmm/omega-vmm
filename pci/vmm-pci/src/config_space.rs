@@ -2,7 +2,7 @@ use super::Access;
 use pci_spec::{
     BAR_64, BRIDGE_CONTROL, BUS_NUMBERS, CAP_MSI, CAP_MSIX, CAP_PCIE, CAP_PTR, CLASS, CMD_MEM,
     COMMAND, EXT_CAPS, HEADER, ID, INTERRUPT, MEM_WINDOW, PREF_BASE_HI, PREF_LIMIT_HI, PREF_WINDOW,
-    STATUS_CAP_LIST, SUBSYSTEM, msix, pcie,
+    STATUS_CAP_LIST, SUBSYSTEM, msi, msix, pcie,
 };
 use std::fmt;
 
@@ -115,6 +115,10 @@ impl ConfigSpace {
         let dw = usize::from(off / 4);
         self.value[dw] |= bits;
         self.reset[dw] |= bits;
+    }
+
+    fn set_rw(&mut self, off: u16, rw: u32) {
+        self.rw[usize::from(off / 4)] = rw;
     }
 
     pub(crate) fn w1c(&mut self, off: u16, mask: u32) {
@@ -270,8 +274,8 @@ impl ConfigSpace {
     /// MSI, one 64-bit message, no per-vector masking.
     pub fn msi_cap(&mut self) -> u16 {
         let off = self.cap(CAP_MSI, 16);
-        self.set_bits(off, 0x0080 << 16);
-        self.rw[usize::from(off / 4)] = 0x0071 << 16;
+        self.set_bits(off, msi::ADDR_64);
+        self.set_rw(off, msi::ENABLE | 7 << msi::MME_SHIFT);
         self.reg(off + 4, 0, 0xffff_fffc);
         self.reg(off + 8, 0, !0);
         self.reg(off + 12, 0, 0xffff);
@@ -279,7 +283,7 @@ impl ConfigSpace {
     }
 
     pub(crate) fn msi_message(&self, cap: u16) -> Option<(u64, u32)> {
-        if self.u32(cap) & 1 << 16 == 0 {
+        if self.u32(cap) & msi::ENABLE == 0 {
             return None;
         }
         let addr = u64::from(self.u32(cap + 8)) << 32 | u64::from(self.u32(cap + 4));
@@ -288,11 +292,11 @@ impl ConfigSpace {
 
     /// MSI-X with the table and Pending Bit Array in BAR `bir`.
     pub fn msix_cap(&mut self, vectors: u16, bir: u32, table: u32, pba: u32) -> u16 {
-        let off = self.cap(CAP_MSIX, 12);
+        let off = self.cap(CAP_MSIX, msix::LEN);
         self.set_bits(off, u32::from(vectors - 1) << 16);
-        self.rw[usize::from(off / 4)] = msix::ENABLE | msix::FUNCTION_MASK;
-        self.reg(off + 4, table | bir, 0);
-        self.reg(off + 8, pba | bir, 0);
+        self.set_rw(off, msix::ENABLE | msix::FUNCTION_MASK);
+        self.reg(off + msix::TABLE, table | bir, 0);
+        self.reg(off + msix::PBA, pba | bir, 0);
         off
     }
 }

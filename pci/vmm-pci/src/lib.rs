@@ -28,7 +28,7 @@ use vmm_api::config;
 use vmm_api::config::Status;
 use vmm_sys_util::eventfd::EventFd;
 
-pub const VENDOR: u16 = 0x1234;
+const VENDOR: u16 = 0x1234;
 pub(crate) const HOST_BRIDGE: PciId = PciId {
     vendor: VENDOR,
     device: 0x0e00,

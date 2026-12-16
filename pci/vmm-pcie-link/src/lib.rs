@@ -18,6 +18,7 @@ use vm_memory::{
     Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, IommuMemory, Permissions,
 };
 use vmm_api::config::{self, PcieLink};
+use vmm_pci::config_space::{copy_lanes, lanes};
 use vmm_pci::dma::{self, DeviceTlb, Requester};
 use vmm_pci::routing::{self, AcsViolation, Destination, Routing};
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
@@ -326,21 +327,18 @@ impl PciDevice for LinkDevice {
             bus,
             devfn: function,
         };
-        let (reg, at, n) = (off & !3, usize::from(off & 3), access.size());
-        let be = tlp::byte_enables(at, n);
+        let reg = off & !3;
+        let be = tlp::byte_enables(usize::from(off & 3), access.size());
         match access {
             Access::Read(data) => {
                 let Some(cpl) = self.request(&Request::CfgRd { bdf, reg, be }) else {
                     return false;
                 };
-                let value = cpl.data.first().copied().unwrap_or(!0).to_le_bytes();
-                data.copy_from_slice(&value[at..at + n]);
+                copy_lanes(cpl.data.first().copied().unwrap_or(!0), off, data);
                 true
             }
             Access::Write(data) => {
-                let mut value = [0; 4];
-                value[at..at + n].copy_from_slice(data);
-                let data = u32::from_le_bytes(value);
+                let data = lanes(off, data).0;
                 let done = self.request(&Request::CfgWr { bdf, reg, be, data });
                 if done.is_some() && function == 0 && reg >= spec::EXT_CAPS {
                     self.sync_vfs(bus);

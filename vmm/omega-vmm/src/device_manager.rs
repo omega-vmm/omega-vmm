@@ -335,7 +335,7 @@ impl DeviceManager {
                 let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.irq);
                 for (i, dev) in s.ports.iter().enumerate() {
                     if let Some(dev) = dev {
-                        let port = vmm_pci::PciDevice::port(&mut sw, &format!("{}.{i}", s.id));
+                        let port = vmm_pci::PciDevice::port(&mut sw, &config::port_id(&s.id, i));
                         port.unwrap().insert(self.build(dev, false)?);
                     }
                 }
@@ -400,24 +400,11 @@ impl DeviceManager {
 }
 
 fn port_ids(dev: &Device, out: &mut Vec<String>) {
-    let below = match dev {
-        Device::RootPort(rp) => {
-            out.push(rp.id.clone());
-            rp.device.as_deref().into_iter().collect()
+    for (id, below) in dev.ports() {
+        out.push(id);
+        if let Some(d) = below {
+            port_ids(d, out);
         }
-        Device::Switch(s) => {
-            out.extend((0..s.ports.len()).map(|n| format!("{}.{n}", s.id)));
-            s.ports.iter().flatten().collect()
-        }
-        Device::PcieLink(_)
-        | Device::VfioUser(_)
-        | Device::Vfio(_)
-        | Device::Net(_)
-        | Device::Disk(_)
-        | Device::Vsock(_) => Vec::new(),
-    };
-    for d in below {
-        port_ids(d, out);
     }
 }
 

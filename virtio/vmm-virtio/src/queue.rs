@@ -14,11 +14,11 @@ use vmm_sys_util::eventfd::EventFd;
 
 /// The driver broke the ring: the device needs a reset.
 #[derive(Debug)]
-pub struct Broken;
+pub(crate) struct Broken;
 
 /// A descriptor chain the driver made available.
 #[derive(Debug, Default)]
-pub struct DescriptorChain {
+pub(crate) struct DescriptorChain {
     pub(crate) head: u16,
     /// Readable descriptors, then writable ones.
     pub(crate) descs: Vec<Descriptor>,
@@ -272,7 +272,7 @@ impl Virtqueue {
 
 /// Guest memory, as the host sees it, for vectored I/O.
 #[derive(Clone, Debug, Default)]
-pub struct IoVecs(Vec<libc::iovec>);
+pub(crate) struct IoVecs(Vec<libc::iovec>);
 
 #[expect(
     clippy::non_send_fields_in_send_ty,

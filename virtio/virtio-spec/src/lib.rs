@@ -3,6 +3,8 @@
 //! IOMMU device's requests and the socket device's packets; and, in
 //! `platform`, what this project asks beyond it.
 
+#![deny(missing_docs)]
+
 pub mod features;
 pub mod iommu;
 pub mod platform;

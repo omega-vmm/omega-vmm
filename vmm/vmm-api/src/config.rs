@@ -15,6 +15,28 @@ pub const DEFAULT_CMDLINE: &str = "console=ttyS0";
 pub const DEFAULT_MEMORY: Size = Size(512 << 20);
 pub const DEFAULT_CPUS: Cpus = Cpus::cores(NonZeroU8::MIN);
 
+/// Serializes each type as the string its `Display` writes, and
+/// deserializes it with its `FromStr`.
+macro_rules! serde_string {
+    ($($t:ty),*) => {$(
+        impl Serialize for $t {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    )*};
+}
+
+serde_string!(Cpus, CpuList, Mac, Size);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vm {
@@ -92,6 +114,30 @@ pub enum Device {
     Net(Net),
     Disk(Disk),
     Vsock(Vsock),
+}
+
+impl Device {
+    /// The hot-plug ports of a root port or switch, by ID, each with what
+    /// is in it; none for an endpoint.
+    pub fn ports(&self) -> Vec<(String, Option<&Self>)> {
+        match self {
+            Self::RootPort(rp) => vec![(rp.id.clone(), rp.device.as_deref())],
+            Self::Switch(s) => (s.ports.iter().enumerate())
+                .map(|(n, d)| (port_id(&s.id, n), d.as_ref()))
+                .collect(),
+            Self::PcieLink(_)
+            | Self::VfioUser(_)
+            | Self::Vfio(_)
+            | Self::Net(_)
+            | Self::Disk(_)
+            | Self::Vsock(_) => Vec::new(),
+        }
+    }
+}
+
+/// The ID of downstream port `n` of switch `switch`.
+pub fn port_id(switch: &str, n: usize) -> String {
+    format!("{switch}.{n}")
 }
 
 /// A hot-plug slot on a root bus: bus 0, or for a NUMA node other than 0,
@@ -198,8 +244,7 @@ const fn is_zero(n: &u8) -> bool {
 /// vCPU n is thread n % threads of its core, the next vCPU the next thread
 /// or core. Written as a count, of cores in one socket, or as
 /// "sockets=2,dies=1,cores=4,threads=2", any of them 1 if not given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cpus {
     pub sockets: NonZeroU8,
     pub dies: NonZeroU8,
@@ -272,20 +317,6 @@ impl fmt::Display for Cpus {
     }
 }
 
-impl TryFrom<String> for Cpus {
-    type Error = anyhow::Error;
-
-    fn try_from(s: String) -> Result<Self> {
-        s.parse()
-    }
-}
-
-impl From<Cpus> for String {
-    fn from(c: Cpus) -> Self {
-        c.to_string()
-    }
-}
-
 /// A NUMA node: its vCPUs, its share of the memory, and its distance to
 /// each node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,8 +332,7 @@ pub struct Node {
 }
 
 /// vCPU numbers, written as ranges and numbers joined by colons: "0-3:8".
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CpuList(pub Vec<u8>);
 
 impl CpuList {
@@ -353,20 +383,6 @@ impl fmt::Display for CpuList {
             })
             .collect();
         f.write_str(&ranges.join(":"))
-    }
-}
-
-impl TryFrom<String> for CpuList {
-    type Error = anyhow::Error;
-
-    fn try_from(s: String) -> Result<Self> {
-        s.parse()
-    }
-}
-
-impl From<CpuList> for String {
-    fn from(c: CpuList) -> Self {
-        c.to_string()
     }
 }
 
@@ -500,8 +516,7 @@ impl FromStr for ConsoleOutput {
 }
 
 /// A MAC address, written as six hex bytes: "52:54:00:12:34:56".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mac(pub [u8; 6]);
 
 impl Mac {
@@ -539,23 +554,8 @@ impl fmt::Display for Mac {
     }
 }
 
-impl TryFrom<String> for Mac {
-    type Error = anyhow::Error;
-
-    fn try_from(s: String) -> Result<Self> {
-        s.parse()
-    }
-}
-
-impl From<Mac> for String {
-    fn from(m: Mac) -> Self {
-        m.to_string()
-    }
-}
-
 /// A byte count, written with an optional K, M or G suffix: "512M".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size(pub u64);
 
 const UNITS: [(u32, char); 3] = [(30, 'G'), (20, 'M'), (10, 'K')];
@@ -589,25 +589,19 @@ impl fmt::Display for Size {
     }
 }
 
-impl TryFrom<String> for Size {
-    type Error = anyhow::Error;
-
-    fn try_from(s: String) -> Result<Self> {
-        s.parse()
-    }
-}
-
-impl From<Size> for String {
-    fn from(s: Size) -> Self {
-        s.to_string()
-    }
-}
-
 /// A device as a flag gives it, and the port it goes in.
 #[derive(Clone, Debug)]
 pub struct Placed {
     bus: Option<String>,
     device: Device,
+}
+
+impl Placed {
+    /// In the port `options` names with `bus=`, if any.
+    fn new(device: Device, options: &mut BTreeMap<&str, &str>) -> Self {
+        let bus = options.remove("bus").map(String::from);
+        Self { bus, device }
+    }
 }
 
 /// Devices as flags, each in the port its `bus=` names.
@@ -701,26 +695,16 @@ impl Devices {
     }
 }
 
-fn fill(device: Device, below: &mut BTreeMap<String, Device>) -> Device {
+fn fill(mut device: Device, below: &mut BTreeMap<String, Device>) -> Device {
     let mut take = |port: &str| below.remove(port).map(|d| fill(d, below));
-    match device {
-        Device::RootPort(mut rp) => {
-            rp.device = take(&rp.id).map(Box::new);
-            Device::RootPort(rp)
+    if let Device::RootPort(rp) = &mut device {
+        rp.device = take(&rp.id).map(Box::new);
+    } else if let Device::Switch(s) = &mut device {
+        for (n, slot) in s.ports.iter_mut().enumerate() {
+            *slot = take(&port_id(&s.id, n));
         }
-        Device::Switch(mut s) => {
-            for (n, slot) in s.ports.iter_mut().enumerate() {
-                *slot = take(&format!("{}.{n}", s.id));
-            }
-            Device::Switch(s)
-        }
-        d @ (Device::PcieLink(_)
-        | Device::VfioUser(_)
-        | Device::Vfio(_)
-        | Device::Net(_)
-        | Device::Disk(_)
-        | Device::Vsock(_)) => d,
     }
+    device
 }
 
 /// `key=value,...` with only `keys`.
@@ -756,7 +740,7 @@ fn root_port(s: &str) -> Result<Placed> {
         numa: numa.context("numa=")?,
         device: None,
     });
-    Ok(Placed { bus: None, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn on_off(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<bool> {
@@ -774,8 +758,7 @@ fn switch(s: &str) -> Result<Placed> {
         id: required(&mut o, "id")?,
         ports: vec![None; ports],
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn pcie_link(s: &str) -> Result<Placed> {
@@ -784,8 +767,7 @@ fn pcie_link(s: &str) -> Result<Placed> {
     let device = Device::PcieLink(PcieLink {
         addr: addr.parse().map_err(anyhow::Error::msg)?,
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn vfio_user(s: &str) -> Result<Placed> {
@@ -797,8 +779,7 @@ fn vfio_user(s: &str) -> Result<Placed> {
         socket: required(&mut o, "socket")?.into(),
         vfs,
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn vfio(s: &str) -> Result<Placed> {
@@ -806,8 +787,7 @@ fn vfio(s: &str) -> Result<Placed> {
     let device = Device::Vfio(Vfio {
         device: required(&mut o, "device")?,
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn queues(options: &mut BTreeMap<&str, &str>) -> Result<NonZeroU8> {
@@ -823,8 +803,7 @@ fn net(s: &str) -> Result<Placed> {
         mac: o.remove("mac").map(str::parse).transpose()?,
         queues: queues(&mut o)?,
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn disk(s: &str) -> Result<Placed> {
@@ -835,8 +814,7 @@ fn disk(s: &str) -> Result<Placed> {
         queues: queues(&mut o)?,
         serial: o.remove("serial").map(String::from),
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 fn vsock(s: &str) -> Result<Placed> {
@@ -845,8 +823,7 @@ fn vsock(s: &str) -> Result<Placed> {
         cid: required(&mut o, "cid")?.parse().context("cid=")?,
         socket: required(&mut o, "socket")?.into(),
     });
-    let bus = o.remove("bus").map(String::from);
-    Ok(Placed { bus, device })
+    Ok(Placed::new(device, &mut o))
 }
 
 #[cfg(test)]

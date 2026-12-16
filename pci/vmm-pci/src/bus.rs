@@ -56,9 +56,14 @@ impl<D: PciDevice + ?Sized> Bus<D> {
         self.0.iter().for_each(|d| d.doorbells(out));
     }
 
+    /// Each device, with its address on bus `number`.
+    pub fn devices(&self, number: u8) -> impl Iterator<Item = (Bdf, &D)> {
+        (self.0.iter().enumerate()).map(move |(n, d)| (Bdf::new(number, n as u8, 0), &**d))
+    }
+
     pub fn requesters(&self, number: u8, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        for (n, d) in self.0.iter().enumerate() {
-            d.requesters(Bdf::new(number, n as u8, 0), out);
+        for (at, d) in self.devices(number) {
+            d.requesters(at, out);
         }
     }
 

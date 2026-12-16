@@ -3,10 +3,10 @@
 
 use crate::check::{expect, ok};
 use crate::pci;
+use crate::sys::output;
 use anyhow::{Context, Result, ensure};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::process::Command;
 
 /// The character devices' major number, which the driver registers.
 const MAJOR: u32 = 195;
@@ -22,15 +22,13 @@ pub(crate) fn run(vendor: &str, device: &str) -> Result<()> {
     let irqs = interrupts()?;
     ensure!(irqs > 0, "no interrupts from the GPU");
     ok(format_args!("{irqs} interrupts"));
-    let smi = Command::new("nvidia-smi")
-        .args([
+    let out = output(
+        "nvidia-smi",
+        &[
             "--query-gpu=name,pci.bus_id,memory.total",
             "--format=csv,noheader",
-        ])
-        .output()
-        .context("nvidia-smi")?;
-    let out = String::from_utf8_lossy(&smi.stdout);
-    ensure!(smi.status.success(), "nvidia-smi: {}", out.trim());
+        ],
+    )?;
     let [name, bus, memory] = out.trim().split(", ").collect::<Vec<_>>()[..] else {
         anyhow::bail!("nvidia-smi said {out:?}");
     };

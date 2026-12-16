@@ -10,8 +10,6 @@
 mod tables;
 
 use log::warn;
-use pci_irq::Irq;
-use pci_spec::Bdf;
 use pcie_link::ats;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -19,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use tables::Context;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_pci::dma::Requester;
+use vmm_pci::{Bdf, Irq};
 
 /// The size of the registers.
 pub const SIZE: u64 = 0x1000;
