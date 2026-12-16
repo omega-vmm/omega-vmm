@@ -17,7 +17,6 @@ e2e-protocol.workspace = true
 nvme-spec.workspace = true
 pci-host.workspace = true
 pci-spec.workspace = true
-serde_json.workspace = true
 vfio-bindings.workspace = true
 vfio-ioctls.workspace = true
 virtio-bindings.workspace = true

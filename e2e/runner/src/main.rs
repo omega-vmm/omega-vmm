@@ -178,9 +178,10 @@ fn chip(
     Ok(status)
 }
 
-/// cloud-init's configuration of a link's guest on Ubuntu: it loads the
-/// drivers on its seed disk, once udev has settled runs `e2e-guest CHECK`
-/// with the console for its input and output, and powers off.
+/// cloud-init's configuration of a link's guest on Ubuntu: it installs the
+/// packages on its seed disk and loads the drivers, once udev has settled
+/// runs `e2e-guest CHECK` with the console for its input and output, and
+/// powers off.
 fn ubuntu_check(check: &str) -> String {
     format!(
         r#"#cloud-config
@@ -189,6 +190,7 @@ runcmd:
     exec > /dev/ttyS0 2>&1 < /dev/ttyS0
     mkdir -p /run/e2e
     mount -o ro /dev/disk/by-label/cidata /run/e2e
+    dpkg --install /run/e2e/*.deb > /dev/null
     for ko in /run/e2e/*.ko; do insmod "$ko"; done
     udevadm settle
     /run/e2e/e2e-guest {check}
@@ -198,10 +200,14 @@ runcmd:
     )
 }
 
-/// `e2e-guest` and the out-of-tree drivers, as `make guest` builds them.
+/// `e2e-guest` and the out-of-tree drivers, as `make guest` builds them, and
+/// the packages `tools/fetch.sh ubuntu` gives the cloud image.
 fn guest_files() -> Result<Vec<PathBuf>> {
     let top = Path::new(TOP);
     let mut files = vec![top.join("target/x86_64-unknown-linux-musl/release/e2e-guest")];
+    for deb in fs::read_dir(top.join("build/cloudimg/debs"))? {
+        files.push(deb?.path());
+    }
     for driver in fs::read_dir(top.join("drivers"))? {
         let driver = driver?.path();
         let name = driver.file_name().context("a driver")?.to_owned();
