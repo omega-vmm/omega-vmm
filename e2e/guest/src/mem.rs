@@ -107,26 +107,6 @@ impl Pages {
         }
     }
 
-    /// The register at `at`, in one access.
-    pub(crate) fn read32(&self, at: usize) -> u32 {
-        // SAFETY: aligned and within the mapping, which lives as long as
-        // `self`.
-        unsafe { self.reg(at).read_volatile() }
-    }
-
-    /// Writes the register at `at`, in one access.
-    pub(crate) fn write32(&self, at: usize, value: u32) {
-        // SAFETY: aligned and within the mapping, which lives as long as
-        // `self`.
-        unsafe { self.reg(at).write_volatile(value) };
-    }
-
-    #[expect(clippy::cast_ptr_alignment, reason = "pages, at a multiple of 4")]
-    fn reg(&self, at: usize) -> *mut u32 {
-        assert!(at.is_multiple_of(4) && at + 4 <= self.len);
-        self.ptr.as_ptr().wrapping_add(at).cast::<u32>()
-    }
-
     pub(crate) fn zero(&self) {
         self.write(0, &vec![0; self.len]);
     }

@@ -37,8 +37,9 @@ enum Test {
     /// `--pcie-link` says, and CHECK, the `e2e-guest` command that checks
     /// it. `cargo chip e2e` runs this.
     ///
-    /// A chip of more links has a guest on each, which boots first and asks
-    /// for step `ready` before link 0's boots.
+    /// A chip of more links has a guest on each, which boots first, asks
+    /// for step `ready` before link 0's boots, and runs until link 0's is
+    /// done.
     Chip {
         /// intel for a chip with Address Translation Services, which
         /// virtio-iommu lacks.
@@ -141,11 +142,14 @@ fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String])
         }
         others.push(vm);
     }
-    let mut status = boot(&run, None, check, &addrs[0])?.wait()?;
-    for mut vm in others {
-        let other = vm.wait()?;
-        if status == 0 {
-            status = other;
+    let status = boot(&run, None, check, &addrs[0])?.wait()?;
+    for ((name, _), vm) in links.iter().zip(&mut others) {
+        if vm.child.try_wait()?.is_some() {
+            println!(
+                "{}",
+                Line::Fail(format_args!("{name}'s guest stopped first"))
+            );
+            return Ok(1);
         }
     }
     Ok(status)

@@ -37,7 +37,7 @@ struct Args {
 enum Test {
     /// accel0 through the accel driver.
     Accel,
-    /// A function of dpu0, before its drivers.
+    /// dpu0, from the host's side or the DPU's.
     Dpu {
         #[arg(value_enum)]
         function: dpu::Function,

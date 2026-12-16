@@ -58,7 +58,7 @@ pub mod step {
     pub const UNPLUG_RP1: &str = "unplug-rp1";
 
     /// `chip`: the guest on a link but link 0 is ready for link 0's, which
-    /// the host then boots.
+    /// the host then boots; it runs until link 0's is done.
     pub const READY: &str = "ready";
 
     /// `virtio`: the host counts the tap queues virtio-net attached, while the
