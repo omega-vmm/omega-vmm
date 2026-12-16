@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
 use e2e_protocol::step::{
-    INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, UNPLUG_RP1, UNPLUG_SW0_1,
-    VSOCK,
+    INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, READY, UNPLUG_RP1,
+    UNPLUG_SW0_1, VSOCK,
 };
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use pci_host::pattern;
@@ -33,9 +33,12 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Test {
     /// A chip on a PCI Express link from root port rp0, behind an IOMMU:
-    /// SERVER, its program and arguments, which listens where
+    /// SERVER, its program and arguments, which listens where each
     /// `--pcie-link` says, and CHECK, the `e2e-guest` command that checks
     /// it. `cargo chip e2e` runs this.
+    ///
+    /// A chip of more links has a guest on each, which boots first and asks
+    /// for step `ready` before link 0's boots.
     Chip {
         /// intel for a chip with Address Translation Services, which
         /// virtio-iommu lacks.
@@ -43,6 +46,9 @@ enum Test {
         iommu: String,
         #[arg(long)]
         check: String,
+        /// The name and check of each link but link 0, in order.
+        #[arg(long = "link", value_name = "NAME=CHECK", value_parser = link)]
+        links: Vec<(String, String)>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         server: Vec<String>,
     },
@@ -77,8 +83,9 @@ fn main() -> ExitCode {
         Test::Chip {
             iommu,
             check,
+            links,
             server,
-        } => chip(&iommu, &check, &server),
+        } => chip(&iommu, &check, &links, &server),
         Test::Fabric => fabric(),
         Test::P2p => p2p(),
         Test::Vfio { device } => vfio(&device),
@@ -95,24 +102,53 @@ fn main() -> ExitCode {
     }
 }
 
-fn chip(iommu: &str, check: &str, server: &[String]) -> Result<u8> {
+fn link(arg: &str) -> Result<(String, String), &'static str> {
+    let (name, check) = arg.split_once('=').ok_or("NAME=CHECK")?;
+    Ok((name.to_owned(), check.to_owned()))
+}
+
+fn chip(iommu: &str, check: &str, links: &[(String, String)], server: &[String]) -> Result<u8> {
     let program = Path::new(&server[0]);
     let name = program.file_name().context("a server program")?;
     let mut run = Run::new(&name.to_string_lossy())?;
-    let addr = format!("unix:{}", run.socket("sim")?);
-    run.server(program, "sim", "--pcie-link", &addr, &server[1..])?;
-    let mut vm = run.boot(
-        &format!("e2e-guest {check}"),
-        &[
+    let names = std::iter::once("sim").chain(links.iter().map(|(n, _)| n.as_str()));
+    let addrs =
+        (names.map(|n| Ok(format!("unix:{}", run.socket(n)?)))).collect::<Result<Vec<_>>>()?;
+    let mut args = Vec::new();
+    for addr in &addrs {
+        args.extend(["--pcie-link", addr]);
+    }
+    args.extend(server[1..].iter().map(String::as_str));
+    run.server(program, "sim", &args)?;
+    let boot = |run: &Run, console: Option<&str>, check: &str, addr: &str| {
+        let link = format!("addr={addr},bus=rp0");
+        let args = [
             "--iommu",
             iommu,
             "--root-port",
             "id=rp0,iommu=on",
             "--pcie-link",
-            &format!("addr={addr},bus=rp0"),
-        ],
-    )?;
-    vm.wait()
+            &link,
+        ];
+        run.boot_as(console, &format!("e2e-guest {check}"), &args)
+    };
+    let mut others = Vec::new();
+    for ((name, check), addr) in links.iter().zip(&addrs[1..]) {
+        let mut vm = boot(&run, Some(name), check, addr)?;
+        if !vm.step(Some(READY)) {
+            ensure!(vm.wait()? != 0, "{name}'s guest exited before step {READY}");
+            return Ok(1);
+        }
+        others.push(vm);
+    }
+    let mut status = boot(&run, None, check, &addrs[0])?.wait()?;
+    for mut vm in others {
+        let other = vm.wait()?;
+        if status == 0 {
+            status = other;
+        }
+    }
+    Ok(status)
 }
 
 /// The hierarchy `e2e-guest fabric` describes, hot-plugging at each step it
@@ -122,15 +158,15 @@ fn fabric() -> Result<u8> {
     let accel0 = release("accel0");
     let mut vfio_user = |name| -> Result<String> {
         let sock = run.socket(name)?;
-        run.server(&accel0, name, "--vfio-user", &sock, &[])?;
+        run.server(&accel0, name, &["--vfio-user", &sock])?;
         Ok(sock)
     };
     let (pf, vf0, vf1) = (vfio_user("pf")?, vfio_user("vf0")?, vfio_user("vf1")?);
     let hot0 = vfio_user("hot0")?;
     let hot1 = format!("unix:{}", run.socket("hot1")?);
-    run.server(&accel0, "hot1", "--pcie-link", &hot1, &[])?;
+    run.server(&accel0, "hot1", &["--pcie-link", &hot1])?;
     let hot2 = format!("tcp:127.0.0.1:{}", free_port()?);
-    run.server(&accel0, "hot2", "--pcie-link", &hot2, &[])?;
+    run.server(&accel0, "hot2", &["--pcie-link", &hot2])?;
     let api = run.tmp.join("vmm.sock");
     let api = api.to_str().context("a UTF-8 path")?;
     let mut vm = run.boot(
@@ -218,7 +254,7 @@ fn p2p() -> Result<u8> {
             let name = format!("nvme{port}");
             let addr = format!("unix:{}", run.socket(&name)?);
             let serial = format!("+serial={:04}", port + 1);
-            run.server(&nvme0, &name, "--pcie-link", &addr, &[serial])?;
+            run.server(&nvme0, &name, &["--pcie-link", &addr, &serial])?;
             args.extend([
                 "--pcie-link".to_owned(),
                 format!("addr={addr},bus=sw0.{port}"),
@@ -478,17 +514,9 @@ impl Run {
     }
 
     /// Logs to NAME.log.
-    fn server(
-        &mut self,
-        program: &Path,
-        name: &str,
-        listen: &str,
-        addr: &str,
-        args: &[String],
-    ) -> Result<()> {
+    fn server(&mut self, program: &Path, name: &str, args: &[&str]) -> Result<()> {
         let log = File::create(self.out.join(format!("{name}.log")))?;
         let child = Command::new(program)
-            .args([listen, addr])
             .args(args)
             .stdin(Stdio::null())
             .stderr(log)
@@ -509,6 +537,11 @@ impl Run {
 
     /// Boots the guest image, running `command`, with `args` for vmm.
     fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
+        self.boot_as(None, command, args)
+    }
+
+    /// `boot`, its console that of `start`.
+    fn boot_as(&self, console: Option<&str>, command: &str, args: &[&str]) -> Result<Vm> {
         let build = Path::new(TOP).join("build");
         let mut vmm = Command::new(release("omega-vmm"));
         vmm.arg("--kernel")
@@ -518,24 +551,37 @@ impl Run {
             .arg("--cmdline")
             .arg(format!("console=ttyS0 panic=-1 run=\"{command}\""))
             .args(args);
-        self.start(vmm)
+        self.start_as(console, vmm)
     }
 
     /// Starts `vmm`, its console echoed and kept in console.log.
-    fn start(&self, mut vmm: Command) -> Result<Vm> {
+    fn start(&self, vmm: Command) -> Result<Vm> {
+        self.start_as(None, vmm)
+    }
+
+    /// `start`; a console named NAME is kept in NAME-console.log, and echoed
+    /// after `NAME: `.
+    fn start_as(&self, console: Option<&str>, mut vmm: Command) -> Result<Vm> {
         let mut child = vmm
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .context("omega-vmm")?;
         let stdout = child.stdout.take().context("vmm's output")?;
-        let mut console = File::create(self.out.join("console.log"))?;
+        let (log, prefix) = console.map_or_else(
+            || ("console.log".to_owned(), String::new()),
+            |name| (format!("{name}-console.log"), format!("{name}: ")),
+        );
+        let mut console = File::create(self.out.join(log))?;
         let (lines, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
             while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                let echoed = io::stdout().write_all(&line);
+                let mut stdout = io::stdout().lock();
+                let echoed =
+                    (stdout.write_all(prefix.as_bytes())).and_then(|()| stdout.write_all(&line));
+                drop(stdout);
                 if echoed.and_then(|()| console.write_all(&line)).is_err() {
                     break;
                 }

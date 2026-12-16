@@ -7,6 +7,7 @@
 mod accel;
 mod check;
 mod disk;
+mod dpu;
 mod fabric;
 mod mem;
 mod nvidia;
@@ -36,6 +37,11 @@ struct Args {
 enum Test {
     /// accel0 through the accel driver.
     Accel,
+    /// A function of dpu0, before its drivers.
+    Dpu {
+        #[arg(value_enum)]
+        function: dpu::Function,
+    },
     /// A controller the nvme driver takes, and its namespace.
     Nvme {
         #[arg(long)]
@@ -90,6 +96,7 @@ enum Test {
 fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Accel => accel::run(),
+        Test::Dpu { function } => dpu::run(function),
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
         Test::Nvidia { vendor, device } => nvidia::run(&vendor, &device),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),

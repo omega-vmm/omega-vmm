@@ -57,6 +57,10 @@ pub mod step {
     pub const KILL_SW1_1: &str = "kill-sw1.1";
     pub const UNPLUG_RP1: &str = "unplug-rp1";
 
+    /// `chip`: the guest on a link but link 0 is ready for link 0's, which
+    /// the host then boots.
+    pub const READY: &str = "ready";
+
     /// `virtio`: the host counts the tap queues virtio-net attached, while the
     /// guest holds them.
     pub const PAIRS: &str = "pairs";
