@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 PATH=$PWD/target/release:$PATH
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 
-omega-accel0 --pcie-link tcp:127.0.0.1:5000 2>build/accel0-hot.log &
+accel0 --pcie-link tcp:127.0.0.1:5000 2>build/accel0-hot.log &
 omega-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
     --api-socket /tmp/omega-vmm.sock \
     --root-port id=rp0 --root-port id=rp1

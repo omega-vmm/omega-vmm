@@ -61,9 +61,7 @@ impl Vm {
 }
 
 /// The IOMMU that translates DMA from below the root ports with `iommu`.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Iommu {
     /// A virtio-iommu on bus 0.

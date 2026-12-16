@@ -1,6 +1,6 @@
 #!/bin/bash
 # The guest image: busybox, e2e/guest/init, the e2e tests as e2e-guest, and
-# the kernel modules of every chip and of the tests.
+# the kernel modules e2e/guest/kernel-modules names.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
@@ -20,7 +20,7 @@ install -m 755 "$top/e2e/guest/init" "$root/init"
 # them; in-tree ones, with what they depend on, are numbered in load order.
 kroot=$top/build/kernel/$KVER/root
 n=0
-for m in $(cat "$top"/chips/*/kernel-modules "$top"/e2e/guest/kernel-modules); do
+for m in $(cat "$top/e2e/guest/kernel-modules"); do
     if [[ -d $top/drivers/$m ]]; then
         cp "$top/drivers/$m/$m.ko" "$root/lib/modules/"
         continue

@@ -3,7 +3,8 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
-    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Iommu, Node, Size,
+    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Iommu, Node,
+    Size,
 };
 
 /// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over

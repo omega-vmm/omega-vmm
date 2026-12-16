@@ -32,13 +32,19 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// CHIP on a PCI Express link from root port rp0, behind its IOMMU.
-    /// Arguments after CHIP go to its server: $SIM if set, else
-    /// target/release/omega-CHIP.
+    /// A chip on a PCI Express link from root port rp0, behind an IOMMU:
+    /// SERVER, its program and arguments, which listens where
+    /// `--pcie-link` says, and CHECK, the `e2e-guest` command that checks
+    /// it. `cargo chip e2e` runs this.
     Chip {
-        chip: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        server_args: Vec<String>,
+        /// intel for a chip with Address Translation Services, which
+        /// virtio-iommu lacks.
+        #[arg(long, value_parser = ["intel", "virtio"], default_value = "virtio")]
+        iommu: String,
+        #[arg(long)]
+        check: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        server: Vec<String>,
     },
     /// SR-IOV and hot-plug on accel0 chips behind switches, over vfio-user
     /// and PCI Express links on Unix sockets and TCP, behind VT-d.
@@ -68,7 +74,11 @@ enum Test {
 
 fn main() -> ExitCode {
     let status = match Args::parse().test {
-        Test::Chip { chip, server_args } => self::chip(&chip, &server_args),
+        Test::Chip {
+            iommu,
+            check,
+            server,
+        } => chip(&iommu, &check, &server),
         Test::Fabric => fabric(),
         Test::P2p => p2p(),
         Test::Vfio { device } => vfio(&device),
@@ -85,39 +95,17 @@ fn main() -> ExitCode {
     }
 }
 
-/// What the guest checks of `chip`: its class of device, and what the chip
-/// presents.
-fn guest_test(chip: &str) -> Result<&'static str> {
-    Ok(match chip {
-        "accel0" => "accel",
-        "nvme0" => "nvme --model 'omega nvme0' --serial 0001 --sectors 2048 --vfs 2",
-        "virtio_blk0" => "virtio-blk --serial 0001 --sectors 2048",
-        "virtio_net0" => "virtio-net",
-        _ => bail!("no guest test for {chip}"),
-    })
-}
-
-/// The IOMMU in front of `chip`: VT-d for one with Address Translation
-/// Services, which virtio-iommu lacks.
-fn iommu(chip: &str) -> &'static str {
-    match chip {
-        "nvme0" => "intel",
-        _ => "virtio",
-    }
-}
-
-fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
-    let test = guest_test(chip)?;
-    let mut run = Run::new(chip)?;
-    let sim =
-        std::env::var_os("SIM").map_or_else(|| release(&format!("omega-{chip}")), PathBuf::from);
+fn chip(iommu: &str, check: &str, server: &[String]) -> Result<u8> {
+    let program = Path::new(&server[0]);
+    let name = program.file_name().context("a server program")?;
+    let mut run = Run::new(&name.to_string_lossy())?;
     let addr = format!("unix:{}", run.socket("sim")?);
-    run.server(&sim, "sim", "--pcie-link", &addr, server_args)?;
+    run.server(program, "sim", "--pcie-link", &addr, &server[1..])?;
     let mut vm = run.boot(
-        &format!("e2e-guest {test}"),
+        &format!("e2e-guest {check}"),
         &[
             "--iommu",
-            iommu(chip),
+            iommu,
             "--root-port",
             "id=rp0,iommu=on",
             "--pcie-link",
@@ -131,7 +119,7 @@ fn chip(chip: &str, server_args: &[String]) -> Result<u8> {
 /// asks for.
 fn fabric() -> Result<u8> {
     let mut run = Run::new("fabric")?;
-    let accel0 = release("omega-accel0");
+    let accel0 = release("accel0");
     let mut vfio_user = |name| -> Result<String> {
         let sock = run.socket(name)?;
         run.server(&accel0, name, "--vfio-user", &sock, &[])?;
@@ -212,7 +200,7 @@ fn fabric() -> Result<u8> {
 }
 
 fn p2p() -> Result<u8> {
-    let nvme0 = release("omega-nvme0");
+    let nvme0 = release("nvme0");
     for iommu in [None, Some("intel")] {
         let mut run = Run::new(if iommu.is_some() { "p2p-vt-d" } else { "p2p" })?;
         let root_port = if iommu.is_some() {

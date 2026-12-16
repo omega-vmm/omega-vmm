@@ -8,7 +8,7 @@ run=$(mktemp -d /tmp/omega.XXXXXX)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$run"' EXIT
 
 for f in pf vf0 vf1; do
-    omega-accel0 --vfio-user "$run/$f.sock" 2>"build/accel0-$f.log" &
+    accel0 --vfio-user "$run/$f.sock" 2>"build/accel0-$f.log" &
 done
 omega-vmm --kernel build/vmlinuz --initramfs build/guest.cpio \
     --root-port id=rp0 \
