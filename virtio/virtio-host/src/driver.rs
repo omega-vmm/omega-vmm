@@ -95,7 +95,13 @@ impl<F: Function> Driver<F> {
     /// With BAR0, bus mastering and MSI-X on, vector n sending data n; not
     /// started. Uses the first structure of each type (4.1.4.1), ignoring
     /// types it does not know.
-    pub fn new(mut dev: F) -> Self {
+    pub fn new(dev: F) -> Self {
+        Self::new_in(dev, HOST)
+    }
+
+    /// `new`, its rings and buffers in the host's RAM from `ram`, past
+    /// those of another driver of the same host.
+    pub fn new_in(mut dev: F, ram: u64) -> Self {
         enable_master(&mut dev);
         let msix = enable_msix(&mut dev);
         let mut d = Self {
@@ -110,7 +116,7 @@ impl<F: Function> Driver<F> {
             device: 0,
             device_len: 0,
             pci_cfg: None,
-            next: HOST,
+            next: ram,
         };
         d.find_structures();
         let sizes: Vec<u16> = (0..d.common(common::NUM_QUEUES) as u16)
