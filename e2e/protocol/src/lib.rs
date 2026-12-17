@@ -84,6 +84,14 @@ pub mod vsock {
     pub const LEN: usize = 1 << 20;
 }
 
+/// `chip`: the machine echoes UDP datagrams to `ECHO`, on its bridge of
+/// taps (tools/tap-pair.sh), throughout the test.
+pub mod udp {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    pub const ECHO: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 7007);
+}
+
 #[cfg(test)]
 mod tests {
     use super::Line;

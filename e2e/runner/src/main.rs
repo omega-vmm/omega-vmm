@@ -9,11 +9,12 @@ use e2e_protocol::step::{
     DONE, INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, READY, UNPLUG_RP1,
     UNPLUG_SW0_1, VSOCK,
 };
+use e2e_protocol::udp;
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use pci_host::pattern;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::{Shutdown, TcpListener, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
@@ -123,6 +124,16 @@ fn chip(
     let program = Path::new(&server[0]);
     let name = program.file_name().context("a server program")?;
     let mut run = Run::new(&name.to_string_lossy())?;
+    // A chip without the network has no use for it, nor perhaps the bridge.
+    if let Ok(socket) = UdpSocket::bind(udp::ECHO) {
+        thread::spawn(move || -> io::Result<()> {
+            let mut buf = [0; 1500];
+            loop {
+                let (n, from) = socket.recv_from(&mut buf)?;
+                socket.send_to(&buf[..n], from)?;
+            }
+        });
+    }
     let names = std::iter::once("sim").chain(links.iter().map(|(n, _)| n.as_str()));
     let addrs =
         (names.map(|n| Ok(format!("unix:{}", run.socket(n)?)))).collect::<Result<Vec<_>>>()?;
