@@ -5,11 +5,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
+use e2e_protocol::echo;
 use e2e_protocol::step::{
     DONE, INJECT_ERRORS, KILL_SW1_1, PAIRS, PLUG_RP1, PLUG_SW0_1, PLUG_SW1_1, READY, UNPLUG_RP1,
     UNPLUG_SW0_1, VSOCK,
 };
-use e2e_protocol::udp;
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use pci_host::pattern;
 use std::fs::{self, File};
@@ -125,13 +125,23 @@ fn chip(
     let name = program.file_name().context("a server program")?;
     let mut run = Run::new(&name.to_string_lossy())?;
     // A chip without the network has no use for it, nor perhaps the bridge.
-    if let Ok(socket) = UdpSocket::bind(udp::ECHO) {
+    if let Ok(socket) = UdpSocket::bind(echo::ADDR) {
         thread::spawn(move || -> io::Result<()> {
             let mut buf = [0; 1500];
             loop {
                 let (n, from) = socket.recv_from(&mut buf)?;
                 socket.send_to(&buf[..n], from)?;
             }
+        });
+    }
+    if let Ok(listener) = TcpListener::bind(echo::ADDR) {
+        thread::spawn(move || -> io::Result<()> {
+            for stream in listener.incoming() {
+                let stream = stream?;
+                stream.set_nodelay(true)?;
+                io::copy(&mut &stream, &mut &stream)?;
+            }
+            Ok(())
         });
     }
     let names = std::iter::once("sim").chain(links.iter().map(|(n, _)| n.as_str()));

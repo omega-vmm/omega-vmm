@@ -84,12 +84,12 @@ pub mod vsock {
     pub const LEN: usize = 1 << 20;
 }
 
-/// `chip`: the machine echoes UDP datagrams to `ECHO`, on its bridge of
-/// taps (tools/tap-pair.sh), throughout the test.
-pub mod udp {
+/// `chip`: the machine echoes what comes to `ADDR` by UDP or TCP, on its
+/// bridge of taps (tools/tap-pair.sh), throughout the test.
+pub mod echo {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    pub const ECHO: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 7007);
+    pub const ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 7007);
 }
 
 #[cfg(test)]
