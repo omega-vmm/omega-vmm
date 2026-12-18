@@ -61,6 +61,8 @@ pub const STATUS_SYSTEM_ERROR: u32 = 1 << 30;
 pub const BRIDGE_SERR: u32 = 1 << 17;
 /// Header Type, without its Multi-Function Device bit.
 pub const HEADER_TYPE: u32 = 0x7f << 16;
+/// Header Type's Multi-Function Device bit.
+pub const MULTI_FUNCTION: u32 = 1 << 23;
 /// Bridge Control: Secondary Bus Reset.
 pub const BRIDGE_SBR: u32 = 1 << 22;
 /// A BAR's Memory Space Indicator: set for I/O space.

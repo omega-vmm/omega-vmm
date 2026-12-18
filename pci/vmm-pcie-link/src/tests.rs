@@ -265,6 +265,25 @@ fn enabled_vfs_are_requesters_of_their_own() {
     assert_eq!(functions(&d), [0], "reset disables the VFs");
 }
 
+#[test]
+fn a_pf_is_a_requester_once_the_guest_finds_it() {
+    let (mut d, _sent, _) = connect(&ram());
+    let functions = |d: &LinkDevice| {
+        let mut out = Vec::new();
+        d.requesters(EP, &mut out);
+        out.iter().map(|(at, _)| at.devfn).collect::<Vec<_>>()
+    };
+    let mut id = [0; 4];
+    assert!(d.config_request(function(3), spec::ID, Access::Read(&mut id)));
+    assert_eq!(functions(&d), [0, 3]);
+    let ctrl = 0x100 + sriov::CTRL;
+    let enable = sriov::VF_ENABLE.to_le_bytes();
+    assert!(d.config_request(function(3), ctrl, Access::Write(&enable)));
+    assert_eq!(functions(&d), [0, 1, 2, 3, 4, 5], "each PF's VFs follow it");
+    d.reset();
+    assert_eq!(functions(&d), [0, 3], "reset keeps the PFs");
+}
+
 /// A link to `addr`, and what it signals.
 fn watched(addr: Addr) -> (LinkDevice, Receiver<Event>) {
     let (tx, events) = mpsc::channel();

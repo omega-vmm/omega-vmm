@@ -1,5 +1,5 @@
 //! Devices at the far end of a PCI Express link. Each function's DMA is
-//! translated by its Requester ID, the PF's and those of the VFs it has
+//! translated by its Requester ID, the PFs' and those of the VFs they have
 //! enabled. A function the IOMMU lets use ATS gets Translation Completions
 //! and Invalidate Requests. Requests for a peer's BAR route to it.
 
@@ -9,7 +9,7 @@ use pci_spec::{self as spec, sriov};
 use pcie_link::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
 use pcie_link::{DownstreamPort, Host, Route};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
@@ -31,6 +31,8 @@ pub struct LinkDevice {
     config: PcieLink,
     link: Arc<DownstreamPort>,
     ram: GuestMemoryMmap,
+    /// The function numbers of the PFs: 0, and those the guest has found.
+    pfs: BTreeSet<u8>,
     functions: Arc<Functions>,
 }
 
@@ -263,6 +265,7 @@ impl LinkDevice {
             config,
             link,
             ram: ram.clone(),
+            pfs: BTreeSet::from([0]),
             functions,
         })
     }
@@ -272,9 +275,8 @@ impl LinkDevice {
         cpl.and_then(|c| c.data.first().copied()).unwrap_or(!0)
     }
 
-    /// The function numbers of the VFs the PF on `bus` has enabled.
-    fn vfs(&self, bus: u8) -> Vec<u8> {
-        let pf = Bdf::new(bus, 0, 0);
+    /// The function numbers of the VFs that PF `pf` has enabled.
+    fn vfs(&self, pf: Bdf) -> Vec<u8> {
         let read = |reg| self.cfg_read(pf, reg);
         let Some(cap) = spec::find_ext_cap(read, spec::EXT_CAP_SRIOV) else {
             return Vec::new();
@@ -287,7 +289,7 @@ impl LinkDevice {
         let routing = self.cfg_read(pf, cap + sriov::ROUTING);
         let (offset, stride) = (routing & 0xffff, routing >> 16);
         (0..num.min(total))
-            .map(|n| offset + n * stride)
+            .map(|n| u32::from(pf.devfn) + offset + n * stride)
             .filter_map(|f| u8::try_from(f).ok())
             .collect()
     }
@@ -295,9 +297,10 @@ impl LinkDevice {
     /// Gives each enabled VF guest memory of its own, and takes it from
     /// each VF that is gone.
     fn sync_vfs(&self, bus: u8) {
-        let vfs = self.vfs(bus);
+        let pfs = self.pfs.iter().map(|&devfn| Bdf { bus, devfn });
+        let vfs: Vec<u8> = pfs.flat_map(|pf| self.vfs(pf)).collect();
         let mut functions = self.functions.write().unwrap();
-        functions.retain(|&f, _| f == 0 || vfs.contains(&f));
+        functions.retain(|f, _| self.pfs.contains(f) || vfs.contains(f));
         for f in vfs {
             functions
                 .entry(f)
@@ -334,13 +337,19 @@ impl PciDevice for LinkDevice {
                 let Some(cpl) = self.request(&Request::CfgRd { bdf, reg, be }) else {
                     return false;
                 };
-                copy_lanes(cpl.data.first().copied().unwrap_or(!0), off, data);
+                let dw = cpl.data.first().copied().unwrap_or(!0);
+                // A VF's IDs read all ones, so a function with any is a PF.
+                if reg == spec::ID && dw != !0 && self.pfs.insert(function) {
+                    let memory = memory(&self.ram, &self.link);
+                    self.functions.write().unwrap().insert(function, memory);
+                }
+                copy_lanes(dw, off, data);
                 true
             }
             Access::Write(data) => {
                 let data = lanes(off, data).0;
                 let done = self.request(&Request::CfgWr { bdf, reg, be, data });
-                if done.is_some() && function == 0 && reg >= spec::EXT_CAPS {
+                if done.is_some() && self.pfs.contains(&function) && reg >= spec::EXT_CAPS {
                     self.sync_vfs(bus);
                 }
                 done.is_some()
@@ -374,7 +383,8 @@ impl PciDevice for LinkDevice {
         if let Err(e) = self.link.reset() {
             warn!("{}: reset: {e}", self.config.addr);
         }
-        self.functions.write().unwrap().retain(|&f, _| f == 0);
+        let mut functions = self.functions.write().unwrap();
+        functions.retain(|f, _| self.pfs.contains(f));
     }
 
     fn present(&self) -> bool {
