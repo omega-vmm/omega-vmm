@@ -84,8 +84,9 @@ pub mod vsock {
     pub const LEN: usize = 1 << 20;
 }
 
-/// `chip`: the machine echoes what comes to `ADDR` by UDP or TCP, on its
-/// bridge of taps (tools/tap-pair.sh), throughout the test.
+/// `chip`, of one with an Ethernet port: the machine echoes what comes to
+/// `ADDR` by UDP or TCP, on its bridge of taps (tools/tap-pair.sh),
+/// throughout the test.
 pub mod echo {
     use std::net::{Ipv4Addr, SocketAddrV4};
 

@@ -55,6 +55,10 @@ enum Test {
         /// the out-of-tree drivers and `e2e-guest` on its seed disk.
         #[arg(long, value_name = "NAME")]
         ubuntu: Vec<String>,
+        /// Echo what comes to the machine's bridge of taps, for a chip with
+        /// an Ethernet port.
+        #[arg(long)]
+        echo: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         server: Vec<String>,
     },
@@ -91,8 +95,10 @@ fn main() -> ExitCode {
             check,
             links,
             ubuntu,
+            echo,
             server,
-        } => chip(&iommu, &check, &links, &ubuntu, &server),
+        } => (if echo { serve_echo() } else { Ok(()) })
+            .and_then(|()| chip(&iommu, &check, &links, &ubuntu, &server)),
         Test::Fabric => fabric(),
         Test::P2p => p2p(),
         Test::Vfio { device } => vfio(&device),
@@ -114,6 +120,29 @@ fn link(arg: &str) -> Result<(String, String), &'static str> {
     Ok((name.to_owned(), check.to_owned()))
 }
 
+/// Echoes what comes to `echo::ADDR`, from threads of its own.
+fn serve_echo() -> Result<()> {
+    let bound = || format!("{}, on the bridge of tools/tap-pair.sh", echo::ADDR);
+    let socket = UdpSocket::bind(echo::ADDR).with_context(bound)?;
+    let listener = TcpListener::bind(echo::ADDR).with_context(bound)?;
+    thread::spawn(move || -> io::Result<()> {
+        let mut buf = [0; 1500];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf)?;
+            socket.send_to(&buf[..n], from)?;
+        }
+    });
+    thread::spawn(move || -> io::Result<()> {
+        for stream in listener.incoming() {
+            let stream = stream?;
+            stream.set_nodelay(true)?;
+            io::copy(&mut &stream, &mut &stream)?;
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
 fn chip(
     iommu: &str,
     check: &str,
@@ -124,26 +153,6 @@ fn chip(
     let program = Path::new(&server[0]);
     let name = program.file_name().context("a server program")?;
     let mut run = Run::new(&name.to_string_lossy())?;
-    // A chip without the network has no use for it, nor perhaps the bridge.
-    if let Ok(socket) = UdpSocket::bind(echo::ADDR) {
-        thread::spawn(move || -> io::Result<()> {
-            let mut buf = [0; 1500];
-            loop {
-                let (n, from) = socket.recv_from(&mut buf)?;
-                socket.send_to(&buf[..n], from)?;
-            }
-        });
-    }
-    if let Ok(listener) = TcpListener::bind(echo::ADDR) {
-        thread::spawn(move || -> io::Result<()> {
-            for stream in listener.incoming() {
-                let stream = stream?;
-                stream.set_nodelay(true)?;
-                io::copy(&mut &stream, &mut &stream)?;
-            }
-            Ok(())
-        });
-    }
     let names = std::iter::once("sim").chain(links.iter().map(|(n, _)| n.as_str()));
     let addrs =
         (names.map(|n| Ok(format!("unix:{}", run.socket(n)?)))).collect::<Result<Vec<_>>>()?;
