@@ -22,7 +22,7 @@ vmm-sys-util.workspace = true
 
 [dev-dependencies]
 pci-host.workspace = true
-virtio-pci.workspace = true
+virtio-host.workspace = true
 
 [lints]
 workspace = true

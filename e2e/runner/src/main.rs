@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const TIMEOUT: Duration = Duration::from_mins(2);
 
 #[derive(Parser, Debug)]

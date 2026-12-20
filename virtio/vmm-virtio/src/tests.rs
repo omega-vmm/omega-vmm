@@ -18,10 +18,10 @@ use virtio_bindings::virtio_ids::{
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_OK,
 };
-use virtio_pci::driver::blk::SECTOR;
-use virtio_pci::driver::net::{RX_BUF, TXQ};
-use virtio_pci::suite::{blk, net};
-use virtio_pci::{Driver, Virtio};
+use virtio_host::driver::blk::SECTOR;
+use virtio_host::driver::net::{RX_BUF, TXQ};
+use virtio_host::suite::{blk, net};
+use virtio_host::{Driver, Virtio};
 use virtio_spec::features::bit;
 use virtio_spec::iommu::{T_UNMAP, UNMAP_LEN};
 use virtio_spec::platform::REQUIRED;
@@ -247,7 +247,7 @@ mod console {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 }
 
 mod net_device {
@@ -263,8 +263,8 @@ mod net_device {
         drain: drain_wire,
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
-    virtio_pci::virtio_net_tests!(net_bench);
+    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_net_tests!(net_bench);
 }
 
 mod two_pair_net_device {
@@ -280,8 +280,8 @@ mod two_pair_net_device {
         drain: drain_wire,
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
-    virtio_pci::virtio_net_tests!(two_pair_bench);
+    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_net_tests!(two_pair_bench);
 }
 
 mod blk_device {
@@ -297,15 +297,15 @@ mod blk_device {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
-    virtio_pci::virtio_blk_tests!(on_disk(disk_bench));
+    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_blk_tests!(on_disk(disk_bench));
 }
 
 mod iommu_device {
     use super::*;
 
     /// An unmap of a domain that does not exist.
-    fn nop(d: &mut Driver<Bench>) -> (Vec<virtio_pci::Buf>, u32) {
+    fn nop(d: &mut Driver<Bench>) -> (Vec<virtio_host::Buf>, u32) {
         let mut unmap = vec![0; UNMAP_LEN];
         unmap[0] = T_UNMAP;
         (vec![d.data(&unmap, 0), d.buffer(4, true)], 4)
@@ -321,7 +321,7 @@ mod iommu_device {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 }
 
 mod read_only_blk_device {
@@ -337,7 +337,7 @@ mod read_only_blk_device {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_transport_tests!(VIRTIO);
+    virtio_host::virtio_transport_tests!(VIRTIO);
 
     #[test]
     fn a_read_only_device_refuses_writes() {
@@ -363,7 +363,7 @@ mod two_queue_blk_device {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 
     #[test]
     fn every_request_queue_serves_the_disk() {
@@ -437,7 +437,7 @@ mod vsock_device {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
-    use virtio_pci::Buf;
+    use virtio_host::Buf;
     use virtio_spec::vsock::{
         HOST_CID, Header, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW, OP_SHUTDOWN,
         RX, SHUTDOWN_F_RECEIVE, SHUTDOWN_F_SEND, TX, TYPE_STREAM,
@@ -488,7 +488,7 @@ mod vsock_device {
         drain: |_| (),
     };
 
-    virtio_pci::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_conformance!(VIRTIO);
 
     /// A driver with a buffer of `buf_alloc` bytes for each connection.
     struct Guest {

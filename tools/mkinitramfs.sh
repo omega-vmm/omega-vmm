@@ -1,6 +1,6 @@
 #!/bin/bash
-# The guest image: busybox, e2e/guest/init, the e2e tests as e2e-guest, and
-# the kernel modules e2e/guest/kernel-modules names.
+# The guest image: busybox, omega-vmm/e2e/guest/init, the e2e tests as e2e-guest, and
+# the kernel modules omega-vmm/e2e/guest/kernel-modules names.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
@@ -13,14 +13,14 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
 cp "$busybox" "$root/bin/busybox"
 musl=x86_64-unknown-linux-musl
-cargo build --release --quiet -p e2e-guest --target $musl --manifest-path "$top/Cargo.toml"
+cargo build --release --quiet -p e2e-guest --target $musl --manifest-path "$top/omega-vmm/Cargo.toml"
 cp "$top/target/$musl/release/e2e-guest" "$root/bin/"
-install -m 755 "$top/e2e/guest/init" "$root/init"
+install -m 755 "$top/omega-vmm/e2e/guest/init" "$root/init"
 # Modules from drivers/ keep their names, so a later initramfs can replace
 # them; in-tree ones, with what they depend on, are numbered in load order.
 kroot=$top/build/kernel/$KVER/root
 n=0
-for m in $(cat "$top/e2e/guest/kernel-modules"); do
+for m in $(cat "$top/omega-vmm/e2e/guest/kernel-modules"); do
     if [[ -d $top/drivers/$m ]]; then
         cp "$top/drivers/$m/$m.ko" "$root/lib/modules/"
         continue
