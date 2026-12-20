@@ -115,6 +115,26 @@ impl Port {
         Ok(())
     }
 
+    /// Puts `dev` in the slot in place of what is there, as if the card
+    /// were swapped and its link trained again: the guest hears the link
+    /// change, removes the device it had and finds `dev`, at once, where
+    /// a button press waits 5 s. Into an empty slot, plugs `dev`.
+    pub fn replace(&mut self, dev: Box<dyn PciDevice>) {
+        if self.link.is_none() {
+            // Empty: it cannot fail.
+            drop(self.plug(dev));
+            return;
+        }
+        info!("{}: device replaced", self.id);
+        self.link = Some(dev);
+        self.ejecting = false;
+        if self.link_up() {
+            self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, false);
+            self.sync_link();
+        }
+        self.update_irq();
+    }
+
     /// Presses the attention button, after which the guest powers the
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.

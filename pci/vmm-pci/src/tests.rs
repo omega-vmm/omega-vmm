@@ -301,6 +301,40 @@ fn hot_plug_and_attention_button_eject() {
 }
 
 #[test]
+fn replacing_a_device_retrains_its_link() {
+    let (irq, msis) = recording_irq();
+    let mut rc = RootComplex::new(ECAM);
+    let mut rp = Port::root("rp0", 1, irq, false);
+    rp.insert(Endpoint::boxed().0);
+    rc.add(0, Box::new(rp)).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
+    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
+    let slot = pcie + pcie::SLOTCTL;
+    write(&mut rc, root, msi + 4, 0xfee0_0000);
+    write(&mut rc, root, msi, spec::msi::ENABLE);
+    write(&mut rc, root, slot, SLOT_EVENTS);
+
+    let (ep, resets) = Endpoint::boxed();
+    rc.port("rp0").unwrap().replace(ep);
+    assert_eq!(msis.lock().unwrap().len(), 1, "one interrupt");
+    assert_eq!(
+        read(&mut rc, root, slot) >> 16 & 0x149,
+        0x140,
+        "present, its link changed, no button"
+    );
+    assert_ne!(
+        read(&mut rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE,
+        0,
+        "up again"
+    );
+    assert_eq!(*resets.lock().unwrap(), 1, "the new device reset");
+    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    assert_eq!(rc.port("rp0").unwrap().status(None).state, State::On);
+}
+
+#[test]
 fn secondary_bus_reset_resets_the_link() {
     let (irq, _) = recording_irq();
     let mut rc = RootComplex::new(ECAM);

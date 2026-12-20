@@ -5,7 +5,9 @@
 //!   GET    /v1/ports               every port, in tree order
 //!   GET    /v1/ports/{id}          one port
 //!   GET    /v1/ports/{id}/device   what is in it
-//!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it
+//!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it;
+//!                                  into an occupied port, in place of its
+//!                                  device, whose link the guest sees retrain
 //!   DELETE /v1/ports/{id}/device   press the attention button; the port is
 //!                                  `ejecting` until the guest powers it off
 //!   POST   /v1/ports/{id}/errors   the port detects an error, such as
@@ -98,7 +100,6 @@ fn handle(
     reply.unwrap_or_else(|e| {
         let status = match e {
             Error::NoPort(_) | Error::Empty(_) => 404,
-            Error::Occupied(_) => 409,
             Error::Invalid(_) => 400,
         };
         error(status, e)

@@ -27,7 +27,6 @@ use vmm_vtd::RemappingUnit;
 #[derive(Debug)]
 pub(crate) enum Error {
     NoPort(String),
-    Occupied(String),
     Empty(String),
     Invalid(anyhow::Error),
 }
@@ -36,7 +35,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoPort(id) => write!(f, "no port {id}"),
-            Self::Occupied(id) => write!(f, "{id} is occupied"),
             Self::Empty(id) => write!(f, "{id} is empty"),
             Self::Invalid(e) => write!(f, "{e:#}"),
         }
@@ -190,7 +188,7 @@ impl DeviceManager {
     /// root port has one: a virtio-iommu after them. Then numbers the
     /// buses as firmware would.
     pub(crate) fn boot(&self, pci: &[Device], iommu: config::Iommu) -> anyhow::Result<()> {
-        self.check_ids(pci)?;
+        self.check_ids(pci, None)?;
         let built = pci
             .iter()
             .map(|dev| self.build(dev, true))
@@ -241,16 +239,15 @@ impl DeviceManager {
         }
     }
 
-    /// Hot-adds `dev`, with everything below it, to an empty slot.
+    /// Hot-adds `dev`, with everything below it, to a slot; in place of
+    /// what is in it, if anything, as if swapped and its link retrained.
     pub(crate) fn plug(&self, id: &str, dev: &Device) -> Result<Status, Error> {
-        if self.port(id)?.device.is_some() {
-            return Err(Error::Occupied(id.into()));
-        }
-        self.check_ids(std::slice::from_ref(dev))?;
+        let old = self.port(id)?.device;
+        self.check_ids(std::slice::from_ref(dev), old.as_ref())?;
         let built = self.build(dev, false)?;
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
-        port.plug(built).map_err(|_| Error::Occupied(id.into()))?;
+        port.replace(built);
         self.sync(&root);
         drop(root);
         self.port(id)
@@ -299,8 +296,17 @@ impl DeviceManager {
     }
 
     /// Fails if any port `devices` would add has the ID of another.
-    fn check_ids(&self, devices: &[Device]) -> anyhow::Result<()> {
+    /// Checks that `devices` add no port of an ID there is, but those of
+    /// `replacing`, which they take the place of.
+    fn check_ids(&self, devices: &[Device], replacing: Option<&Device>) -> anyhow::Result<()> {
         let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
+        let mut old = Vec::new();
+        if let Some(dev) = replacing {
+            port_ids(dev, &mut old);
+        }
+        for id in &old {
+            ids.remove(id);
+        }
         let mut new = Vec::new();
         for d in devices {
             port_ids(d, &mut new);

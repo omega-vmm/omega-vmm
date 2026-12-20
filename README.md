@@ -30,7 +30,8 @@ Where most VMMs give the guest one flat PCI bus, omega-vmm gives it a PCI
 Express fabric:
 
 - **Hierarchy**: root ports and switches, each port a native hot-plug
-  slot that `omega-remote plug` and `unplug` fill and empty.
+  slot that `omega-remote plug` and `unplug` fill and empty. `plug` into
+  an occupied slot swaps its device, and the guest sees the link retrain.
 - **Errors**: Advanced Error Reporting in every port. A device server
   that dies is a surprise removal and a Surprise Down error, and
   `omega-remote inject-error` has a port detect any error it could.
