@@ -14,7 +14,7 @@ use std::thread;
 
 const HOST_CID: u32 = 2;
 
-pub(crate) fn run() -> Result<()> {
+pub fn run() -> Result<()> {
     let stream = connect(HOST_CID, ECHO).context("connecting to the host")?;
     let mut writer = stream.try_clone()?;
     let data = pattern(7, LEN);

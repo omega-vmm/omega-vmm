@@ -9,23 +9,23 @@ use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
 use vfio_ioctls::{DmaMapFlags, VfioIommufd};
 
-pub(crate) const PAGE: usize = 4096;
+pub const PAGE: usize = 4096;
 
 /// Pages mapped into this process, present from the start.
 #[derive(Debug)]
-pub(crate) struct Pages {
+pub struct Pages {
     ptr: NonNull<u8>,
     len: usize,
 }
 
 impl Pages {
     /// `n` anonymous pages.
-    pub(crate) fn new(n: usize) -> Result<Self> {
+    pub fn new(n: usize) -> Result<Self> {
         Self::map_pages(n, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1)
     }
 
     /// `n` pages of `file`, shared with whatever else maps it.
-    pub(crate) fn of(file: &File, n: usize) -> Result<Self> {
+    pub fn of(file: &File, n: usize) -> Result<Self> {
         Self::map_pages(n, libc::MAP_SHARED, file.as_raw_fd())
     }
 
@@ -52,20 +52,20 @@ impl Pages {
         Ok(Self { ptr, len })
     }
 
-    pub(crate) fn addr(&self) -> u64 {
+    pub fn addr(&self) -> u64 {
         self.ptr.as_ptr() as u64
     }
 
     /// The pages as a buffer for a system call to fill or take from, such as
     /// `O_DIRECT` I/O, which a device then reaches by DMA.
-    pub(crate) const fn io_buf(&mut self) -> &mut [u8] {
+    pub const fn io_buf(&mut self) -> &mut [u8] {
         // SAFETY: the mapping, which lives as long as the borrow of `self`,
         // and which the caller only hands to the kernel.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
     /// Lets the devices in `ioas` read and write these pages at `iova`.
-    pub(crate) fn map(&self, ioas: &VfioIommufd, iova: u64) -> Result<()> {
+    pub fn map(&self, ioas: &VfioIommufd, iova: u64) -> Result<()> {
         let flags = DmaMapFlags::READ | DmaMapFlags::WRITE;
         // SAFETY: every access to the pages is volatile, and the IOMMU keeps
         // them pinned while mapped, even past `self`.
@@ -74,14 +74,15 @@ impl Pages {
         mapped.with_context(|| format!("map {iova:#x}"))
     }
 
-    pub(crate) const fn len(&self) -> u64 {
+    /// How many bytes.
+    pub const fn size(&self) -> u64 {
         self.len as u64
     }
 
     /// The device writes these behind the compiler's back, so every access
     /// is volatile; and 8 bytes wide where it can be, since each access to a
     /// device's own memory is a transaction.
-    pub(crate) fn read(&self, at: usize, len: usize) -> Vec<u8> {
+    pub fn read(&self, at: usize, len: usize) -> Vec<u8> {
         assert!(at + len <= self.len);
         let base = self.ptr.as_ptr().wrapping_add(at);
         #[expect(clippy::cast_ptr_alignment, reason = "read so only if aligned")]
@@ -99,7 +100,7 @@ impl Pages {
             .collect()
     }
 
-    pub(crate) fn write(&self, at: usize, data: &[u8]) {
+    pub fn write(&self, at: usize, data: &[u8]) {
         assert!(at + data.len() <= self.len);
         for (i, &b) in data.iter().enumerate() {
             // SAFETY: within the mapping, which lives as long as `self`.
@@ -107,16 +108,16 @@ impl Pages {
         }
     }
 
-    pub(crate) fn zero(&self) {
+    pub fn zero(&self) {
         self.write(0, &vec![0; self.len]);
     }
 
-    pub(crate) fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         self.read(0, self.len).iter().all(|&b| b == 0)
     }
 
     /// Where the first page is in guest physical memory.
-    pub(crate) fn phys(&self) -> Result<u64> {
+    pub fn phys(&self) -> Result<u64> {
         let pagemap = File::open("/proc/self/pagemap")?;
         let mut entry = [0; 8];
         pagemap.read_exact_at(&mut entry, self.addr() / PAGE as u64 * 8)?;

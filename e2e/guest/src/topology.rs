@@ -1,7 +1,8 @@
-//! The VMM's CPU topology and NUMA nodes, as the host boots them: sockets
-//! of dies of cores of threads, vCPU n thread n % threads of its core; a
-//! node per socket, each at `distance` from the others; and virtio-blk
-//! below a root port on the last node.
+//! The VMM's CPU topology and NUMA nodes, as the host boots them.
+//!
+//! Sockets of dies of cores of threads, vCPU n thread n % threads of its
+//! core; a node per socket, each at `distance` from the others; and
+//! virtio-blk below a root port on the last node.
 
 use crate::check::expect;
 use crate::pci;
@@ -11,7 +12,7 @@ use std::path::Path;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 
 #[derive(clap::Args, Debug)]
-pub(crate) struct Shape {
+pub struct Shape {
     #[arg(long)]
     sockets: u8,
     #[arg(long)]
@@ -30,7 +31,7 @@ fn list(first: u8, len: u8) -> String {
     }
 }
 
-pub(crate) fn run(shape: &Shape, distance: u8) -> Result<()> {
+pub fn run(shape: &Shape, distance: u8) -> Result<()> {
     let core = shape.threads;
     let die = core * shape.cores;
     let package = die * shape.dies;

@@ -36,7 +36,7 @@ use virtio_spec::transport::{self, COMMON_CFG, NO_VECTOR, NOTIFY_CFG};
 const RING: u64 = 1 << 40;
 const DATA: u64 = RING + 0x10_0000;
 
-pub(crate) fn run(want: &Disk) -> Result<()> {
+pub fn run(want: &Disk) -> Result<()> {
     let dev = pci::virtio(VIRTIO_ID_BLOCK)?;
     expect("driver", &pci::driver(&dev), "virtio-pci")?;
     linux(&dev, want, 1)?;
@@ -93,7 +93,7 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     );
     ok("the buffer's physical address reaches nothing");
 
-    a.vfio_dma_unmap(DATA, data.len() as usize)?;
+    a.vfio_dma_unmap(DATA, data.size() as usize)?;
     blk.get_id(DATA)?;
     ensure!(data.is_zero(), "the device reached an unmapped buffer");
     ok("unmapped, the buffer is out of reach");

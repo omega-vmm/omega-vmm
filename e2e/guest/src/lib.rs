@@ -1,0 +1,16 @@
+//! The guest's side of an end-to-end test: checks of each class of device,
+//! told what the device should present, which the chips and the VMM's own
+//! devices share, and what a check is made of, for checks of other devices.
+//! Each check prints `e2e_protocol` lines.
+
+pub mod check;
+pub mod disk;
+pub mod mem;
+pub mod nvidia;
+pub mod nvme;
+pub mod pci;
+pub mod sys;
+pub mod topology;
+pub mod virtio_blk;
+pub mod virtio_net;
+pub mod vsock;

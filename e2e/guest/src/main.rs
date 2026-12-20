@@ -1,27 +1,11 @@
-//! The end-to-end tests the guest runs, `e2e-guest TEST`: a check for each
-//! class of device, told what the device should present, which the chips
-//! and the VMM's own devices share; `fabric` and `p2p` for the VMM's PCI
-//! Express hierarchy; and `virtio` for its virtio devices. Each check prints a
-//! `e2e_protocol` line. `topology` checks the CPU topology and NUMA nodes.
-
-mod accel;
-mod check;
-mod disk;
-mod dpu;
-mod fabric;
-mod mem;
-mod nvidia;
-mod nvme;
-mod p2p;
-mod pci;
-mod sys;
-mod topology;
-mod virtio_blk;
-mod virtio_net;
-mod vsock;
+//! `e2e-guest TEST`: the end-to-end tests the guest runs. A check for each
+//! class of device, which the chips and the VMM's own devices share;
+//! `topology` for the CPU topology and NUMA nodes; and `virtio` for the
+//! VMM's virtio devices.
 
 use clap::{Parser, Subcommand};
-use disk::Disk;
+use e2e_guest::disk::Disk;
+use e2e_guest::{check, nvidia, nvme, topology, virtio_blk, virtio_net, vsock};
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -35,13 +19,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// accel0 through the accel driver.
-    Accel,
-    /// dpu0, from the host's side or the DPU's.
-    Dpu {
-        #[arg(value_enum)]
-        function: dpu::Function,
-    },
     /// A controller the nvme driver takes, and its namespace.
     Nvme {
         #[arg(long)]
@@ -67,15 +44,6 @@ enum Test {
     },
     /// virtio-net, against the host at 10.0.0.1.
     VirtioNet,
-    /// SR-IOV and hot-plug on accel0s behind switches.
-    Fabric,
-    /// Peer-to-peer DMA between two NVM Express controllers' namespaces and
-    /// Controller Memory Buffers.
-    P2p {
-        /// The controllers have ATS on: an IOMMU translates for them.
-        #[arg(long)]
-        ats: bool,
-    },
     /// The CPU topology, a NUMA node per socket, and virtio-blk on the
     /// last node.
     Topology {
@@ -95,14 +63,10 @@ enum Test {
 
 fn main() -> ExitCode {
     let result = match Args::parse().test {
-        Test::Accel => accel::run(),
-        Test::Dpu { function } => dpu::run(function),
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
         Test::Nvidia { vendor, device } => nvidia::run(&vendor, &device),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
-        Test::Fabric => fabric::run(),
-        Test::P2p { ats } => p2p::run(ats),
         Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Virtio { disk } => virtio(&disk),
     };

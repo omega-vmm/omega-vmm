@@ -9,21 +9,21 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Linux's sector, the unit of block device sizes.
-pub(crate) const SECTOR: usize = 512;
+pub const SECTOR: usize = 512;
 
 /// The disk a block device should present.
 #[derive(Args, Debug)]
-pub(crate) struct Disk {
+pub struct Disk {
     #[arg(long)]
-    pub(crate) serial: String,
+    pub serial: String,
     /// Its size in 512-byte sectors, at least 2048.
     #[arg(long)]
-    pub(crate) sectors: u64,
+    pub sectors: u64,
 }
 
 /// Writes 1 MiB to block device `dev` and reads it back, then 5 sectors at
 /// sector 7; `seed` makes the data differ from an earlier round's.
-pub(crate) fn roundtrip(dev: &Path, seed: u64) -> Result<()> {
+pub fn roundtrip(dev: &Path, seed: u64) -> Result<()> {
     let disk = OpenOptions::new()
         .read(true)
         .write(true)

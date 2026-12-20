@@ -41,7 +41,7 @@ struct Passthru {
 
 ioctl_iowr_nr!(NVME_IOCTL_ADMIN_CMD, u32::from(b'N'), 0x41, Passthru);
 
-pub(crate) fn run(model: &str, want: &Disk, vfs: u16) -> Result<()> {
+pub fn run(model: &str, want: &Disk, vfs: u16) -> Result<()> {
     let dev = pci::bound("nvme").into_iter().next();
     let dev = dev.context("nvme did not bind to any device")?;
     ok(format_args!("driver bound to {}", pci::bdf(&dev)));

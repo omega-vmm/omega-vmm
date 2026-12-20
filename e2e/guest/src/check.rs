@@ -6,11 +6,11 @@ use std::fmt::Display;
 use std::thread::sleep;
 use std::time::Duration;
 
-pub(crate) fn ok<T: Display>(what: T) {
+pub fn ok<T: Display>(what: T) {
     println!("{}", Line::Ok(what));
 }
 
-pub(crate) fn expect<G, W>(name: &str, got: &G, want: &W) -> Result<()>
+pub fn expect<G, W>(name: &str, got: &G, want: &W) -> Result<()>
 where
     G: PartialEq<W> + Display + ?Sized,
     W: Display + ?Sized,
@@ -21,12 +21,12 @@ where
 }
 
 /// Asks the host for step `name`.
-pub(crate) fn step(name: &str) {
+pub fn step(name: &str) {
     println!("{}", Line::Step(name));
 }
 
 /// Waits up to 20 s for `done`: hot-plug takes 5.
-pub(crate) fn until<F: FnMut() -> bool>(what: &str, mut done: F) -> Result<()> {
+pub fn until<F: FnMut() -> bool>(what: &str, mut done: F) -> Result<()> {
     for _ in 0..200 {
         if done() {
             return Ok(());

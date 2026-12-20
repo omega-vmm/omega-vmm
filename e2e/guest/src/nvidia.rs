@@ -11,7 +11,7 @@ use std::fs::{self, File};
 /// The character devices' major number, which the driver registers.
 const MAJOR: u32 = 195;
 
-pub(crate) fn run(vendor: &str, device: &str) -> Result<()> {
+pub fn run(vendor: &str, device: &str) -> Result<()> {
     let dev = pci::find(vendor, device)?;
     expect("driver", &pci::driver(&dev), "nvidia")?;
     for (name, minor) in [("nvidiactl", 255), ("nvidia0", 0)] {

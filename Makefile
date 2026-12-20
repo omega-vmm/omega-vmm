@@ -1,0 +1,51 @@
+.DEFAULT_GOAL := help
+
+help: ## List targets
+	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
+
+lint: ## rustfmt and clippy
+	cargo fmt --all --check
+	cargo clippy --all-targets -- -D warnings
+
+test: ## Unit, PCI Express hierarchy and virtio conformance tests (no VM)
+	cargo test
+
+vmm: ## Build omega-vmm, omega-remote and the e2e runner
+	cargo build --release -p omega-vmm -p vmm-api -p e2e-runner
+
+fetch:
+	tools/fetch.sh vm
+
+fetch-ubuntu:
+	tools/fetch.sh ubuntu
+
+guest: fetch ## The guest image build/guest.cpio, with the e2e tests
+	tools/mkinitramfs.sh build/guest.cpio
+
+e2e: vmm guest ## Test CPU topology and NUMA, and the VMM's virtio devices
+	target/release/e2e topology
+	target/release/e2e virtio
+
+ubuntu: vmm fetch-ubuntu ## Boot Ubuntu's cloud image from virtio-blk and give its console (examples/ubuntu.sh)
+	examples/ubuntu.sh
+
+ubuntu-e2e: vmm fetch-ubuntu ## Boot Ubuntu's cloud image from virtio-blk; cloud-init checks its root and kernel
+	target/release/e2e ubuntu
+
+nvidia: fetch ## NVIDIA's driver for the guest, build/nvidia.cpio, to load after the guest image
+	tools/fetch.sh nvidia
+	tools/mknvidia.sh build/nvidia.cpio
+
+vfio-e2e: vmm guest nvidia ## Test the host GPU at DEVICE, bound by tools/vfio-bind.sh, through NVIDIA's driver
+	$(if $(DEVICE),,$(error DEVICE=DOMAIN:BUS:DEVICE.FUNCTION is required))
+	target/release/e2e vfio $(DEVICE)
+
+check: lint test e2e ## Lint, test and e2e
+
+clean: ## Remove build outputs (keeps downloads)
+	cargo clean
+
+distclean: clean ## Also remove build/; keeps the download cache
+	rm -rf build
+
+.PHONY: help lint test vmm fetch fetch-ubuntu guest e2e ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean
