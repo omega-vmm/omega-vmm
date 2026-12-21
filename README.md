@@ -46,7 +46,7 @@ Express fabric:
 - **PCIe link**: a device in another process, or on another host,
   exchanging TLPs with its port over a Unix socket or TCP. It keeps its
   own configuration space, BARs and MSI-X table, as hardware does. The
-  chips of [ohm](../ohm) are served this way, or over vfio-user.
+  chips of [ohm](https://github.com/omega-vmm/ohm) are served this way, or over vfio-user.
 
 ## Build
 
@@ -66,7 +66,7 @@ target/release/omega-vmm --kernel build/vmlinuz --initramfs build/guest.cpio
 Ubuntu's cloud image, its root file system on a disk: `make ubuntu`
 fetches it and runs [`examples/ubuntu.sh`](examples/ubuntu.sh).
 [`examples/`](examples) also has SR-IOV, hot-plug and a VM from JSON, with
-[ohm](../ohm)'s accel0 on `PATH`. Ctrl-A x quits.
+[ohm](https://github.com/omega-vmm/ohm)'s accel0 on `PATH`. Ctrl-A x quits.
 
 ## Tests
 
