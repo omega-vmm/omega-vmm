@@ -42,7 +42,7 @@ enum Test {
         #[command(flatten)]
         disk: Disk,
     },
-    /// virtio-net, against the host at 10.0.0.1.
+    /// virtio-net, against the host end of its tap.
     VirtioNet,
     /// The CPU topology, a NUMA node per socket, and virtio-blk on the
     /// last node.

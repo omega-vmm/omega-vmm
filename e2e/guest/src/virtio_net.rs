@@ -1,10 +1,10 @@
-//! virtio-net, a chip's or the VMM's, against the host end of its tap at
-//! 10.0.0.1.
+//! virtio-net, a chip's or the VMM's, against the host end of its tap.
 
 use crate::check::expect;
 use crate::pci;
 use crate::sys;
 use anyhow::{Context, Result};
+use e2e_protocol::echo;
 use std::process::Command;
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 
@@ -16,7 +16,8 @@ pub fn run() -> Result<()> {
     expect("driver", &pci::driver(&dev), "virtio-pci")?;
     let ifc = pci::virtio_child(&dev, "net").context("no network interface")?;
     sys::run("ip", &["link", "set", &ifc, "up"])?;
-    sys::run("ip", &["addr", "add", "10.0.0.2/24", "dev", &ifc])?;
+    let addr = format!("{}/24", echo::GUEST);
+    sys::run("ip", &["addr", "add", &addr, "dev", &ifc])?;
     expect("replies to 3 pings", &replies(&["-c", "3"])?, &3)?;
     let full = replies(&["-c", "3", "-s", "1472"])?;
     expect("replies to 3 full-size pings", &full, &3)?;
@@ -28,7 +29,7 @@ pub fn run() -> Result<()> {
 fn replies(args: &[&str]) -> Result<u32> {
     let out = Command::new("ping")
         .args(args)
-        .args(["-W", "5", "10.0.0.1"])
+        .args(["-W", "5", &echo::ADDR.ip().to_string()])
         .output()?;
     let out = String::from_utf8_lossy(&out.stdout);
     let received = out

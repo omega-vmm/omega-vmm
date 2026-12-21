@@ -87,10 +87,15 @@ pub mod vsock {
 /// `chip`, of one with an Ethernet port: the machine echoes what comes to
 /// `ADDR` by UDP or TCP, on its bridge of taps (tools/tap-pair.sh),
 /// throughout the test.
+///
+/// The bridge's network is 198.18.0.0/24, of those RFC 2544 sets aside for
+/// tests: a cloud's DHCP may route addresses of 10.0.0.0/8 elsewhere.
 pub mod echo {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    pub const ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 7007);
+    pub const ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 1), 7007);
+    /// The guest's own address.
+    pub const GUEST: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 }
 
 #[cfg(test)]
