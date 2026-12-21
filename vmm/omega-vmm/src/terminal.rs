@@ -1,28 +1,46 @@
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use vmm_sys_util::terminal::Terminal;
 
 /// Feeds stdin to a console until it closes. A terminal is raw while this
 /// lives: Ctrl-A x quits, and Ctrl-A Ctrl-A sends Ctrl-A.
 #[derive(Debug)]
 pub(crate) struct Stdin {
-    tty: bool,
+    /// The terminal, by a descriptor of its own: the reader holds stdin's
+    /// lock while it waits for a key, and would hold off its restoring.
+    tty: Option<Tty>,
+}
+
+/// A descriptor of the terminal on stdin.
+#[derive(Debug)]
+struct Tty(OwnedFd);
+
+// SAFETY: the descriptor is a terminal's, open as long as `Tty` lives.
+unsafe impl Terminal for Tty {
+    fn tty_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
 }
 
 impl Stdin {
     pub(crate) fn start(input: Box<dyn Write + Send>) -> io::Result<Self> {
         let tty = io::stdin().is_terminal();
-        if tty {
-            io::stdin().lock().set_raw_mode()?;
-        }
+        let terminal = if tty {
+            let terminal = Tty(io::stdin().as_fd().try_clone_to_owned()?);
+            terminal.set_raw_mode()?;
+            Some(terminal)
+        } else {
+            None
+        };
         std::thread::spawn(move || read_stdin(input, tty));
-        Ok(Self { tty })
+        Ok(Self { tty: terminal })
     }
 }
 
 impl Drop for Stdin {
     fn drop(&mut self) {
-        if self.tty {
-            _ = io::stdin().lock().set_canon_mode();
+        if let Some(tty) = &self.tty {
+            _ = tty.set_canon_mode();
         }
     }
 }
