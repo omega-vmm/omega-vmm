@@ -93,3 +93,7 @@ The crates, by domain, as [rust-vmm](https://github.com/rust-vmm/rust-vmm)'s:
 | [`vmm/`](vmm) | `omega-vmm`, and `omega-remote` with the VM's JSON |
 | [`e2e/`](e2e) | the guest image's tests, and their runner, a library too |
 | [`tools/`](tools), [`examples/`](examples) | the scripts the Makefile runs; VMs to try |
+
+## License
+
+[Apache-2.0](LICENSE).
