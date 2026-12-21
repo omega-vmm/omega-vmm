@@ -51,7 +51,7 @@ Express fabric:
 ## Build
 
 ```sh
-sudo apt install $(cat ../ohm/apt-requirements.txt)    # and rustup
+sudo apt install $(cat apt-requirements.txt)    # and rustup
 make vmm guest
 ```
 

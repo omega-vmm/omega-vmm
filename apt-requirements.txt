@@ -1,0 +1,8 @@
+build-essential
+gcc-13
+libelf1t64
+curl
+ca-certificates
+kmod
+zstd
+cloud-image-utils
