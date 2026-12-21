@@ -31,9 +31,15 @@ pub struct Image {
 }
 
 /// Without a NIC, nothing waits for the network; and no getty takes the
-/// console's input from a check.
-const UBUNTU_CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 \
+/// console's input from a check. `iommu.strict=1` as in [`CMDLINE`].
+const UBUNTU_CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 iommu.strict=1 \
     systemd.mask=systemd-networkd-wait-online.service systemd.mask=serial-getty@ttyS0.service";
+
+/// The guest image's, but for the command it runs. `iommu.strict=1` flushes
+/// an IOMMU's TLB as it unmaps: Linux 6.8 otherwise flushes from a timer,
+/// which may fire after power-off has reset the virtio-iommu, and then waits
+/// forever for its answer, so the guest never powers off.
+const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1";
 
 /// A TCP port on the loopback interface that nothing listens on.
 pub fn free_port() -> Result<u16> {
@@ -163,7 +169,7 @@ impl Run {
             vmm.arg("--initramfs").arg(initramfs);
         }
         vmm.arg("--cmdline")
-            .arg(format!("console=ttyS0 panic=-1 run=\"{command}\""))
+            .arg(format!("{CMDLINE} run=\"{command}\""))
             .args(args);
         self.start_as(console, vmm)
     }
