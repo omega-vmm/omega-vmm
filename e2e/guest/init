@@ -18,6 +18,12 @@ for ko in /lib/modules/*.ko; do
     insmod "$ko"
 done
 
+# Each executable of /etc/init.d, which an image loaded over this one may
+# add, starts here, before the shell or run.
+for s in /etc/init.d/*; do
+    [ -x "$s" ] && "$s"
+done
+
 # run="CMD" on the kernel command line runs CMD instead of a shell and
 # prints its exit status as an e2e_protocol line.
 if [ -n "$run" ]; then

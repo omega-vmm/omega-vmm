@@ -81,7 +81,8 @@ fn connect(cid: u32, port: u32) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-fn listen(port: u32) -> io::Result<OwnedFd> {
+/// A socket listening on the guest's port `port`.
+pub fn listen(port: u32) -> io::Result<OwnedFd> {
     let fd = socket()?;
     let a = addr(libc::VMADDR_CID_ANY, port);
     // SAFETY: bind reads the address, ADDR_LEN bytes.
@@ -91,7 +92,8 @@ fn listen(port: u32) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn accept(listener: &OwnedFd) -> io::Result<File> {
+/// The next connection to `listener`.
+pub fn accept(listener: &OwnedFd) -> io::Result<File> {
     // SAFETY: accept with no address to fill returns a new descriptor or -1.
     let fd = unsafe {
         libc::accept4(
