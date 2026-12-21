@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Host packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(cat apt-requirements.txt)
+      - name: KVM access, and taps for the guests
+        run: tools/enable-kvm.sh && tools/tap-pair.sh
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/omega-vmm
+          key: downloads-${{ hashFiles('versions.env') }}
+      - uses: Swatinem/rust-cache@v2
+      - run: make check
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs
+          path: build/*/*.log
+          if-no-files-found: ignore
