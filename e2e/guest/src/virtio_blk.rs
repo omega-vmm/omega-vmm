@@ -183,8 +183,10 @@ impl<'a> Blk<'a> {
     /// finished. Each request starts from a reset, since a device whose DMA
     /// failed may need one.
     fn get_id(&self, data: u64) -> Result<bool> {
+        // 4.1.4.3.2: the device is reset once device_status reads 0, which
+        // may be after DMA it has in flight is done.
         self.set_status(0);
-        ensure!(self.status() == 0, "reset");
+        until("the device to reset", || self.status() == 0)?;
         let driver = VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
         self.set_status(driver);
         for sel in 0..2 {
