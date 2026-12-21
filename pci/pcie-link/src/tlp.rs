@@ -99,13 +99,133 @@ const NW: u32 = 1;
 /// Read Completion Boundary of the Root Complex.
 const RCB: u64 = 64;
 
+/// The fields of DW0, with which every TLP's header starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dw0 {
+    /// The Fmt: `FMT_4DW`, `FMT_DATA` and `FMT_PREFIX`.
+    pub fmt: u32,
+    /// The Type.
+    pub ty: u32,
+    /// The Traffic Class.
+    pub tc: u8,
+    /// The Attributes: ID-Based Ordering, Relaxed Ordering and No Snoop,
+    /// from bit 2.
+    pub attr: u8,
+    /// Poisoned: EP is set.
+    pub poisoned: bool,
+    /// The Address Type.
+    pub at: u32,
+    /// The Length field, in DWs: 0 for 1024.
+    pub length: u16,
+}
+
+impl Dw0 {
+    /// The fields of `dw0`.
+    pub const fn decode(dw0: u32) -> Self {
+        Self {
+            fmt: dw0 >> 29,
+            ty: dw0 >> 24 & 0x1f,
+            tc: (dw0 >> 20 & 7) as u8,
+            attr: (dw0 >> 12 & 3 | (dw0 >> 18 & 1) << 2) as u8,
+            poisoned: dw0 >> 14 & 1 != 0,
+            at: dw0 >> 10 & 3,
+            length: (dw0 & 0x3ff) as u16,
+        }
+    }
+
+    /// The DW.
+    pub const fn encode(&self) -> u32 {
+        (self.fmt & 7) << 29
+            | (self.ty & 0x1f) << 24
+            | (self.tc as u32 & 7) << 20
+            | (self.attr as u32 >> 2 & 1) << 18
+            | (self.attr as u32 & 3) << 12
+            | (self.poisoned as u32) << 14
+            | (self.at & 3) << 10
+            | self.length as u32 & 0x3ff
+    }
+
+    /// The DWs the Length counts: 1 to 1024.
+    pub const fn dws(&self) -> usize {
+        match self.length & 0x3ff {
+            0 => 1024,
+            n => n as usize,
+        }
+    }
+
+    /// The header's DWs: 3 or 4.
+    pub const fn header_dws(&self) -> usize {
+        if self.fmt & FMT_4DW != 0 { 4 } else { 3 }
+    }
+
+    /// Whether data follows the header.
+    pub const fn has_data(&self) -> bool {
+        self.fmt & FMT_DATA != 0
+    }
+}
+
+/// The first two DWs of a request's or a message's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// DW0.
+    pub dw0: Dw0,
+    /// The Requester ID.
+    pub requester: Bdf,
+    /// The Tag.
+    pub tag: u8,
+    /// A request's Last DW Byte Enables in bits 7:4 and First DW Byte
+    /// Enables in bits 3:0, or a message's Message Code.
+    pub be: u8,
+}
+
+impl Header {
+    /// The fields of `dw0` and `dw1`.
+    pub const fn decode(dw0: u32, dw1: u32) -> Self {
+        Self {
+            dw0: Dw0::decode(dw0),
+            requester: Bdf::from_id((dw1 >> 16) as u16),
+            tag: (dw1 >> 8) as u8,
+            be: dw1 as u8,
+        }
+    }
+
+    /// The DWs.
+    pub fn encode(&self) -> [u32; 2] {
+        [
+            self.dw0.encode(),
+            u32::from(self.requester.id()) << 16 | u32::from(self.tag) << 8 | u32::from(self.be),
+        ]
+    }
+
+    /// The First DW Byte Enables.
+    pub const fn first_be(&self) -> u8 {
+        self.be & 0xf
+    }
+
+    /// The Last DW Byte Enables.
+    pub const fn last_be(&self) -> u8 {
+        self.be >> 4
+    }
+
+    /// A message's Message Code.
+    pub const fn code(&self) -> u8 {
+        self.be
+    }
+}
+
+/// The byte enables of a request's header: `first` in bits 3:0, `last` in
+/// 7:4.
+const fn be(first: u8, last: u8) -> u8 {
+    (last & 0xf) << 4 | first & 0xf
+}
+
 /// The header of `tlp` as the AER Header Log holds it, zero-padded to 4 DWs.
 ///
 /// # Panics
 ///
 /// If `tlp` is shorter than its header.
 pub fn header(tlp: &[u32]) -> [u32; 4] {
-    let n = if tlp[0] >> 29 & FMT_4DW != 0 { 4 } else { 3 };
+    let n = Dw0::decode(tlp[0]).header_dws();
     let mut header = [0; 4];
     header[..n].copy_from_slice(&tlp[..n]);
     header
@@ -180,11 +300,21 @@ impl Request {
                 size,
             } => {
                 let range = ats::encode_range(addr, size);
+                let header = Header {
+                    dw0: Dw0 {
+                        fmt: FMT_4DW | FMT_DATA,
+                        ty: TYPE_MSG_ID,
+                        length: 2,
+                        ..Dw0::default()
+                    },
+                    requester,
+                    tag: itag & 0x1f,
+                    be: INVALIDATE_REQUEST,
+                };
+                let [dw0, dw1] = header.encode();
                 return vec![
-                    (FMT_4DW | FMT_DATA) << 29 | TYPE_MSG_ID << 24 | 2,
-                    u32::from(requester.id()) << 16
-                        | u32::from(itag & 0x1f) << 8
-                        | u32::from(INVALIDATE_REQUEST),
+                    dw0,
+                    dw1,
                     u32::from(device.id()) << 16,
                     0,
                     (range >> 32) as u32,
@@ -210,13 +340,18 @@ impl Request {
             if addr >> 32 != 0);
         let fmt = if addr64 { FMT_4DW } else { 0 } | if data.is_empty() { 0 } else { FMT_DATA };
 
-        let mut tlp = vec![
-            fmt << 29 | ty << 24 | u32::from(len) & 0x3ff,
-            u32::from(requester.id()) << 16
-                | u32::from(tag) << 8
-                | u32::from(last_be & 0xf) << 4
-                | u32::from(first_be & 0xf),
-        ];
+        let header = Header {
+            dw0: Dw0 {
+                fmt,
+                ty,
+                length: len,
+                ..Dw0::default()
+            },
+            requester,
+            tag,
+            be: be(first_be, last_be),
+        };
+        let mut tlp = header.encode().to_vec();
         match *self {
             Self::CfgRd { bdf, reg, .. } | Self::CfgWr { bdf, reg, .. } => {
                 tlp.push(u32::from(bdf.id()) << 16 | u32::from(reg & 0xffc));
@@ -259,36 +394,34 @@ impl Request {
         let &[dw0, dw1, dw2, ..] = dws else {
             return Err(malformed());
         };
-        let fmt = dw0 >> 29;
-        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 as u8 == INVALIDATE_REQUEST {
+        let h = Header::decode(dw0, dw1);
+        let fmt = h.dw0.fmt;
+        if h.dw0.ty == TYPE_MSG_ID && h.code() == INVALIDATE_REQUEST {
             let &[_, _, dw2, _, hi, lo] = dws else {
                 return Err(malformed());
             };
-            if fmt != FMT_4DW | FMT_DATA || dw0 & 0x3ff != 2 {
+            if fmt != FMT_4DW | FMT_DATA || h.dw0.length != 2 {
                 return Err(malformed());
             }
             let (addr, size) = ats::decode_range(u64::from(hi) << 32 | u64::from(lo));
             let req = Self::Invalidate {
                 device: Bdf::from_id((dw2 >> 16) as u16),
-                itag: (dw1 >> 8 & 0x1f) as u8,
+                itag: h.tag & 0x1f,
                 addr,
                 size,
             };
-            return Ok((req, Bdf::from_id((dw1 >> 16) as u16), 0));
+            return Ok((req, h.requester, 0));
         }
-        let hdr = if fmt & FMT_4DW != 0 { 4 } else { 3 };
-        let len = match dw0 & 0x3ff {
-            0 => 1024,
-            n => n as u16,
-        };
-        let (first_be, last_be) = ((dw1 & 0xf) as u8, (dw1 >> 4 & 0xf) as u8);
+        let hdr = h.dw0.header_dws();
+        let len = h.dw0.dws() as u16;
+        let (first_be, last_be) = (h.first_be(), h.last_be());
         let data: Vec<u32> = dws
             .get(hdr..)
             .unwrap_or_default()
             .iter()
             .map(|&d| payload(d))
             .collect();
-        let with_data = fmt & FMT_DATA != 0;
+        let with_data = h.dw0.has_data();
         if (len == 1) != (last_be == 0)
             || data.len() != if with_data { usize::from(len) } else { 0 }
         {
@@ -301,7 +434,7 @@ impl Request {
             u64::from(dw2)
         } & !3;
         let be = first_be;
-        let req = match (dw0 >> 24 & 0x1f, with_data) {
+        let req = match (h.dw0.ty, with_data) {
             (TYPE_CFG0, false) if hdr == 3 && len == 1 => Self::CfgRd { bdf, reg, be },
             (TYPE_CFG0, true) if hdr == 3 && len == 1 => Self::CfgWr {
                 bdf,
@@ -323,7 +456,7 @@ impl Request {
             },
             _ => return Err(DecodeError::Unexpected(dws.to_vec())),
         };
-        Ok((req, Bdf::from_id((dw1 >> 16) as u16), (dw1 >> 8) as u8))
+        Ok((req, h.requester, h.tag))
     }
 }
 
@@ -429,13 +562,13 @@ impl DeviceRequest {
         let &[dw0, dw1, ..] = dws else {
             return Err(malformed());
         };
-        let fmt = dw0 >> 29;
-        let requester = Bdf::from_id((dw1 >> 16) as u16);
-        if dw0 >> 24 & 0x1f == TYPE_MSG_ID && dw1 as u8 == INVALIDATE_COMPLETION {
+        let h = Header::decode(dw0, dw1);
+        let (fmt, requester) = (h.dw0.fmt, h.requester);
+        if h.dw0.ty == TYPE_MSG_ID && h.code() == INVALIDATE_COMPLETION {
             let &[_, _, dw2, itags] = dws else {
                 return Err(malformed());
             };
-            if fmt != FMT_4DW || dw0 & 0x3ff != 0 {
+            if fmt != FMT_4DW || h.dw0.length != 0 {
                 return Err(malformed());
             }
             let count = match dw2 & 7 {
@@ -448,15 +581,12 @@ impl DeviceRequest {
                 count,
             });
         }
-        if dw0 >> 24 & 0x1f != TYPE_MEM || fmt & !(FMT_4DW | FMT_DATA) != 0 {
+        if h.dw0.ty != TYPE_MEM || fmt & !(FMT_4DW | FMT_DATA) != 0 {
             return Err(DecodeError::Unexpected(dws.to_vec()));
         }
-        let len = match dw0 & 0x3ff {
-            0 => 1024,
-            n => n as usize,
-        };
-        let hdr = if fmt & FMT_4DW != 0 { 4 } else { 3 };
-        let (first_be, last_be) = (dw1 & 0xf, dw1 >> 4 & 0xf);
+        let len = h.dw0.dws();
+        let hdr = h.dw0.header_dws();
+        let (first_be, last_be) = (h.first_be(), h.last_be());
         if dws.len() < hdr || (len == 1) != (last_be == 0) {
             return Err(malformed());
         }
@@ -467,12 +597,12 @@ impl DeviceRequest {
             u64::from(addr_lo)
         } & !3;
         let payload = &dws[hdr..];
-        let tag = (dw1 >> 8) as u8;
-        let translated = match dw0 >> 10 & 3 {
+        let tag = h.tag;
+        let translated = match h.dw0.at {
             0 => false,
             AT_TRANSLATED => true,
             AT_TRANSLATION_REQUEST => {
-                if fmt & FMT_DATA != 0 || len % 2 != 0 || first_be != 0xf || last_be != 0xf {
+                if h.dw0.has_data() || !len.is_multiple_of(2) || first_be != 0xf || last_be != 0xf {
                     return Err(malformed());
                 }
                 return Ok(Self::Translate {
@@ -484,7 +614,7 @@ impl DeviceRequest {
             }
             _ => return Err(malformed()),
         };
-        if fmt & FMT_DATA == 0 {
+        if !h.dw0.has_data() {
             if !payload.is_empty() || first_be != 0xf || len > 1 && last_be != 0xf {
                 return Err(malformed());
             }
@@ -591,8 +721,7 @@ impl DeviceRequest {
                     first_be: 0xf,
                     last_be: 0xf,
                 };
-                let mut tlp = req.encode(requester, tag);
-                tlp[0] |= AT_TRANSLATION_REQUEST << 10;
+                let mut tlp = with_at(req.encode(requester, tag), AT_TRANSLATION_REQUEST);
                 *tlp.last_mut().unwrap() |= if write { 0 } else { NW };
                 tlp
             }
@@ -600,21 +729,39 @@ impl DeviceRequest {
                 requester,
                 itags,
                 count,
-            } => vec![
-                FMT_4DW << 29 | TYPE_MSG_ID << 24,
-                u32::from(requester.id()) << 16 | u32::from(INVALIDATE_COMPLETION),
-                u32::from(crate::ROOT.id()) << 16 | u32::from(count & 7),
-                itags,
-            ],
+            } => {
+                let header = Header {
+                    dw0: Dw0 {
+                        fmt: FMT_4DW,
+                        ty: TYPE_MSG_ID,
+                        ..Dw0::default()
+                    },
+                    requester,
+                    tag: 0,
+                    be: INVALIDATE_COMPLETION,
+                };
+                let [dw0, dw1] = header.encode();
+                vec![
+                    dw0,
+                    dw1,
+                    u32::from(crate::ROOT.id()) << 16 | u32::from(count & 7),
+                    itags,
+                ]
+            }
         }
     }
 }
 
 /// `tlp`, a memory request, with a translated address if `translated`.
-fn at(mut tlp: Vec<u32>, translated: bool) -> Vec<u32> {
-    if translated {
-        tlp[0] |= AT_TRANSLATED << 10;
-    }
+fn at(tlp: Vec<u32>, translated: bool) -> Vec<u32> {
+    with_at(tlp, if translated { AT_TRANSLATED } else { 0 })
+}
+
+/// `tlp` with Address Type `at`.
+fn with_at(mut tlp: Vec<u32>, at: u32) -> Vec<u32> {
+    let mut dw0 = Dw0::decode(tlp[0]);
+    dw0.at = at;
+    tlp[0] = dw0.encode();
     tlp
 }
 
@@ -771,7 +918,8 @@ pub const fn lower_addr(addr: u64, first_be: u8) -> u8 {
 
 /// Whether `tlp` is a completion.
 pub fn is_completion(tlp: &[u32]) -> bool {
-    tlp.first().is_some_and(|dw0| dw0 >> 24 & 0x1f == TYPE_CPL)
+    tlp.first()
+        .is_some_and(|&dw0| Dw0::decode(dw0).ty == TYPE_CPL)
 }
 
 /// The completions with `data`, read from `addr`: one up to each Read
@@ -887,32 +1035,18 @@ impl Default for Completion {
     }
 }
 
-/// The Attr of a TLP whose DW0 is `dw0`: ID-Based Ordering, Relaxed
-/// Ordering and No Snoop, from bit 2.
-pub const fn attr(dw0: u32) -> u8 {
-    (dw0 >> 12 & 3 | (dw0 >> 18 & 1) << 2) as u8
-}
-
-/// The bits of DW0 for Attr `attr`.
-pub const fn attr_bits(attr: u8) -> u32 {
-    (attr as u32 & 3) << 12 | (attr as u32 >> 2 & 1) << 18
-}
-
 impl Completion {
     /// The completion `encode` makes.
     pub fn decode(dws: &[u32]) -> Result<Self, DecodeError> {
         let &[dw0, dw1, dw2, ..] = dws else {
             return Err(DecodeError::Malformed(dws.to_vec()));
         };
-        let fmt = dw0 >> 29;
-        if dw0 >> 24 & 0x1f != TYPE_CPL || fmt & FMT_4DW != 0 {
+        let h = Dw0::decode(dw0);
+        if h.ty != TYPE_CPL || h.fmt & FMT_4DW != 0 {
             return Err(DecodeError::Unexpected(dws.to_vec()));
         }
-        let len = match dw0 & 0x3ff {
-            0 => 1024,
-            n => n as usize,
-        };
-        let data = match fmt {
+        let len = h.dws();
+        let data = match h.fmt {
             0 if dws.len() == 3 => Vec::new(),
             FMT_DATA if dws.len() == 3 + len => dws[3..].iter().map(|&d| payload(d)).collect(),
             _ => return Err(DecodeError::Malformed(dws.to_vec())),
@@ -924,9 +1058,9 @@ impl Completion {
             requester: Bdf::from_id((dw2 >> 16) as u16),
             tag: (dw2 >> 8) as u8,
             lower_addr: (dw2 & 0x7f) as u8,
-            tc: (dw0 >> 20 & 7) as u8,
-            attr: attr(dw0),
-            poisoned: dw0 >> 14 & 1 != 0,
+            tc: h.tc,
+            attr: h.attr,
+            poisoned: h.poisoned,
             data,
         })
     }
@@ -947,15 +1081,17 @@ impl Completion {
 
     /// With the DWs of `payload` in place of `data`.
     fn encode_with(&self, payload: &[u8]) -> Vec<u32> {
-        let fmt = if payload.is_empty() { 0 } else { FMT_DATA };
-        let len = payload.len() as u32 / 4;
+        let dw0 = Dw0 {
+            fmt: if payload.is_empty() { 0 } else { FMT_DATA },
+            ty: TYPE_CPL,
+            tc: self.tc,
+            attr: self.attr,
+            poisoned: self.poisoned,
+            at: 0,
+            length: (payload.len() / 4) as u16,
+        };
         let mut tlp = vec![
-            fmt << 29
-                | TYPE_CPL << 24
-                | u32::from(self.tc & 7) << 20
-                | attr_bits(self.attr)
-                | u32::from(self.poisoned) << 14
-                | len & 0x3ff,
+            dw0.encode(),
             u32::from(self.completer.id()) << 16
                 | self.status.bits() << 13
                 | u32::from(self.byte_count & 0xfff),
@@ -1010,6 +1146,29 @@ impl std::error::Error for DecodeError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_fields_take_their_own_bits() {
+        let h = Header {
+            dw0: Dw0 {
+                fmt: FMT_4DW | FMT_DATA,
+                ty: TYPE_MEM,
+                tc: 5,
+                attr: 0b101,
+                poisoned: true,
+                at: AT_TRANSLATED,
+                length: 0,
+            },
+            requester: Bdf::from_id(0x1234),
+            tag: 0xab,
+            be: be(0x3, 0xc),
+        };
+        let [dw0, dw1] = h.encode();
+        assert_eq!(dw0, 0x6054_5800);
+        assert_eq!(dw1, 0x1234_abc3);
+        assert_eq!(Header::decode(dw0, dw1), h);
+        assert_eq!((h.first_be(), h.last_be(), h.dw0.dws()), (0x3, 0xc, 1024));
+    }
 
     #[test]
     fn splits_unaligned_accesses() {
