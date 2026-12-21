@@ -24,8 +24,8 @@ enum Command {
     Ports,
     /// Hot-plug devices into PORT, the one without bus= in the slot:
     /// `plug rp1 --switch id=sw1,ports=2 --vfio-user socket=a.sock,bus=sw1.0`.
-    /// Into an occupied PORT, in place of its device, as if swapped: the
-    /// guest sees the link retrain, and finds the new device at once
+    /// Into an occupied PORT, in place of its device, as if swapped: its
+    /// link is down until the guest powers the slot off and on, at once
     Plug {
         port: String,
         #[command(flatten)]

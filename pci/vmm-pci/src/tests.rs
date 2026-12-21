@@ -324,11 +324,21 @@ fn replacing_a_device_retrains_its_link() {
         0x140,
         "present, its link changed, no button"
     );
-    assert_ne!(
-        read(&mut rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE,
-        0,
-        "up again"
+    let link_up =
+        |rc: &mut RootComplex| read(rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE != 0;
+    assert!(!link_up(&mut rc), "down");
+    assert_eq!(
+        read(&mut rc, Bdf::new(1, 0, 0), 0),
+        !0,
+        "the old device gone"
     );
+    write(&mut rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
+    assert!(!link_up(&mut rc), "down until the slot powers off");
+
+    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
+    assert_eq!(*resets.lock().unwrap(), 0);
+    write(&mut rc, root, slot, SLOT_EVENTS);
+    assert!(link_up(&mut rc), "up once it powers on");
     assert_eq!(*resets.lock().unwrap(), 1, "the new device reset");
     assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
     assert_eq!(rc.port("rp0").unwrap().status(None).state, State::On);

@@ -22,13 +22,23 @@ pub struct Port {
     msi: u16,
     irq: Irq,
     link: Option<Box<dyn PciDevice>>,
-    ejecting: bool,
+    pending: Pending,
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
     iommu: bool,
     /// A root port's NUMA node.
     numa: u8,
     acs: u16,
+}
+
+/// What a slot waits for the guest to power it off for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Nothing,
+    /// The attention button was pressed: the device goes.
+    Eject,
+    /// The card was swapped: its link is down until then.
+    Swap,
 }
 
 impl Port {
@@ -43,7 +53,7 @@ impl Port {
             msi,
             irq,
             link: None,
-            ejecting: false,
+            pending: Pending::Nothing,
             asserted: false,
             iommu: false,
             numa: 0,
@@ -116,9 +126,11 @@ impl Port {
     }
 
     /// Puts `dev` in the slot in place of what is there, as if the card
-    /// were swapped and its link trained again: the guest hears the link
-    /// change, removes the device it had and finds `dev`, at once, where
-    /// a button press waits 5 s. Into an empty slot, plugs `dev`.
+    /// were swapped: its link goes down, and the guest, hearing of it,
+    /// removes the device it had, which it finds gone, and powers the
+    /// slot off; once it powers it on again, the link comes up to `dev`.
+    /// That is at once, where a button press waits 5 s. Into an empty
+    /// slot, plugs `dev`.
     pub fn replace(&mut self, dev: Box<dyn PciDevice>) {
         if self.link.is_none() {
             // Empty: it cannot fail.
@@ -127,10 +139,12 @@ impl Port {
         }
         info!("{}: device replaced", self.id);
         self.link = Some(dev);
-        self.ejecting = false;
+        self.pending = Pending::Nothing;
         if self.link_up() {
+            info!("{}: link down", self.id);
+            self.pending = Pending::Swap;
             self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, false);
-            self.sync_link();
+            self.slot_event(pcie::SLOT_DLLSC, true);
         }
         self.update_irq();
     }
@@ -144,10 +158,10 @@ impl Port {
         }
         if !self.powered() {
             self.remove();
-        } else if !self.ejecting {
+        } else if self.pending != Pending::Eject {
             // A second press within 5 s would cancel the first.
             info!("{}: attention button pressed", self.id);
-            self.ejecting = true;
+            self.pending = Pending::Eject;
             self.slot_event(pcie::SLOT_ABP, true);
         }
         self.update_irq();
@@ -183,12 +197,18 @@ impl Port {
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
         self.link = None;
-        self.ejecting = false;
+        self.pending = Pending::Nothing;
         self.slot_event(pcie::SLOT_PDS, false);
         self.slot_event(pcie::SLOT_PDC, true);
     }
 
     fn sync_link(&mut self) {
+        if self.pending == Pending::Swap {
+            if self.powered() {
+                return;
+            }
+            self.pending = Pending::Nothing;
+        }
         let up = self.link.is_some() && self.powered();
         if up == self.link_up() {
             return;
@@ -199,7 +219,7 @@ impl Port {
         info!("{}: link {}", self.id, if up { "up" } else { "down" });
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
         self.slot_event(pcie::SLOT_DLLSC, true);
-        if self.ejecting && !self.powered() {
+        if self.pending == Pending::Eject && !self.powered() {
             self.remove();
         }
     }
@@ -233,7 +253,7 @@ impl Port {
     pub fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.link {
             None => State::Empty,
-            Some(_) if self.ejecting => State::Ejecting,
+            Some(_) if self.pending == Pending::Eject => State::Ejecting,
             Some(_) if self.link_up() => State::On,
             Some(_) => State::Off,
         };
@@ -298,7 +318,7 @@ impl PciDevice for Port {
     fn reset(&mut self) {
         self.bridge.reset();
         self.asserted = false;
-        self.ejecting = false;
+        self.pending = Pending::Nothing;
         if let Some(mut dev) = self.link.take() {
             dev.reset();
             self.insert(dev);

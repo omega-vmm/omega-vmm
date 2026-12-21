@@ -7,7 +7,8 @@
 //!   GET    /v1/ports/{id}/device   what is in it
 //!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it;
 //!                                  into an occupied port, in place of its
-//!                                  device, whose link the guest sees retrain
+//!                                  device: the link is down until the guest
+//!                                  powers the slot off and on
 //!   DELETE /v1/ports/{id}/device   press the attention button; the port is
 //!                                  `ejecting` until the guest powers it off
 //!   POST   /v1/ports/{id}/errors   the port detects an error, such as
