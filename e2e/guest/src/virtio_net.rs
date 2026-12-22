@@ -32,9 +32,10 @@ fn replies(args: &[&str]) -> Result<u32> {
         .args(["-W", "5", &echo::ADDR.ip().to_string()])
         .output()?;
     let out = String::from_utf8_lossy(&out.stdout);
-    let received = out
-        .split(", ")
-        .find_map(|s| s.strip_suffix(" packets received"));
+    // busybox says "3 packets received", iputils "3 received".
+    let received = out.split(", ").find_map(|s| {
+        (s.strip_suffix(" packets received")).or_else(|| s.strip_suffix(" received"))
+    });
     let received = received.with_context(|| format!("ping said: {out}"))?;
     Ok(received.parse()?)
 }
