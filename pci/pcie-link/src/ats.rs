@@ -70,7 +70,8 @@ pub fn encode_range(addr: u64, size: u64) -> u64 {
     }
 }
 
-/// The address and size `encode_range` gives `bits`.
+/// The address and size `encode_range` gives `bits`; size 0 for all 2^64
+/// bytes.
 pub const fn decode_range(bits: u64) -> (u64, u64) {
     let page = bits >> 12;
     if bits & S == 0 {

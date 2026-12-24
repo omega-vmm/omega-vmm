@@ -271,6 +271,9 @@ impl Request {
 
     /// A memory write of `data` at `addr`, within a 4 KiB page, in one TLP.
     pub fn write(addr: u64, data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::mem_wr(addr & !3, 0, 0);
+        }
         let (first_be, last_be, dws) = span(addr, data.len());
         let mut bytes = vec![0; 4 * dws.len()];
         let at = (addr & 3) as usize;
@@ -422,7 +425,8 @@ impl Request {
             .map(|&d| payload(d))
             .collect();
         let with_data = h.dw0.has_data();
-        if (len == 1) != (last_be == 0)
+        if dws.len() < hdr
+            || (len == 1) != (last_be == 0)
             || data.len() != if with_data { usize::from(len) } else { 0 }
         {
             return Err(malformed());
@@ -614,6 +618,10 @@ impl DeviceRequest {
             }
             _ => return Err(malformed()),
         };
+        // 2.2.7: a request does not cross a 4 KiB boundary.
+        if (addr & 0xfff) + 4 * len as u64 > 4096 {
+            return Err(malformed());
+        }
         if !h.dw0.has_data() {
             if !payload.is_empty() || first_be != 0xf || len > 1 && last_be != 0xf {
                 return Err(malformed());
@@ -840,17 +848,14 @@ pub fn translation_completion(
 /// The DWs an access of `len` bytes at `addr` touches, as a request takes
 /// them: each DW's address, its first byte and the number of bytes.
 pub fn dws(addr: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
-    let end = addr + len as u64;
-    let mut pos = addr;
+    let mut done = 0;
     std::iter::from_fn(move || {
-        if pos >= end {
-            return None;
-        }
+        // Wraps only once done.
+        let pos = addr.wrapping_add(done as u64);
         let at = (pos & 3) as usize;
-        let n = (4 - at).min((end - pos) as usize);
-        let dw = (pos & !3, at, n);
-        pos += n as u64;
-        Some(dw)
+        let n = (4 - at).min(len - done);
+        done += n;
+        (n > 0).then_some((pos & !3, at, n))
     })
 }
 
@@ -859,7 +864,8 @@ pub fn dws(addr: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
 pub fn pages(addr: u64, len: usize) -> impl Iterator<Item = (u64, Range<usize>)> {
     let mut done = 0;
     std::iter::from_fn(move || {
-        let at = addr + done as u64;
+        // Wraps only once done.
+        let at = addr.wrapping_add(done as u64);
         let n = (len - done).min(0x1000 - (at & 0xfff) as usize);
         let part = (n > 0).then(|| (at, done..done + n));
         done += n;
@@ -1241,6 +1247,8 @@ mod tests {
             data: vec![0x1122_3344, 0x5566_7788],
         };
         assert!(Request::decode(&cpl.encode()).is_err());
+        let short = [0x2000_0001, 0x0000_000f, 0];
+        assert!(Request::decode(&short).is_err(), "a 4 DW header");
         assert_eq!(Completion::decode(&cpl.encode()), Ok(cpl));
     }
 
@@ -1296,6 +1304,8 @@ mod tests {
             })
         );
         assert!(DeviceRequest::decode(&[0x2000_0c01, 0x0201_000f, 0, 0]).is_err());
+        let across_pages = [0x0000_0002, 0x0201_00ff, 0x0000_0ffc];
+        assert!(DeviceRequest::decode(&across_pages).is_err());
     }
 
     #[test]
@@ -1313,6 +1323,18 @@ mod tests {
                 requester,
                 addr: 0x8000_0003,
                 data: vec![1, 2, 3, 4, 5, 6],
+                translated: false,
+            },
+            DeviceRequest::Write {
+                requester,
+                addr: 0x8000_0000,
+                data: Vec::new(),
+                translated: false,
+            },
+            DeviceRequest::Write {
+                requester,
+                addr: !7,
+                data: vec![1; 8],
                 translated: false,
             },
             DeviceRequest::Translate {
