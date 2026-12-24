@@ -33,7 +33,7 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Test {
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
-    /// and build/nvidia.cpio, behind an IOMMU.
+    /// and build/nvidia.cpio, behind each IOMMU.
     Vfio { device: String },
     /// 2 sockets of 2 dies of 2 cores of 2 threads, a NUMA node per
     /// socket, and the VMM's virtio-blk on node 1's host bridge, behind an
@@ -122,17 +122,17 @@ fn vfio(device: &str) -> Result<u8> {
     let mut image = image()?;
     image.initramfs.push(build().join("nvidia.cpio"));
     let run = Run::new(image, &build().join("vfio"))?;
-    let mut vm = run.boot(
-        &test,
-        &[
-            "--memory",
-            "4G",
-            "--root-port",
-            "id=rp0,iommu=on",
-            &format!("--vfio=device={device},bus=rp0"),
-        ],
-    )?;
-    vm.wait()
+    for iommu in ["virtio", "intel"] {
+        let mut vmm = run.vmm(&test);
+        vmm.args(["--memory", "4G", "--iommu", iommu])
+            .args(["--root-port", "id=rp0,iommu=on"])
+            .arg(format!("--vfio=device={device},bus=rp0"));
+        let status = run.start_as(Some(iommu), vmm)?.wait()?;
+        if status != 0 {
+            return Ok(status);
+        }
+    }
+    Ok(0)
 }
 
 fn topology() -> Result<u8> {
