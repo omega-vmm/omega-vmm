@@ -1,7 +1,8 @@
-//! The REST API on `--api-socket`: the VM's configuration, and its hot-plug
-//! ports, each of which takes a device by PUT and gives it up by DELETE.
+//! The REST API on `--api-socket`: the VM's configuration, its power button,
+//! and its hot-plug ports, each of which takes a device by PUT and gives it up by DELETE.
 //!
 //!   GET    /v1/vm                  the VM, as `omega-vmm --config` takes it
+//!   POST   /v1/vm/power-button     press it, for the guest to shut down
 //!   GET    /v1/ports               every port, in tree order
 //!   GET    /v1/ports/{id}          one port
 //!   GET    /v1/ports/{id}/device   what is in it
@@ -27,18 +28,29 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Request, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
+use vmm_sys_util::eventfd::EventFd;
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;
 
-pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> Result<()> {
+/// What the API controls.
+#[derive(Debug)]
+pub(crate) struct Vmm {
+    pub device_manager: Arc<DeviceManager>,
+    /// As it was started.
+    pub vm: Vm,
+    /// Presses the button when written.
+    pub power_button: EventFd,
+}
+
+pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
     pcie_link::remove_stale_socket(path)?;
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
     let json = Header::from_bytes("Content-Type", "application/json").unwrap();
     // Each request on a thread of its own, for a client may never finish
     // sending one; those that have arrived are handled one at a time.
-    let handling = Arc::new(Mutex::new((device_manager, vm)));
+    let handling = Arc::new(Mutex::new(vmm));
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
             let (handling, json) = (Arc::clone(&handling), json.clone());
@@ -47,7 +59,7 @@ pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> 
                     Ok(body) => {
                         let vmm = handling.lock().unwrap();
                         let (method, url) = (request.method().as_str(), request.url());
-                        handle(&vmm.0, &vmm.1, method, url, &body)
+                        handle(&vmm, method, url, &body)
                     }
                     Err(refused) => refused,
                 };
@@ -80,22 +92,24 @@ fn error(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
     (status, json!({ "error": why.to_string() }))
 }
 
-fn handle(
-    device_manager: &DeviceManager,
-    vm: &Vm,
-    method: &str,
-    url: &str,
-    body: &str,
-) -> (u16, Value) {
+fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
+    let device_manager = &vmm.device_manager;
     let path: Vec<&str> = url.trim_matches('/').split('/').collect();
     let reply = match (method, path.as_slice()) {
         ("GET", ["v1", "vm"]) => Ok((
             200,
             json(Vm {
                 pci: device_manager.config(),
-                ..vm.clone()
+                ..vmm.vm.clone()
             }),
         )),
+        ("POST", ["v1", "vm", "power-button"]) => match vmm.power_button.write(1) {
+            Ok(()) => {
+                info!("power button pressed");
+                Ok((202, json!({})))
+            }
+            Err(e) => return error(500, e),
+        },
         ("GET", ["v1", "ports"]) => Ok((200, json(device_manager.ports()))),
         ("GET", ["v1", "ports", id]) => device_manager.port(id).map(|p| (200, json(p))),
         ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
@@ -112,7 +126,10 @@ fn handle(
             .map(|p| (200, json(p))),
         (
             _,
-            ["v1", "vm" | "ports"] | ["v1", "ports", _] | ["v1", "ports", _, "device" | "errors"],
+            ["v1", "vm" | "ports"]
+            | ["v1", "vm", "power-button"]
+            | ["v1", "ports", _]
+            | ["v1", "ports", _, "device" | "errors"],
         ) => {
             return error(405, format!("{method} {url} is not allowed"));
         }
@@ -142,8 +159,9 @@ mod tests {
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
     use vmm_seccomp::Seccomp;
+    use vmm_sys_util::eventfd::EFD_NONBLOCK;
 
-    fn setup() -> (Arc<DeviceManager>, Vm) {
+    fn setup() -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let device_manager = DeviceManager::new(
             recording_irq().0,
@@ -171,13 +189,17 @@ mod tests {
             iommu: Iommu::Virtio,
             pci: Vec::new(),
         };
-        (device_manager, vm)
+        Vmm {
+            device_manager,
+            vm,
+            power_button: EventFd::new(EFD_NONBLOCK).unwrap(),
+        }
     }
 
     #[test]
     fn vm_and_ports() {
-        let (device_manager, vm) = setup();
-        let (status, body) = handle(&device_manager, &vm, "GET", "/v1/vm", "");
+        let vmm = setup();
+        let (status, body) = handle(&vmm, "GET", "/v1/vm", "");
         assert_eq!(status, 200);
         assert_eq!(body["memory"], "1G");
         assert_eq!(
@@ -185,28 +207,37 @@ mod tests {
             json!({"type": "root_port", "id": "rp1", "device": null})
         );
 
-        let (status, body) = handle(&device_manager, &vm, "GET", "/v1/ports", "");
+        let (status, body) = handle(&vmm, "GET", "/v1/ports", "");
         assert_eq!(status, 200);
         assert_eq!(body.as_array().unwrap().len(), 2);
-        let (_, rp1) = handle(&device_manager, &vm, "GET", "/v1/ports/rp1", "");
+        let (_, rp1) = handle(&vmm, "GET", "/v1/ports/rp1", "");
         assert_eq!(
             rp1,
             json!({"id": "rp1", "address": "0000:00:02.0", "slot": 2, "buses": [17, 32],
                    "state": "empty", "device": null})
         );
-        assert_eq!(device_manager.port("rp0").unwrap().state, State::Empty);
+        assert_eq!(vmm.device_manager.port("rp0").unwrap().state, State::Empty);
+    }
+
+    #[test]
+    fn the_power_button() {
+        let vmm = setup();
+        assert_eq!(handle(&vmm, "GET", "/v1/vm/power-button", "").0, 405);
+        assert!(vmm.power_button.read().is_err(), "not pressed");
+        assert_eq!(handle(&vmm, "POST", "/v1/vm/power-button", "").0, 202);
+        assert_eq!(vmm.power_button.read().unwrap(), 1);
     }
 
     #[test]
     fn errors_say_why() {
-        let (device_manager, vm) = setup();
-        let status = |method, url, body| handle(&device_manager, &vm, method, url, body).0;
+        let vmm = setup();
+        let status = |method, url, body| handle(&vmm, method, url, body).0;
         assert_eq!(status("GET", "/v1/ports/rp9", ""), 404);
         assert_eq!(status("GET", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("PUT", "/v1/ports/rp0/device", "{"), 400);
         let missing = r#"{"type": "vfio_user", "socket": "/nonexistent.sock"}"#;
-        let (code, body) = handle(&device_manager, &vm, "PUT", "/v1/ports/rp0/device", missing);
+        let (code, body) = handle(&vmm, "PUT", "/v1/ports/rp0/device", missing);
         assert_eq!(code, 400);
         assert!(
             body["error"]
@@ -228,9 +259,9 @@ mod tests {
 
     #[test]
     fn a_client_that_stalls_holds_up_no_other() {
-        let (device_manager, vm) = setup();
+        let vmm = setup();
         let socket = std::env::temp_dir().join(format!("vmm-api-{}.sock", std::process::id()));
-        serve(&socket, device_manager, vm).unwrap();
+        serve(&socket, vmm).unwrap();
         let put = "PUT /v1/ports/rp0/device HTTP/1.1\r\nHost: vmm\r\n";
         let mut stalled = UnixStream::connect(&socket).unwrap();
         write!(stalled, "{put}Content-Length: 5000\r\n\r\n{{").unwrap();
@@ -257,11 +288,11 @@ mod tests {
 
     #[test]
     fn requests_over_the_socket() {
-        let (device_manager, vm) = setup();
+        let vmm = setup();
         let dir = std::env::temp_dir().join(format!("vmm-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("api.sock");
-        serve(&socket, device_manager, vm).unwrap();
+        serve(&socket, vmm).unwrap();
         let ports = request(&socket, "GET", "/v1/ports", None).unwrap();
         assert_eq!(ports[0]["id"], "rp0");
         let dev = json!({"type": "switch", "id": "sw0", "ports": []});

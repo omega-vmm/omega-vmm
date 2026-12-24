@@ -5,9 +5,9 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{PAIRS, STOP, VSOCK};
+use e2e_protocol::step::{PAIRS, POWER, STOP, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
-use e2e_runner::{Image, Run};
+use e2e_runner::{Image, Run, run_ok};
 use pci_host::pattern;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -40,6 +40,8 @@ enum Test {
     /// guest uses 2, and only their tap queues may be attached; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
+    /// `omega-remote shutdown`, which presses the power button.
+    Power,
     /// SIGTERM to a running VMM, which must exit and leave no socket behind.
     Stop,
     /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
@@ -53,6 +55,7 @@ fn main() -> ExitCode {
         Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
+        Test::Power => power(),
         Test::Stop => stop(),
         Test::Ubuntu => ubuntu(),
     };
@@ -205,6 +208,17 @@ fn virtio() -> Result<u8> {
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
     Ok(if echoed { status } else { 1 })
+}
+
+fn power() -> Result<u8> {
+    let run = run("power")?;
+    let api = run.socket("api")?;
+    let mut vm = run.boot("e2e-guest power-button", &["--api-socket", &api])?;
+    if vm.step(Some(POWER)) {
+        let remote = std::env::current_exe()?.with_file_name("omega-remote");
+        run_ok(Command::new(remote).args(["--api-socket", &api, "shutdown"]))?;
+    }
+    vm.wait()
 }
 
 fn stop() -> Result<u8> {

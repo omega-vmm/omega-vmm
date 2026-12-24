@@ -4,7 +4,9 @@
 //! hierarchy.
 
 use crate::devices::acpi::{RESET_VALUE, S5};
-use crate::layout::{ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, VTD};
+use crate::layout::{
+    ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, POWER_BUTTON_IRQ, VTD,
+};
 use crate::numa::Node;
 use crate::topology::Topology;
 use acpi_tables::Aml;
@@ -27,6 +29,8 @@ use vmm_pci::Bdf;
 
 const OEM: [u8; 6] = *b"OMEGA ";
 const TABLE: [u8; 8] = *b"OMEGAVMM";
+/// What a power button is notified of when pressed.
+const BUTTON_PRESSED: u8 = 0x80;
 const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 
@@ -287,6 +291,31 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
             &aml::Name::new(
                 "_CRS".into(),
                 &aml::ResourceTemplate::new(vec![&com1, &com1_irq]),
+            ),
+        ],
+    )));
+    // Hardware-reduced ACPI has no fixed power button: a Generic Event
+    // Device notifies one that is a device.
+    let button = aml::Path::new("PWRB");
+    dsdt.append_slice(&bytes(&aml::Device::new(
+        "_SB_.PWRB".into(),
+        vec![
+            &aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0C0C")),
+            &aml::Name::new("_UID".into(), &aml::ZERO),
+        ],
+    )));
+    let event = aml::Interrupt::new(true, true, false, false, POWER_BUTTON_IRQ);
+    dsdt.append_slice(&bytes(&aml::Device::new(
+        "_SB_.GED_".into(),
+        vec![
+            &aml::Name::new("_HID".into(), &"ACPI0013"),
+            &aml::Name::new("_UID".into(), &aml::ZERO),
+            &aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(vec![&event])),
+            &aml::Method::new(
+                "_EVT".into(),
+                1,
+                true,
+                vec![&aml::Notify::new(&button, &BUTTON_PRESSED)],
             ),
         ],
     )));

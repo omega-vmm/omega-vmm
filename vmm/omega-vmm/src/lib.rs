@@ -19,7 +19,7 @@ use device_manager::DeviceManager;
 use devices::acpi::AcpiShutdownDevice;
 use devices::serial::{SerialDevice, SerialInput};
 use devices::vtd::Registers;
-use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, PCI_CONFIG_IO, VTD};
+use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, PCI_CONFIG_IO, POWER_BUTTON_IRQ, VTD};
 use log::{info, warn};
 use std::fs::File;
 use std::io::Write;
@@ -84,7 +84,14 @@ pub fn run(
     }
     device_manager.boot(&config.pci, config.iommu)?;
     if let Some(path) = api_socket {
-        api::serve(path, Arc::clone(&device_manager), config.clone())?;
+        let power_button = EventFd::new(EFD_NONBLOCK)?;
+        vm.register_irqfd(&power_button, POWER_BUTTON_IRQ)?;
+        let vmm = api::Vmm {
+            device_manager: Arc::clone(&device_manager),
+            vm: config.clone(),
+            power_button,
+        };
+        api::serve(path, vmm)?;
     }
 
     let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit.0.clone())));

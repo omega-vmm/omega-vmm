@@ -1,5 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -20,6 +21,14 @@ struct Args {
 enum Command {
     /// Print the VM as JSON, which omega-vmm --config takes.
     Info,
+    /// Press the power button, and wait for the guest to shut down.
+    Shutdown {
+        /// Return once the button is pressed.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        timeout: u64,
+    },
     /// List the hot-plug ports.
     Ports,
     /// Hot-plug devices into PORT, the one without bus= in the slot:
@@ -63,6 +72,20 @@ fn run() -> Result<()> {
         Command::Info => {
             let vm = request(socket, "GET", "/v1/vm", None)?;
             println!("{}", serde_json::to_string_pretty(&vm)?);
+        }
+        Command::Shutdown { no_wait, timeout } => {
+            request(socket, "POST", "/v1/vm/power-button", None)?;
+            if no_wait {
+                return Ok(());
+            }
+            let deadline = Instant::now() + Duration::from_secs(timeout);
+            // omega-vmm exits once the guest has shut down.
+            while UnixStream::connect(socket).is_ok() {
+                if Instant::now() > deadline {
+                    bail!("the guest did not shut down in {timeout} s");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         Command::Ports => {
             let ports: Vec<Status> =

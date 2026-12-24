@@ -28,6 +28,7 @@ pub(crate) const RAM_HIGH: u64 = 1 << 32;
 pub(crate) const PCI_CONFIG_IO: Range<u16> = 0xcf8..0xd00;
 pub(crate) const COM1: Range<u16> = 0x3f8..0x400;
 pub(crate) const COM1_IRQ: u32 = 4;
+pub(crate) const POWER_BUTTON_IRQ: u32 = 5;
 /// `SLP_CNT`, `SLP_STS` and `RESET_REG` of hardware-reduced ACPI.
 pub(crate) const ACPI_SHUTDOWN: Range<u16> = 0x600..0x603;
 

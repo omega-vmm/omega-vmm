@@ -69,6 +69,9 @@ pub mod step {
     /// guest holds them.
     pub const PAIRS: &str = "pairs";
 
+    /// `power`: the host presses the power button.
+    pub const POWER: &str = "power";
+
     /// `stop`: the host sends SIGTERM to the VMM.
     pub const STOP: &str = "stop";
 
