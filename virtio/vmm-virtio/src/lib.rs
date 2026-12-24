@@ -372,7 +372,13 @@ impl VirtioPci {
             queue.set_ready(r.enable);
             let kick = Arc::clone(&self.kicks[index]);
             let irq = self.irq.clone();
-            vqs.push(Virtqueue::new(queue, self.mem.clone(), kick, irq, index));
+            vqs.push(Virtqueue::new(
+                queue,
+                self.mem.for_thread(),
+                kick,
+                irq,
+                index,
+            ));
         }
         debug!("{}: driver ok, features {features:#x}", self.name());
         if let Err(e) = self.dev.activate(features, vqs, &mut self.workers) {

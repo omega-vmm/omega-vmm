@@ -263,3 +263,35 @@ fn an_access_past_the_last_address_fails() {
     assert!(!mem.check_range(end, 8, Permissions::Read));
     assert_eq!(mem.iommu().translation(end.0), None);
 }
+
+/// So does a change for an access that has looked its memory up, whether
+/// the IOMMU translated it or the function bypassed the IOMMU.
+#[test]
+fn taking_a_mapping_away_waits_for_an_access() {
+    for bypass in [true, false] {
+        let (mem, _) = setup();
+        if !bypass {
+            mem.iommu().set([map(0, 0x1000, 0, Permissions::ReadWrite)]);
+        }
+        let access = mem.get_slices(GuestAddress(0), 8, Permissions::Write);
+        let requester = Arc::clone(mem.iommu());
+        let change = std::thread::spawn(move || requester.set([]));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!change.is_finished(), "bypass: {bypass}");
+        drop(access);
+        change.join().unwrap();
+        assert!(mem.read_obj::<u8>(GuestAddress(0)).is_err());
+    }
+}
+
+#[test]
+fn taking_a_mapping_away_waits_for_every_thread() {
+    let (mem, _) = setup();
+    let io = mem.for_thread().begin();
+    let requester = Arc::clone(mem.iommu());
+    let change = std::thread::spawn(move || requester.set([]));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!change.is_finished());
+    drop(io);
+    change.join().unwrap();
+}

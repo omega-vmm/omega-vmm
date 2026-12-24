@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::iter::FusedIterator;
 use std::ops::Range;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, Weak};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
@@ -29,6 +30,7 @@ pub struct Memory {
     /// For while the function bypasses the IOMMU: without the cost of
     /// looking each address up.
     direct: IommuMemory<GuestMemoryMmap, Requester>,
+    readers: Arc<Readers>,
 }
 
 impl Memory {
@@ -36,7 +38,22 @@ impl Memory {
         let translated = IommuMemory::new(ram.clone(), requester, true, ());
         let mut direct = translated.clone();
         direct.set_iommu_enabled(false);
-        Self { translated, direct }
+        let readers = translated.iommu().readers();
+        Self {
+            translated,
+            direct,
+            readers,
+        }
+    }
+
+    /// The same memory for another thread, whose I/O does not contend with
+    /// this one's.
+    #[must_use]
+    pub fn for_thread(&self) -> Self {
+        Self {
+            readers: self.iommu().readers(),
+            ..self.clone()
+        }
     }
 
     pub fn iommu(&self) -> &Arc<Requester> {
@@ -45,20 +62,18 @@ impl Memory {
 
     /// Begins I/O that keeps the host's addresses of what it looks up.
     pub fn begin(&self) -> InFlight {
-        let requester = Arc::clone(self.iommu());
-        let mut io = requester.in_flight.lock().unwrap();
-        let epoch = io.epoch;
-        io.count[parity(epoch)] += 1;
-        drop(io);
-        InFlight { requester, epoch }
+        let mut epochs = self.readers.epochs.lock().unwrap();
+        let epoch = epochs.now;
+        epochs.count[parity(epoch)] += 1;
+        drop(epochs);
+        InFlight {
+            readers: Arc::clone(&self.readers),
+            epoch,
+        }
     }
 
-    fn now(&self) -> &IommuMemory<GuestMemoryMmap, Requester> {
-        if self.iommu().bypass.load(Ordering::Acquire) {
-            &self.direct
-        } else {
-            &self.translated
-        }
+    fn bypasses(&self) -> bool {
+        self.iommu().bypass.load(Ordering::Acquire)
     }
 }
 
@@ -67,7 +82,11 @@ impl GuestMemory for Memory {
     type Bitmap = ();
 
     fn check_range(&self, addr: GuestAddress, count: usize, access: Permissions) -> bool {
-        self.now().check_range(addr, count, access)
+        if self.bypasses() {
+            self.direct.check_range(addr, count, access)
+        } else {
+            self.translated.check_range(addr, count, access)
+        }
     }
 
     fn get_slices(
@@ -76,15 +95,48 @@ impl GuestMemory for Memory {
         count: usize,
         access: Permissions,
     ) -> GuestMemoryResult<impl GuestMemorySliceIterator<'_, ()>> {
-        self.now().get_slices(addr, count, access)
+        // Looked at again once begun, for a change waits only from then on.
+        let io = self.bypasses().then(|| self.begin());
+        let io = io.filter(|_| self.bypasses());
+        let memory = if io.is_some() {
+            &self.direct
+        } else {
+            &self.translated
+        };
+        let slices = memory.get_slices(addr, count, access)?;
+        Ok(Slices { slices, _io: io })
     }
 }
 
+/// The host's memory behind an access: while the IOMMU translates it,
+/// `slices` holds the IOTLB, and otherwise it is I/O in flight.
+struct Slices<I> {
+    slices: I,
+    _io: Option<InFlight>,
+}
+
+impl<I: Iterator> Iterator for Slices<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.slices.next()
+    }
+}
+
+impl<I: FusedIterator> FusedIterator for Slices<I> {}
+
+impl<'a, I: GuestMemorySliceIterator<'a, ()>> GuestMemorySliceIterator<'a, ()> for Slices<I> {}
+
 /// I/O that has begun: until this drops, no change that takes a mapping
 /// away returns, so what the I/O looked up stays the function's to reach.
+///
+/// It is a read-side critical section of sleepable RCU (SRCU), as Linux has
+/// it, and such a change waits for a grace period: for the I/O that began
+/// before it, however much begins meanwhile. Unlike a lock's, sections nest
+/// while a change waits, and may end on another thread.
 #[derive(Debug)]
 pub struct InFlight {
-    requester: Arc<Requester>,
+    readers: Arc<Readers>,
     epoch: u64,
 }
 
@@ -98,12 +150,12 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut io = self.requester.in_flight.lock().unwrap();
-        let count = &mut io.count[parity(self.epoch)];
+        let mut epochs = self.readers.epochs.lock().unwrap();
+        let count = &mut epochs.count[parity(self.epoch)];
         *count -= 1;
         // A change waits for this epoch only once it has begun the next.
-        if *count == 0 && io.epoch != self.epoch {
-            self.requester.drained.notify_all();
+        if *count == 0 && epochs.now != self.epoch {
+            self.readers.drained.notify_all();
         }
     }
 }
@@ -112,13 +164,31 @@ const fn parity(epoch: u64) -> usize {
     (epoch % 2) as usize
 }
 
-/// How much I/O is in flight. A change waits only for what began before it,
-/// however much begins meanwhile.
+/// The I/O in flight through one `Memory`, on cache lines of its own.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Readers {
+    epochs: Mutex<Epochs>,
+    /// No I/O of some epoch is left.
+    drained: Condvar,
+}
+
 #[derive(Debug, Default)]
 struct Epochs {
-    epoch: u64,
-    /// Of the I/O begun in this epoch and the one before, by parity.
+    now: u64,
+    /// How much I/O began in this epoch and the one before, by parity.
     count: [usize; 2],
+}
+
+impl Readers {
+    /// Waits for the I/O that has begun. Not for two changes at once: the
+    /// epoch before this one is to have none left.
+    fn synchronize(&self) {
+        let mut epochs = self.epochs.lock().unwrap();
+        let before = parity(epochs.now);
+        epochs.now += 1;
+        drop(self.drained.wait_while(epochs, |e| e.count[before] > 0));
+    }
 }
 
 /// For a device whose DMA the VMM does.
@@ -168,9 +238,8 @@ pub struct Requester {
     ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
     mappings_max: usize,
-    in_flight: Mutex<Epochs>,
-    /// No I/O of some epoch is left.
-    drained: Condvar,
+    /// Those of every `Memory` of the function.
+    readers: Mutex<Vec<Weak<Readers>>>,
     refused: AtomicU64,
 }
 
@@ -193,8 +262,7 @@ impl Requester {
             bypass: AtomicBool::new(false),
             ats: AtomicBool::new(false),
             device_tlb: None,
-            in_flight: Mutex::default(),
-            drained: Condvar::new(),
+            readers: Mutex::default(),
             refused: AtomicU64::new(0),
         };
         r.bypass();
@@ -300,7 +368,7 @@ impl Requester {
             }
         }
         if !stale.is_empty() {
-            self.drain(s);
+            self.synchronize(s);
         }
         for m in now.into_values() {
             if s.mappings.contains_key(&m.iova) {
@@ -324,17 +392,25 @@ impl Requester {
         let mut s = self.translate_from_now();
         if let Some(m) = s.mappings.remove(&iova) {
             self.remove(&mut s, &m);
-            self.drain(&s);
+            self.synchronize(&s);
         }
     }
 
-    /// Waits for the I/O that may have looked up a mapping since removed.
-    /// One change at a time, so the epoch before this one has none left.
-    fn drain(&self, _: &State) {
-        let mut io = self.in_flight.lock().unwrap();
-        let before = parity(io.epoch);
-        io.epoch += 1;
-        drop(self.drained.wait_while(io, |io| io.count[before] > 0));
+    fn readers(&self) -> Arc<Readers> {
+        let new = Arc::default();
+        let mut readers = self.readers.lock().unwrap();
+        readers.retain(|r| r.strong_count() > 0);
+        readers.push(Arc::downgrade(&new));
+        new
+    }
+
+    /// Waits for the I/O that may have looked up a mapping since removed;
+    /// `State` is locked, for one change at a time.
+    fn synchronize(&self, _: &State) {
+        let readers = self.readers.lock().unwrap().clone();
+        for r in readers.iter().filter_map(Weak::upgrade) {
+            r.synchronize();
+        }
     }
 
     fn add(&self, s: &mut State, m: Mapping) {
