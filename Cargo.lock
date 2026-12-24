@@ -206,6 +206,7 @@ dependencies = [
  "anyhow",
  "clap",
  "e2e-protocol",
+ "io-uring",
  "iommufd-ioctls",
  "libc",
  "nvme-spec",

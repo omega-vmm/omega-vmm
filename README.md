@@ -82,6 +82,7 @@ make test                  # the hierarchy, IOMMUs, devices, conformance; no VM
 make fuzz                  # what a guest or a linked device controls, with cargo-fuzz
 make prove                 # proofs of the bit-level PCI Express code, with Kani
 make e2e                   # CPU topology and NUMA, the VMM's virtio devices
+make bench BASE=omega-vmm  # how fast the virtio devices are, beside another build's
 make ubuntu-e2e            # Ubuntu's cloud image, checked by cloud-init
 sudo tools/vfio-bind.sh 0000:01:00.0
 make vfio-e2e DEVICE=0000:01:00.0  # a host GPU through NVIDIA's driver

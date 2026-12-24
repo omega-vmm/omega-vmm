@@ -2,6 +2,8 @@
 //! `e2e-guest` there, or cloud-init's checks in Ubuntu's cloud image, and
 //! exits with its status. Logs go to build/TEST/.
 
+mod bench;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
@@ -18,6 +20,8 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
+/// The multi-queue tap of tools/tap-pair.sh.
+const TAP: &str = "omega-mq0";
 const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 #[derive(Parser, Debug)]
@@ -52,6 +56,16 @@ enum Test {
     /// kernel and initrd, its root file system on virtio-blk, and
     /// cloud-init, from a seed disk, checking what it booted from.
     Ubuntu,
+    /// Not a test: how fast virtio-blk, virtio-net and virtio-vsock are,
+    /// the disk also behind each IOMMU, on the tap omega-mq0. The disk is
+    /// a file in TMPDIR, to be in memory.
+    Bench {
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Another omega-vmm to compare with.
+        #[arg(long, value_name = "PROGRAM")]
+        base: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -63,6 +77,7 @@ fn main() -> ExitCode {
         Test::Reboot => reboot(),
         Test::Stop => stop(),
         Test::Ubuntu => ubuntu(),
+        Test::Bench { runs, base } => bench::run(runs, base),
     };
     match status {
         Ok(status) => ExitCode::from(status),
@@ -145,7 +160,6 @@ fn topology() -> Result<u8> {
 }
 
 fn virtio() -> Result<u8> {
-    const TAP: &str = "omega-mq0";
     const SERIAL: &str = "vmm0";
     const SECTORS: u64 = 4096;
     let run = run("virtio")?;

@@ -3,6 +3,7 @@
 //! devices share, and what a check is made of, for checks of other devices.
 //! Each check prints `e2e_protocol` lines.
 
+pub mod bench;
 pub mod check;
 pub mod disk;
 pub mod mem;

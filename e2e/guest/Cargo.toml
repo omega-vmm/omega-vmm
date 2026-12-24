@@ -14,6 +14,7 @@ clap.workspace = true
 iommufd-ioctls.workspace = true
 libc.workspace = true
 e2e-protocol.workspace = true
+io-uring.workspace = true
 nvme-spec.workspace = true
 pci-host.workspace = true
 pci-spec.workspace = true

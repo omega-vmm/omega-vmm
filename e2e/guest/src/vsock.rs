@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::thread;
 
-const HOST_CID: u32 = 2;
+pub(crate) const HOST_CID: u32 = 2;
 
 pub fn run() -> Result<()> {
     let stream = connect(HOST_CID, ECHO).context("connecting to the host")?;
@@ -73,7 +73,7 @@ fn check(r: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn connect(cid: u32, port: u32) -> io::Result<File> {
+pub(crate) fn connect(cid: u32, port: u32) -> io::Result<File> {
     let fd = socket()?;
     let a = addr(cid, port);
     // SAFETY: connect reads the address, ADDR_LEN bytes.

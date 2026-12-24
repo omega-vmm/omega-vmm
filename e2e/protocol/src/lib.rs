@@ -104,6 +104,20 @@ pub mod echo {
     pub const GUEST: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 }
 
+/// `bench`: what a guest asks of the host by the first byte of a stream, to
+/// `PORT` by TCP or vsock.
+pub mod bench {
+    pub const PORT: u16 = 7008;
+    /// The host reads until the guest closes the stream.
+    pub const DISCARD: u8 = 0;
+    /// The host writes until the guest closes the stream.
+    pub const SEND: u8 = 1;
+    /// The host echoes.
+    pub const ECHO: u8 = 2;
+    /// How much each side reads or writes at once.
+    pub const CHUNK: usize = 128 << 10;
+}
+
 #[cfg(test)]
 mod tests {
     use super::Line;

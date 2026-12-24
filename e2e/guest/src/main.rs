@@ -6,7 +6,7 @@
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
 use e2e_guest::{
-    check, nvidia, nvme, power_button, reboot, topology, virtio_blk, virtio_net, vsock,
+    bench, check, nvidia, nvme, power_button, reboot, topology, virtio_blk, virtio_net, vsock,
 };
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
@@ -59,6 +59,12 @@ enum Test {
     Reboot,
     /// Step `power`, then the power button's key.
     PowerButton,
+    /// How fast the VMM's virtio devices are.
+    Bench {
+        /// The disk alone.
+        #[arg(long)]
+        disk: bool,
+    },
     /// The VMM's virtio-blk, virtio-net and virtio-vsock, then step
     /// `pairs`.
     Virtio {
@@ -76,6 +82,8 @@ fn main() -> ExitCode {
         Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Reboot => reboot::run(),
         Test::PowerButton => power_button::run(),
+        Test::Bench { disk: true } => bench::disk(),
+        Test::Bench { disk: false } => bench::run(),
         Test::Virtio { disk } => virtio(&disk),
     };
     match result {
