@@ -21,39 +21,59 @@ use anyhow::{Result, anyhow};
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use tiny_http::{Header, Response, Server};
+use tiny_http::{Header, Request, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
+
+/// Larger than any device's JSON.
+const BODY_MAX: u64 = 1 << 20;
 
 pub(crate) fn serve(path: &Path, device_manager: Arc<DeviceManager>, vm: Vm) -> Result<()> {
     pcie_link::remove_stale_socket(path)?;
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
     let json = Header::from_bytes("Content-Type", "application/json").unwrap();
+    // Each request on a thread of its own, for a client may never finish
+    // sending one; those that have arrived are handled one at a time.
+    let handling = Arc::new(Mutex::new((device_manager, vm)));
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
-            let mut body = String::new();
-            let (status, reply) = match request.as_reader().read_to_string(&mut body) {
-                Ok(_) => handle(
-                    &device_manager,
-                    &vm,
-                    request.method().as_str(),
-                    request.url(),
-                    &body,
-                ),
-                Err(e) => error(400, e),
+            let (handling, json) = (Arc::clone(&handling), json.clone());
+            let answer = move || {
+                let (status, reply) = match read_body(&mut request) {
+                    Ok(body) => {
+                        let vmm = handling.lock().unwrap();
+                        let (method, url) = (request.method().as_str(), request.url());
+                        handle(&vmm.0, &vmm.1, method, url, &body)
+                    }
+                    Err(refused) => refused,
+                };
+                let response = Response::from_string(reply.to_string())
+                    .with_status_code(status)
+                    .with_header(json);
+                if let Err(e) = request.respond(response) {
+                    warn!("API: {e}");
+                }
             };
-            let response = Response::from_string(reply.to_string())
-                .with_status_code(status)
-                .with_header(json.clone());
-            if let Err(e) = request.respond(response) {
+            if let Err(e) = thread::Builder::new().name("api".into()).spawn(answer) {
                 warn!("API: {e}");
             }
         }
     });
     Ok(())
+}
+
+fn read_body(request: &mut Request) -> Result<String, (u16, Value)> {
+    let mut body = String::new();
+    let mut reader = request.as_reader().take(BODY_MAX + 1);
+    (reader.read_to_string(&mut body)).map_err(|e| error(400, e))?;
+    if body.len() as u64 > BODY_MAX {
+        return Err(error(413, format!("a body of more than {BODY_MAX} bytes")));
+    }
+    Ok(body)
 }
 
 fn error(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
@@ -114,6 +134,9 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
     use vm_memory::GuestAddress;
     use vmm_api::config::{Iommu, RootPort, Size, State};
     use vmm_api::request;
@@ -201,6 +224,35 @@ mod tests {
         assert_eq!(status("GET", "/v1/ports/rp0/errors", ""), 405);
         assert_eq!(status("POST", "/v1/vm", ""), 405);
         assert_eq!(status("GET", "/v2/vm", ""), 404);
+    }
+
+    #[test]
+    fn a_client_that_stalls_holds_up_no_other() {
+        let (device_manager, vm) = setup();
+        let socket = std::env::temp_dir().join(format!("vmm-api-{}.sock", std::process::id()));
+        serve(&socket, device_manager, vm).unwrap();
+        let put = "PUT /v1/ports/rp0/device HTTP/1.1\r\nHost: vmm\r\n";
+        let mut stalled = UnixStream::connect(&socket).unwrap();
+        write!(stalled, "{put}Content-Length: 5000\r\n\r\n{{").unwrap();
+        let mut large = UnixStream::connect(&socket).unwrap();
+        let len = BODY_MAX + 1;
+        write!(
+            large,
+            "{put}Connection: close\r\nContent-Length: {len}\r\n\r\n"
+        )
+        .unwrap();
+        large.write_all(&vec![b' '; len as usize]).unwrap();
+        for client in [&large, &stalled] {
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        let mut status = [0; 12];
+        large.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 413");
+        let ports = request(&socket, "GET", "/v1/ports", None).unwrap();
+        assert_eq!(ports[0]["id"], "rp0");
+        std::fs::remove_file(&socket).unwrap();
     }
 
     #[test]
