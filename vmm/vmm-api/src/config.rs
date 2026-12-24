@@ -214,8 +214,9 @@ pub struct Disk {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
-    #[serde(default = "one")]
-    pub queues: NonZeroU8,
+    /// One per vCPU, up to 16, if not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queues: Option<NonZeroU8>,
     /// What the guest reads as its serial number, up to 20 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
@@ -821,10 +822,9 @@ fn vfio(s: &str) -> Result<Placed> {
     Ok(Placed::new(device, &mut o))
 }
 
-fn queues(options: &mut BTreeMap<&str, &str>) -> Result<NonZeroU8> {
-    options
-        .remove("queues")
-        .map_or(Ok(NonZeroU8::MIN), |n| n.parse().context("queues="))
+fn queues(options: &mut BTreeMap<&str, &str>) -> Result<Option<NonZeroU8>> {
+    let queues = options.remove("queues").map(str::parse);
+    queues.transpose().context("queues=")
 }
 
 fn net(s: &str) -> Result<Placed> {
@@ -832,7 +832,7 @@ fn net(s: &str) -> Result<Placed> {
     let device = Device::Net(Net {
         tap: required(&mut o, "tap")?,
         mac: o.remove("mac").map(str::parse).transpose()?,
-        queues: queues(&mut o)?,
+        queues: queues(&mut o)?.unwrap_or(NonZeroU8::MIN),
     });
     Ok(Placed::new(device, &mut o))
 }
@@ -1009,7 +1009,7 @@ mod tests {
         let disk = Device::Disk(Disk {
             path: "d.img".into(),
             readonly: true,
-            queues: NonZeroU8::MIN,
+            queues: None,
             serial: Some("0001".into()),
         });
         let rp = Device::RootPort(RootPort {

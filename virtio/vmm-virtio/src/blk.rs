@@ -120,7 +120,8 @@ struct Disk {
 }
 
 impl Blk {
-    pub fn new(config: &config::Disk) -> io::Result<Self> {
+    /// With `queues` request queues, whatever `config` says.
+    pub fn new(config: &config::Disk, queues: u8) -> io::Result<Self> {
         let path = &config.path;
         let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let mut file = OpenOptions::new()
@@ -130,11 +131,16 @@ impl Blk {
             .map_err(failed)?;
         // A block device's metadata has no length.
         let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
-        Self::with(config, file, len)
+        Self::with(config, queues, file, len)
     }
 
     /// On `file`, of `len` bytes.
-    pub(super) fn with(config: &config::Disk, file: File, len: u64) -> io::Result<Self> {
+    pub(super) fn with(
+        config: &config::Disk,
+        queues: u8,
+        file: File,
+        len: u64,
+    ) -> io::Result<Self> {
         let mut serial = [0; VIRTIO_BLK_ID_BYTES as usize];
         let id = config.serial.as_deref().unwrap_or_default().as_bytes();
         let n = id.len().min(serial.len());
@@ -145,14 +151,14 @@ impl Blk {
             readonly: config.readonly,
             serial,
         };
-        let rings: Vec<_> = (0..config.queues.get())
+        let rings: Vec<_> = (0..queues)
             .map(|_| Ring::new().map(Mutex::new).map(Arc::new))
             .collect::<io::Result<_>>()?;
         Ok(Self {
             disk,
             counts: rings.iter().map(|_| Arc::default()).collect(),
             rings,
-            queue_max_sizes: vec![QUEUE_SIZE; usize::from(config.queues.get())],
+            queue_max_sizes: vec![QUEUE_SIZE; queues.into()],
             config: config.clone(),
         })
     }

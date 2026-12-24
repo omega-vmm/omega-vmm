@@ -99,10 +99,10 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
             let disk = config::Disk {
                 path: FILES.join("disk"),
                 readonly: false,
-                queues: 1.try_into().unwrap(),
+                queues: None,
                 serial: None,
             };
-            Box::new(Blk::new(&disk).unwrap())
+            Box::new(Blk::new(&disk, 1).unwrap())
         }
         Device::Console => Box::new(Console::new(Box::new(io::sink()), false).unwrap().0),
         Device::Iommu => Box::new(Iommu::new(Arc::clone(endpoints))),

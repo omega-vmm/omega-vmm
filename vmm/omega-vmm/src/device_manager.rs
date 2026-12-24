@@ -3,6 +3,7 @@ use crate::layout::{ECAM, MSI, PCI_CONFIG_IO};
 use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroU8;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -24,6 +25,10 @@ use vmm_seccomp::Seccomp;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 use vmm_vtd::RemappingUnit;
+
+/// The most queues a disk has unless more are asked for: each has a thread
+/// and descriptors of its own.
+const DISK_QUEUES: u8 = 16;
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
@@ -80,6 +85,8 @@ pub(crate) struct DeviceManager {
     seccomp: Seccomp,
     /// A device may map guest RAM.
     shared: bool,
+    /// Of a disk whose configuration does not say.
+    disk_queues: u8,
 }
 
 impl DeviceManager {
@@ -91,6 +98,7 @@ impl DeviceManager {
         io_events: IoEvents,
         seccomp: Seccomp,
         shared: bool,
+        cpus: u8,
     ) -> Arc<Self> {
         let (events, rx) = mpsc::channel();
         Arc::new_cyclic(|dm: &Weak<Self>| {
@@ -118,6 +126,7 @@ impl DeviceManager {
                 events,
                 seccomp,
                 shared,
+                disk_queues: cpus.min(DISK_QUEUES),
             }
         })
     }
@@ -419,7 +428,10 @@ impl DeviceManager {
                 ))
             }
             Device::Net(n) => self.virtio(Box::new(Net::new(n)?), on_bus0)?,
-            Device::Disk(d) => self.virtio(Box::new(Blk::new(d)?), on_bus0)?,
+            Device::Disk(d) => {
+                let blk = Blk::new(d, d.queues.map_or(self.disk_queues, NonZeroU8::get))?;
+                self.virtio(Box::new(blk), on_bus0)?
+            }
             Device::Vsock(v) => self.virtio(Box::new(Vsock::new(v)?), on_bus0)?,
         })
     }

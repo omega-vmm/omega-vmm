@@ -78,8 +78,14 @@ pub fn run(
     // omega-remote may plug in a device that maps it.
     let shared = api_socket.is_some() || config.pci.iter().any(Device::maps_memory);
     let mut vm = vm::Vm::new(config.memory.0, shared)?;
-    let device_manager =
-        DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp, shared);
+    let device_manager = DeviceManager::new(
+        vm.irq(),
+        vm.mem.clone(),
+        vm.io_events(),
+        seccomp,
+        shared,
+        topology.count(),
+    );
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
     let mut uart = None;
@@ -119,14 +125,7 @@ pub fn run(
 
     let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit.0.clone())));
     io.register_pio_resources(shutdown, &[pio(&ACPI_SHUTDOWN)])?;
-    let pio_device: Arc<dyn DevicePio + Send + Sync> = Arc::<DeviceManager>::clone(&device_manager);
-    io.register_pio_resources(pio_device, &[pio(&PCI_CONFIG_IO)])?;
-    let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
-        Arc::<DeviceManager>::clone(&device_manager);
-    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(&vm.mmio64)])?;
-    if let Some(unit) = device_manager.remapping_unit() {
-        io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
-    }
+    register_pci(&mut io, &device_manager, &vm.mmio64)?;
 
     let io = Arc::new(io);
     let boot = || {
@@ -167,6 +166,23 @@ pub fn run(
         drop(std::fs::remove_file(path));
     }
     Ok(exit_status(stopped?))
+}
+
+/// Has `io` reach the PCI Express hierarchy and its VT-d remapping unit.
+fn register_pci(
+    io: &mut IoManager,
+    device_manager: &Arc<DeviceManager>,
+    mmio64: &Range<u64>,
+) -> Result<()> {
+    let pio_device: Arc<dyn DevicePio + Send + Sync> = Arc::<DeviceManager>::clone(device_manager);
+    io.register_pio_resources(pio_device, &[pio(&PCI_CONFIG_IO)])?;
+    let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
+        Arc::<DeviceManager>::clone(device_manager);
+    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(mmio64)])?;
+    if let Some(unit) = device_manager.remapping_unit() {
+        io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
+    }
+    Ok(())
 }
 
 fn exit_status(exit: vm::Exit) -> u8 {

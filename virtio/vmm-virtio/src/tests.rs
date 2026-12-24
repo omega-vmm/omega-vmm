@@ -226,10 +226,10 @@ fn disk(readonly: bool, queues: u8) -> Bench {
     let config = config::Disk {
         path: path.clone(),
         readonly,
-        queues: queues.try_into().unwrap(),
+        queues: None,
         serial: Some(SERIAL.into()),
     };
-    let blk = Blk::new(&config).unwrap();
+    let blk = Blk::new(&config, queues).unwrap();
     std::fs::remove_file(&path).unwrap();
     Bench::new(Box::new(blk))
 }
@@ -439,13 +439,13 @@ mod blk_device {
         let config = config::Disk {
             path: "pipe".into(),
             readonly: true,
-            queues: 1.try_into().unwrap(),
+            queues: None,
             serial: None,
         };
         // A read waits for the test to write.
         let (file, disk) = std::io::pipe().unwrap();
         let file = File::from(OwnedFd::from(file));
-        let blk = Blk::with(&config, file, SECTOR as u64).unwrap();
+        let blk = Blk::with(&config, 1, file, SECTOR as u64).unwrap();
         let mut bench = Bench::new(Box::new(blk));
         bench.settles = false;
         let mut d = Driver::ready(bench, REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX));
