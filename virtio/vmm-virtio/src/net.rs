@@ -309,10 +309,10 @@ struct TapQueue {
 
 impl Pair {
     /// Not at all while the queue is detached, when it reports nothing but
-    /// errors.
+    /// errors; nor for frames a broken ring cannot take.
     fn watch_tap(&self, poll: &Poll) {
         let mut events = EventSet::empty();
-        if self.tap.used && !self.tap.starved {
+        if self.tap.used && !self.tap.starved && !self.rx.broken() {
             events |= EventSet::IN;
         }
         if self.tap.used && self.tap.blocked {
@@ -383,6 +383,7 @@ impl Pair {
         let mut starved = false;
         if self.fill(&mut starved).is_err() {
             self.rx.fail();
+            self.watch_tap(poll);
         }
         if starved != self.tap.starved {
             self.tap.starved = starved;
@@ -502,7 +503,8 @@ impl Handler for Pair {
     }
 
     fn idle(&self) -> bool {
-        let rx_waits = !self.tap.used || self.tap.starved || !readable(&*self.tap.file);
+        let rx_waits =
+            !self.tap.used || self.tap.starved || self.rx.broken() || !readable(&*self.tap.file);
         (self.tap.blocked || !self.tx.kicked()) && rx_waits && !readable(&*self.changed)
     }
 }
