@@ -111,9 +111,9 @@ struct Requests {
 }
 
 impl Requests {
-    fn serve(&mut self) {
+    fn serve(&mut self) -> bool {
         let endpoints = &self.endpoints;
-        self.vq.drain(|vq, chain| {
+        let served = self.vq.serve(usize::MAX, |vq, chain| {
             let mut req = vec![0; chain.readable_len().min(PROBE_LEN as u64) as usize];
             vq.read(&chain, 0, &mut req)?;
             let reply = endpoints.request(&req, chain.writable_len() as usize);
@@ -123,17 +123,27 @@ impl Requests {
             };
             vq.add_used(chain.head, n as u32)
         });
+        self.vq.guard(Virtqueue::signal);
+        served
     }
 }
 
 impl Handler for Requests {
     fn start(&mut self, poll: &Poll) {
         poll.watch(&*self.vq.kick, 0, EventSet::IN);
-        self.serve();
     }
 
     fn event(&mut self, _token: u64, _events: EventSet, _poll: &Poll) {
-        self.serve();
+        drop(self.vq.kick.read());
+    }
+
+    /// The driver waits for each answer without sleeping.
+    fn work(&mut self, _poll: &Poll) -> bool {
+        self.serve()
+    }
+
+    fn rest(&mut self) -> bool {
+        self.vq.rest()
     }
 
     fn idle(&self) -> bool {

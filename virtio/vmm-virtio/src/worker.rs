@@ -1,8 +1,10 @@
 use log::warn;
+use std::hint;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -12,6 +14,16 @@ pub(crate) trait Handler: Send + 'static {
     /// Watches its descriptors and does the work already waiting.
     fn start(&mut self, poll: &Poll);
     fn event(&mut self, token: u64, events: EventSet, poll: &Poll);
+    /// Does work that waits in guest memory, where no descriptor need tell
+    /// of it; whether there was any.
+    fn work(&mut self, _poll: &Poll) -> bool {
+        false
+    }
+    /// Asks to be told of such work, as the worker is to sleep; false if
+    /// some is waiting.
+    fn rest(&mut self) -> bool {
+        true
+    }
     /// Nothing to do until something outside changes.
     fn idle(&self) -> bool;
 }
@@ -130,7 +142,7 @@ impl Worker {
     fn settle(&self) {
         let (tx, rx) = mpsc::channel();
         if self.ctl.send(Ctl::Settle(tx)).is_ok() && self.wake.write(1).is_ok() {
-            rx.recv_timeout(std::time::Duration::from_secs(10))
+            rx.recv_timeout(Duration::from_secs(10))
                 .expect("the worker settles");
         }
     }
@@ -146,16 +158,74 @@ impl Drop for Worker {
     }
 }
 
+/// How long a worker looks for work before it sleeps. A wake-up costs more
+/// than most waits for a busy driver, so the worker looks for longer after
+/// sleeps that were short, and not at all after a long one.
+#[derive(Debug)]
+struct Polling {
+    limit: Duration,
+    /// When there last was work.
+    busy: Instant,
+}
+
+impl Polling {
+    const MIN: Duration = Duration::from_micros(4);
+    const MAX: Duration = Duration::from_micros(32);
+    /// Looks at guest memory for each at the descriptors.
+    const LOOKS: u32 = 16;
+
+    /// Whether to look on.
+    fn again(&mut self, handler: &mut impl Handler, poll: &Poll) -> bool {
+        let mut busy = false;
+        for _ in 0..Self::LOOKS {
+            if handler.work(poll) {
+                busy = true;
+            } else {
+                hint::spin_loop();
+            }
+        }
+        if busy {
+            self.busy = Instant::now();
+        }
+        busy || self.busy.elapsed() < self.limit || !handler.rest()
+    }
+
+    fn woke(&mut self, slept: Duration) {
+        if slept > Self::MAX {
+            self.limit = Duration::ZERO;
+        } else if slept > self.limit {
+            self.limit = (self.limit * 2).clamp(Self::MIN, Self::MAX);
+        }
+        self.busy = Instant::now();
+    }
+}
+
 fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<Ctl>) {
     handler.start(poll);
     let mut events = [EpollEvent::default(); 64];
-    let mut settled = Vec::new();
+    let mut settled: Vec<Sender<()>> = Vec::new();
+    let mut polling = Polling {
+        limit: Duration::ZERO,
+        busy: Instant::now(),
+    };
     loop {
-        let n = match poll.0.wait(-1, &mut events) {
+        let again = polling.again(handler, poll);
+        if !again && !settled.is_empty() && handler.idle() {
+            for done in std::mem::take(&mut settled) {
+                _ = done.send(());
+            }
+        }
+        let asleep = Instant::now();
+        let n = match poll.0.wait(if again { 0 } else { -1 }, &mut events) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return warn!("epoll: {e}"),
         };
+        if !again {
+            polling.woke(asleep.elapsed());
+        } else if n > 0 {
+            polling.busy = asleep;
+        }
         for e in &events[..n] {
             if e.data() != WAKE {
                 handler.event(e.data(), e.event_set(), poll);
@@ -168,11 +238,6 @@ fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<C
                     Ctl::Stop => return,
                     Ctl::Settle(done) => settled.push(done),
                 }
-            }
-        }
-        if !settled.is_empty() && handler.idle() {
-            for done in std::mem::take(&mut settled) {
-                _ = done.send(());
             }
         }
     }

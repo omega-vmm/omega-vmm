@@ -412,41 +412,45 @@ impl Pair {
         Ok(())
     }
 
-    fn transmit(&mut self, poll: &Poll) {
+    /// Sends the frames available; whether there were any.
+    fn transmit(&mut self, poll: &Poll) -> bool {
         let tap = &self.tap.file;
         let iovecs = &mut self.iovecs;
+        let mut sent = 0;
         let mut blocked = false;
         self.tx.guard(|vq| {
-            loop {
-                vq.notifications(false)?;
-                while let Some(chain) = vq.pop()? {
-                    iovecs.clear();
-                    let frame = pieces(chain.readable(), 0, u64::MAX);
-                    let sent = match vq.iovecs(frame, Permissions::Read, iovecs) {
-                        Ok(()) => iovecs.writev(tap.as_fd()),
-                        Err(Broken) => Ok(0),
-                    };
-                    iovecs.clear();
-                    self.counts.send(&sent);
-                    if let Err(e) = sent {
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            vq.unpop();
-                            blocked = true;
-                            return vq.signal();
-                        }
-                        debug!("frame dropped: {e}");
+            while sent < BUDGET
+                && let Some(chain) = vq.pop()?
+            {
+                if sent == 0 {
+                    vq.notifications(false)?;
+                }
+                iovecs.clear();
+                let frame = pieces(chain.readable(), 0, u64::MAX);
+                let written = match vq.iovecs(frame, Permissions::Read, iovecs) {
+                    Ok(()) => iovecs.writev(tap.as_fd()),
+                    Err(Broken) => Ok(0),
+                };
+                iovecs.clear();
+                self.counts.send(&written);
+                if let Err(e) = written {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        vq.unpop();
+                        blocked = true;
+                        break;
                     }
-                    vq.add_used(chain.head, 0)?;
+                    debug!("frame dropped: {e}");
                 }
-                if !vq.notifications(true)? {
-                    return vq.signal();
-                }
+                vq.add_used(chain.head, 0)?;
+                sent += 1;
             }
+            vq.signal()
         });
         if blocked != self.tap.blocked {
             self.tap.blocked = blocked;
             self.watch_tap(poll);
         }
+        sent > 0
     }
 }
 
@@ -456,7 +460,6 @@ impl Handler for Pair {
         poll.watch(&*self.tx.kick, TX, EventSet::IN);
         poll.watch(&*self.changed, PAIRS, EventSet::IN);
         self.watch_tap(poll);
-        self.transmit(poll);
         self.receive(poll);
     }
 
@@ -466,10 +469,7 @@ impl Handler for Pair {
                 drop(self.rx.kick.read());
                 self.receive(poll);
             }
-            TX => {
-                drop(self.tx.kick.read());
-                self.transmit(poll);
-            }
+            TX => drop(self.tx.kick.read()),
             PAIRS => {
                 drop(self.changed.read());
                 self.tap.used = self.index < self.pairs.load(Ordering::Acquire);
@@ -491,6 +491,14 @@ impl Handler for Pair {
                 }
             }
         }
+    }
+
+    fn work(&mut self, poll: &Poll) -> bool {
+        !self.tap.blocked && self.transmit(poll)
+    }
+
+    fn rest(&mut self) -> bool {
+        self.tap.blocked || self.tx.rest()
     }
 
     fn idle(&self) -> bool {

@@ -715,35 +715,25 @@ impl Queues {
         });
     }
 
-    /// Packets from the guest, and then for it, until either side has no
-    /// more or the guest gives no buffers for the control packets it is owed.
-    fn transmit(&mut self, poll: &Poll) {
-        drop(self.tx.kick.read());
-        loop {
-            let host = &mut self.host;
-            let mut held = false;
-            self.tx.guard(|vq| {
-                loop {
-                    vq.notifications(false)?;
-                    while let Some(chain) = vq.pop()? {
-                        if host.control.len() >= CONTROL_MAX {
-                            vq.unpop();
-                            held = true;
-                            return vq.signal();
-                        }
-                        host.packet(vq, &chain, poll)?;
-                        vq.add_used(chain.head, 0)?;
-                    }
-                    if !vq.notifications(true)? {
-                        return vq.signal();
-                    }
-                }
-            });
-            self.receive(poll);
-            if !held || self.host.control.len() >= CONTROL_MAX {
-                return;
-            }
+    /// Packets from the guest, and then for it; whether there were any from
+    /// it. None while the guest gives no buffers for the control packets it
+    /// is owed.
+    fn transmit(&mut self, poll: &Poll) -> bool {
+        let host = &mut self.host;
+        let mut any = false;
+        while host.control.len() < CONTROL_MAX
+            && self.tx.serve(1, |vq, chain| {
+                host.packet(vq, &chain, poll)?;
+                vq.add_used(chain.head, 0)
+            })
+        {
+            any = true;
         }
+        if any {
+            self.tx.guard(Virtqueue::signal);
+            self.receive(poll);
+        }
+        any
     }
 }
 
@@ -753,16 +743,15 @@ impl Handler for Queues {
         poll.watch(&*self.tx.kick, TX, EventSet::IN);
         poll.watch(&*self.host.listener, LISTENER, EventSet::IN);
         self.host.accept(poll);
-        self.transmit(poll);
     }
 
     fn event(&mut self, token: u64, events: EventSet, poll: &Poll) {
         match token {
             RX => {
                 drop(self.rx.kick.read());
-                self.transmit(poll);
+                self.receive(poll);
             }
-            TX => self.transmit(poll),
+            TX => drop(self.tx.kick.read()),
             LISTENER => self.host.accept(poll),
             _ => {
                 let command = self
@@ -783,6 +772,14 @@ impl Handler for Queues {
                 self.receive(poll);
             }
         }
+    }
+
+    fn work(&mut self, poll: &Poll) -> bool {
+        self.transmit(poll)
+    }
+
+    fn rest(&mut self) -> bool {
+        self.host.control.len() >= CONTROL_MAX || self.tx.rest()
     }
 
     fn idle(&self) -> bool {

@@ -15,6 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
     VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
@@ -31,6 +32,9 @@ pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
 const SECTOR: u64 = 512;
 const HEADER: u64 = 16;
+/// Requests started before those done complete, so that the driver has some to
+/// go on with.
+const BATCH: usize = 8;
 const KICK: u64 = 0;
 const DONE: u64 = 1;
 
@@ -164,6 +168,7 @@ impl VirtioDevice for Blk {
                 ring: Arc::clone(ring),
                 slots: Vec::new(),
                 free: Vec::new(),
+                moderation: Moderation::new(),
             };
             workers.spawn(Thread::Blk, name, requests)?;
         }
@@ -203,10 +208,75 @@ struct Requests {
     ring: Arc<Mutex<Ring>>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
+    moderation: Moderation,
+}
+
+/// When to interrupt the driver. One that keeps many requests going is still
+/// adding some as the first complete, on the CPU an interrupt would take: it
+/// gets one interrupt for many, once it stops adding. One that adds as many
+/// each time and then waits, such as one request, is not kept waiting.
+#[derive(Debug)]
+struct Moderation {
+    /// Requests completed since the last interrupt, and since when.
+    held: usize,
+    since: Instant,
+    /// When the driver last added a request.
+    added: Instant,
+    /// How many the last interrupt was for, and how many in a row before it
+    /// were for as many.
+    size: usize,
+    alike: u32,
+}
+
+impl Moderation {
+    const QUIET: Duration = Duration::from_micros(3);
+    const MAX: Duration = Duration::from_micros(20);
+    /// Interrupts alike after which the next are expected to be, and after
+    /// which to see again whether the driver would add more.
+    const STEADY: u32 = 4;
+    const RENEW: u32 = 256;
+
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            held: 0,
+            since: now,
+            added: now,
+            size: 0,
+            alike: 0,
+        }
+    }
+
+    const fn complete(&mut self, n: usize, now: Instant) {
+        if self.held == 0 {
+            self.since = now;
+        }
+        self.held += n;
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.held > 0
+            && (self.alike >= Self::STEADY && self.held >= self.size
+                || now - self.added >= Self::QUIET
+                || now - self.since >= Self::MAX)
+    }
+
+    const fn interrupted(&mut self) {
+        if self.held == self.size && self.alike < Self::RENEW {
+            self.alike += 1;
+        } else {
+            self.alike = 0;
+        }
+        self.size = self.held;
+        self.held = 0;
+    }
 }
 
 impl Requests {
-    fn submit(&mut self) {
+    /// Starts requests; how many there were, and how many are done already,
+    /// having nothing for the ring to do.
+    fn submit(&mut self) -> (usize, usize) {
+        let (mut started, mut done) = (0, 0);
         let Self {
             vq,
             disk,
@@ -214,10 +284,13 @@ impl Requests {
             ring,
             slots,
             free,
+            ..
         } = self;
         let ring = &mut ring.lock().unwrap().0;
-        vq.drain(|vq, chain| {
+        let any = vq.serve(BATCH, |vq, chain| {
+            started += 1;
             let Some(slot) = disk.start(vq, &chain)? else {
+                done += 1;
                 return Ok(());
             };
             let at = free.pop().unwrap_or(slots.len());
@@ -248,18 +321,22 @@ impl Requests {
             }
             Ok(())
         });
-        if let Err(e) = ring.submit() {
+        if any && let Err(e) = ring.submit() {
             warn!("io_uring: {e}");
         }
+        (started, done)
     }
 
-    fn complete(&mut self) {
+    /// Completes the requests the ring has done; how many.
+    fn complete(&mut self) -> usize {
+        let mut done = 0;
         for cqe in self.ring.lock().unwrap().0.completion() {
             let at = cqe.user_data() as usize;
             let Some(slot) = self.slots.get_mut(at).and_then(Option::take) else {
                 continue;
             };
             self.free.push(at);
+            done += 1;
             let (status, used) = if usize::try_from(cqe.result()) == Ok(slot.len) {
                 (VIRTIO_BLK_S_OK, slot.used)
             } else {
@@ -268,6 +345,11 @@ impl Requests {
             self.vq
                 .guard(|vq| finish(vq, slot.head, slot.status, status, used));
         }
+        done
+    }
+
+    fn signal(&mut self) {
+        self.moderation.interrupted();
         self.vq.guard(Virtqueue::signal);
     }
 }
@@ -387,26 +469,89 @@ impl Handler for Requests {
     fn start(&mut self, poll: &Poll) {
         poll.watch(&*self.vq.kick, KICK, EventSet::IN);
         poll.watch(&self.ring.lock().unwrap().0, DONE, EventSet::IN);
-        self.submit();
-        self.complete();
     }
 
     fn event(&mut self, token: u64, _events: EventSet, _poll: &Poll) {
         if token == KICK {
-            self.submit();
+            drop(self.vq.kick.read());
         }
+    }
+
+    fn work(&mut self, _poll: &Poll) -> bool {
+        let (started, done) = self.submit();
         // The page cache has completed some already.
-        self.complete();
+        let done = done + self.complete();
+        if started == 0 && done == 0 && self.moderation.held == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if started > 0 {
+            self.moderation.added = now;
+        }
+        self.moderation.complete(done, now);
+        if self.moderation.due(now) {
+            self.signal();
+        }
+        started + done > 0
+    }
+
+    fn rest(&mut self) -> bool {
+        if self.moderation.held > 0 {
+            self.signal();
+        }
+        self.vq.rest()
     }
 
     fn idle(&self) -> bool {
-        self.slots.iter().all(Option::is_none) && !self.vq.kicked()
+        self.moderation.held == 0 && self.slots.iter().all(Option::is_none) && !self.vq.kicked()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const fn us(n: u64) -> Duration {
+        Duration::from_micros(n)
+    }
+
+    /// One request at a time is seldom kept waiting.
+    #[test]
+    fn a_lone_request_interrupts_at_once() {
+        let mut m = Moderation::new();
+        let mut now = Instant::now();
+        let mut held = 0;
+        for _ in 0..1000 {
+            now += us(10);
+            m.added = now;
+            m.complete(1, now);
+            if !m.due(now) {
+                held += 1;
+                assert!(m.due(now + Moderation::QUIET));
+            }
+            m.interrupted();
+        }
+        assert!(held < 30, "{held}");
+    }
+
+    #[test]
+    fn a_driver_that_keeps_adding_gets_one_interrupt_for_many() {
+        let mut m = Moderation::new();
+        let mut now = Instant::now();
+        let mut interrupts = 0;
+        for _ in 0..1000 {
+            now += us(1);
+            m.added = now;
+            m.complete(1, now);
+            if m.due(now) {
+                m.interrupted();
+                interrupts += 1;
+            }
+        }
+        assert!(interrupts < 100, "{interrupts}");
+        m.complete(1, now);
+        assert!(m.due(now + Moderation::QUIET), "once it stops");
+    }
 
     #[test]
     fn a_ring_only_reads_writes_and_flushes() {

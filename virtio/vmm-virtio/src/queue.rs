@@ -226,6 +226,40 @@ impl Virtqueue {
             .map_err(|_| Broken)
     }
 
+    /// Runs `work` on up to `max` available chains, asking the driver not to
+    /// notify of more until `rest`; whether there were any.
+    pub(crate) fn serve(
+        &mut self,
+        max: usize,
+        mut work: impl FnMut(&mut Self, DescriptorChain) -> Result<(), Broken>,
+    ) -> bool {
+        let mut any = false;
+        self.guard(|vq| {
+            for _ in 0..max {
+                let Some(chain) = vq.pop()? else {
+                    break;
+                };
+                if !any {
+                    any = true;
+                    vq.notifications(false)?;
+                }
+                work(vq, chain)?;
+            }
+            Ok(())
+        });
+        any
+    }
+
+    /// Asks the driver to notify of new chains; false if some are available.
+    pub(crate) fn rest(&mut self) -> bool {
+        let mut available = false;
+        self.guard(|vq| {
+            available = vq.notifications(true)?;
+            Ok(())
+        });
+        !available
+    }
+
     /// Whether the driver has notified since the queue was last drained.
     pub(crate) fn kicked(&self) -> bool {
         !self.broken && readable(&*self.kick)
