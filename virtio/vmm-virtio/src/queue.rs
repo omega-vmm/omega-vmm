@@ -101,11 +101,13 @@ impl Virtqueue {
     }
 
     /// The next available chain, which must hold a readable descriptor
-    /// after no writable one and end where its last descriptor says.
+    /// after no writable one and end where its last descriptor says; the
+    /// device has no more than the queue's size at once.
     pub(crate) fn pop(&mut self) -> Result<Option<DescriptorChain>, Broken> {
         if !self.queue.ready() {
             return Ok(None);
         }
+        let in_flight = (self.queue.next_avail()).wrapping_sub(self.queue.next_used());
         let mut iter = self.queue.iter(&self.mem).map_err(|_| Broken)?;
         let Some(chain) = iter.next() else {
             return Ok(None);
@@ -114,7 +116,9 @@ impl Virtqueue {
         let descs: Vec<Descriptor> = chain.collect();
         let complete = descs.last().is_some_and(|d| !d.has_next());
         let ordered = descs.is_sorted_by_key(Descriptor::is_write_only);
-        if complete && ordered {
+        let addressable =
+            (descs.iter()).all(|d| d.addr().checked_add(u64::from(d.len())).is_some());
+        if complete && ordered && addressable && in_flight < self.queue.size() {
             Ok(Some(DescriptorChain { head, descs }))
         } else {
             Err(Broken)

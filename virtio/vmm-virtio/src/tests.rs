@@ -12,16 +12,18 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 use tap::VNET_HDR_LEN;
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO};
+use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
     VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
-    VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_OK,
+    VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_MRG_RXBUF,
+    VIRTIO_NET_OK,
 };
 use virtio_host::driver::blk::SECTOR;
-use virtio_host::driver::net::{RX_BUF, TXQ};
+use virtio_host::driver::net::{RX_BUF, RXQ, TXQ};
 use virtio_host::suite::{blk, net};
-use virtio_host::{Driver, Virtio};
+use virtio_host::{Buf, Driver, Virtio};
 use virtio_spec::features::bit;
 use virtio_spec::iommu::{T_UNMAP, UNMAP_LEN};
 use virtio_spec::platform::REQUIRED;
@@ -249,6 +251,28 @@ mod console {
     };
 
     virtio_host::virtio_conformance!(VIRTIO);
+
+    /// Whether a transmitted chain of `bufs` breaks the ring.
+    fn breaks_the_ring(bufs: &[Buf]) -> bool {
+        let mut d = Driver::ready(console_bench(), REQUIRED);
+        d.add(VIRTIO.nop_queue, bufs);
+        d.kick(VIRTIO.nop_queue);
+        d.status() & VIRTIO_CONFIG_S_NEEDS_RESET != 0
+    }
+
+    #[test]
+    fn buffers_outside_memory_break_the_ring() {
+        let buf = |addr, len| Buf {
+            addr,
+            len,
+            write: false,
+        };
+        assert!(breaks_the_ring(&[buf(HOST, !0)]), "4 GiB");
+        assert!(
+            breaks_the_ring(&[buf(!IOVA + HOST, 2)]),
+            "past the last address"
+        );
+    }
 }
 
 mod net_device {
@@ -266,6 +290,22 @@ mod net_device {
 
     virtio_host::virtio_conformance!(VIRTIO);
     virtio_host::virtio_net_tests!(net_bench);
+
+    /// The device holds the chains it has not used, which are never more
+    /// than the queue's size.
+    #[test]
+    fn more_chains_than_the_queue_holds_break_the_ring() {
+        let mut d = Driver::ready(net_bench(), REQUIRED | bit(VIRTIO_NET_F_MRG_RXBUF));
+        let size = d.vqs[usize::from(RXQ)].size;
+        let buf = d.buffer(1, true);
+        let mut add = || {
+            d.add(RXQ, &[buf]);
+            d.kick(RXQ);
+            d.status() & VIRTIO_CONFIG_S_NEEDS_RESET != 0
+        };
+        assert!((0..size).all(|_| !add()));
+        assert!(add());
+    }
 }
 
 mod two_pair_net_device {
@@ -306,7 +346,7 @@ mod iommu_device {
     use super::*;
 
     /// An unmap of a domain that does not exist.
-    fn nop(d: &mut Driver<Bench>) -> (Vec<virtio_host::Buf>, u32) {
+    fn nop(d: &mut Driver<Bench>) -> (Vec<Buf>, u32) {
         let mut unmap = vec![0; UNMAP_LEN];
         unmap[0] = T_UNMAP;
         (vec![d.data(&unmap, 0), d.buffer(4, true)], 4)
@@ -439,7 +479,6 @@ mod vsock_device {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
-    use virtio_host::Buf;
     use virtio_spec::vsock::{
         HOST_CID, Header, OP_CREDIT_UPDATE, OP_REQUEST, OP_RESPONSE, OP_RST, OP_RW, OP_SHUTDOWN,
         RX, SHUTDOWN_F_RECEIVE, SHUTDOWN_F_SEND, TX, TYPE_STREAM,

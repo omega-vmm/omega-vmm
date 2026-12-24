@@ -15,6 +15,8 @@ const QUEUE_SIZES: [u16; 2] = [256; 2];
 const RX: u64 = 0;
 const TX: u64 = 1;
 const INPUT: u64 = 2;
+/// The most bytes moved at once, however long the chain.
+const CHUNK: u64 = 4096;
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -98,7 +100,7 @@ impl Port {
         let mut starved = false;
         self.rx.guard(|vq| {
             while let Some(chain) = vq.pop()? {
-                let mut buf = vec![0; chain.writable_len() as usize];
+                let mut buf = vec![0; chain.writable_len().min(CHUNK) as usize];
                 let n = match (&*input).read(&mut buf) {
                     Ok(0) => 0,
                     Ok(n) => n,
@@ -132,10 +134,13 @@ impl Port {
     fn transmit(&mut self) {
         let out = &self.out;
         self.tx.drain(|vq, chain| {
-            let mut buf = vec![0; chain.readable_len() as usize];
-            vq.read(&chain, 0, &mut buf)?;
             let mut out = out.lock().unwrap();
-            drop(out.write_all(&buf));
+            let len = chain.readable_len();
+            let mut buf = vec![0; len.min(CHUNK) as usize];
+            for at in (0..len).step_by(CHUNK as usize) {
+                let n = vq.read(&chain, at, &mut buf)?;
+                drop(out.write_all(&buf[..n]));
+            }
             drop(out.flush());
             vq.add_used(chain.head, 0)
         });
