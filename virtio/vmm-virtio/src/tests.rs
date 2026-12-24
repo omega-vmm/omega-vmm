@@ -890,6 +890,38 @@ mod vsock_device {
         assert_eq!((h.op, data.as_slice()), (OP_RW, &b"efgh"[..]));
     }
 
+    /// One read may fill many buffers, and leave the last short and others
+    /// unused, which later data then fills.
+    #[test]
+    fn a_stream_goes_on_in_the_buffers_there_are() {
+        const CREDIT: usize = 30_001;
+        let mut g = Guest::new(CREDIT as u32);
+        let mut host = g.connect(1234);
+        let posted: Vec<_> = (0..32)
+            .map(|_| {
+                let buf = g.d.buffer(4096, true);
+                (g.d.add(RX, &[buf]).into(), buf)
+            })
+            .collect();
+        g.posted.extend(posted);
+        let sent: Vec<u8> = (0..100_000_u32).map(|i| (i % 251) as u8).collect();
+        host.write_all(&sent).unwrap();
+        let mut got = Vec::new();
+        while got.len() < sent.len() {
+            let (h, data) = g.recv();
+            assert_eq!(h.op, OP_RW);
+            got.extend(data);
+            let granted = g.fwd_cnt as usize + CREDIT;
+            assert!(got.len() <= granted);
+            if got.len() == granted {
+                assert!(g.try_recv(Duration::from_millis(50)).is_none());
+                g.fwd_cnt = got.len() as u32;
+                g.send(1234, OP_CREDIT_UPDATE, 0, &[]);
+            }
+        }
+        assert_eq!(got, sent);
+    }
+
     #[test]
     fn the_device_grants_credit_as_the_host_program_reads() {
         let mut g = Guest::new(1 << 16);

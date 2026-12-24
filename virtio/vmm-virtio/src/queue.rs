@@ -25,7 +25,7 @@ const DESCRIPTOR: u64 = size_of::<Descriptor>() as u64;
 pub(crate) struct Broken;
 
 /// A descriptor chain the driver made available.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DescriptorChain {
     pub(crate) head: u16,
     /// Readable descriptors, then writable ones.

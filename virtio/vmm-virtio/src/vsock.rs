@@ -8,6 +8,7 @@ use super::{pieces, read, readable};
 use log::{debug, warn};
 use pcie_link::remove_stale_socket;
 use socket2::{Domain, SockAddr, Socket, Type};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
@@ -40,6 +41,10 @@ const CONNECTIONS_MAX: usize = 512;
 /// The control packets that may wait for receive buffers before the device
 /// takes no more from the guest, each of whose packets may call for one.
 const CONTROL_MAX: usize = 256;
+/// The most receive buffers one read of a stream fills: Linux's are 4 KiB.
+const BATCH: usize = 64;
+/// Iovecs past which a read takes no more buffers; Linux allows 1024.
+const IOVECS: usize = 512;
 const HDR: u64 = Header::LEN as u64;
 
 const RX: u64 = 0;
@@ -177,6 +182,9 @@ struct Connection {
     eof: bool,
     /// In `Host::ready`, its input no longer watched.
     ready: bool,
+    /// How many receive buffers to read into next: as many as the stream
+    /// last filled, or twice that if it filled all there were.
+    batch: usize,
 }
 
 impl Connection {
@@ -195,6 +203,7 @@ impl Connection {
             peer_shutdown: 0,
             eof: false,
             ready: false,
+            batch: 1,
         }
     }
 
@@ -582,14 +591,14 @@ impl Host {
 
     /// Fills `chain`, which must have room for data after the header, with
     /// the next packet for the guest, if any: a control packet first, else
-    /// data from a ready connection. Its length, or None to leave the chain
-    /// for later.
+    /// data from a ready connection, which may go on in more chains. False
+    /// to leave the chain for later.
     fn fill(
         &mut self,
-        vq: &Virtqueue,
+        vq: &mut Virtqueue,
         chain: &DescriptorChain,
         poll: &Poll,
-    ) -> Result<Option<u32>, Broken> {
+    ) -> Result<bool, Broken> {
         if chain.writable_len() <= HDR {
             return Err(Broken);
         }
@@ -600,52 +609,72 @@ impl Host {
             }
             let h = self.header(p.ports, token, p.op);
             vq.write(chain, 0, &h.to_bytes())?;
-            return Ok(Some(Header::LEN as u32));
+            vq.add_used(chain.head, Header::LEN as u32)?;
+            return Ok(true);
         }
         while let Some(&token) = self.ready.front() {
-            if let Some(len) = self.read_stream(token, vq, chain, poll)? {
-                return Ok(Some(len));
+            if self.read_stream(token, vq, chain, poll)? {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// Reads from connection `token`'s stream into `chain`: data, or the
-    /// end of the stream. None if it has nothing, and is no longer ready.
+    /// Reads from connection `token`'s stream into `first` and the chains
+    /// after it: data, a packet to a chain, or the end of the stream. False
+    /// if it has nothing, and is no longer ready.
     fn read_stream(
         &mut self,
         token: u64,
-        vq: &Virtqueue,
-        chain: &DescriptorChain,
+        vq: &mut Virtqueue,
+        first: &DescriptorChain,
         poll: &Poll,
-    ) -> Result<Option<u32>, Broken> {
+    ) -> Result<bool, Broken> {
         let Some(c) = self.conns.get_mut(&token) else {
             self.ready.pop_front();
-            return Ok(None);
+            return Ok(false);
         };
-        let room = (chain.writable_len() - HDR).min(c.credit().into());
-        self.iovecs.clear();
-        let data = pieces(chain.writable(), HDR, room);
         let io = vq.mem.begin();
-        vq.iovecs(&io, data, Permissions::Write, &mut self.iovecs)?;
+        self.iovecs.clear();
+        let mut credit = u64::from(c.credit());
+        // Each chain, and the data it has room for.
+        let mut chains: Vec<(Cow<'_, DescriptorChain>, u64)> = Vec::new();
+        while chains.len() < c.batch && self.iovecs.len() < IOVECS && credit > 0 {
+            let chain = if chains.is_empty() {
+                Cow::Borrowed(first)
+            } else if let Some(next) = vq.pop_during(&io)? {
+                Cow::Owned(next)
+            } else {
+                break;
+            };
+            if chain.writable_len() <= HDR {
+                return Err(Broken);
+            }
+            let room = (chain.writable_len() - HDR).min(credit);
+            let data = pieces(chain.writable(), HDR, room);
+            vq.iovecs(&io, data, Permissions::Write, &mut self.iovecs)?;
+            credit -= room;
+            chains.push((chain, room));
+        }
         let read = self.iovecs.readv(c.stream.as_fd());
         drop(io);
         self.iovecs.clear();
         let ports = c.ports.expect("an established connection");
-        let (op, flags, n) = match read {
+        let (op, flags, mut left) = match read {
             Ok(0) => {
                 c.eof = true;
                 (OP_SHUTDOWN, SHUTDOWN_F_SEND, 0)
             }
             Ok(n) => {
                 c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
-                (OP_RW, 0, n as u32)
+                (OP_RW, 0, n as u64)
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 c.ready = false;
                 self.ready.pop_front();
                 self.watch(token, poll);
-                return Ok(None);
+                chains.iter().skip(1).for_each(|_| vq.unpop());
+                return Ok(false);
             }
             Err(e) => {
                 debug!("vsock: {e}");
@@ -653,12 +682,25 @@ impl Host {
                 (OP_RST, 0, 0)
             }
         };
-        let mut h = self.header(ports, Some(token), op);
-        h.flags = flags;
-        h.len = n;
-        vq.write(chain, 0, &h.to_bytes())?;
+        let mut used = Vec::with_capacity(chains.len());
+        for (chain, room) in &chains {
+            if left == 0 && !used.is_empty() {
+                vq.unpop();
+                continue;
+            }
+            let n = left.min(*room) as u32;
+            left -= u64::from(n);
+            let mut h = self.header(ports, Some(token), op);
+            h.flags = flags;
+            h.len = n;
+            vq.write(chain, 0, &h.to_bytes())?;
+            used.push((chain.head, Header::LEN as u32 + n));
+        }
+        let (filled, all) = (used.len(), used.len() == chains.len());
+        vq.add_used_together(used)?;
         self.ready.pop_front();
         if let Some(c) = self.conns.get_mut(&token) {
+            c.batch = if all { (2 * filled).min(BATCH) } else { filled };
             if c.wants_input() {
                 self.ready.push_back(token);
             } else {
@@ -666,7 +708,7 @@ impl Host {
                 self.watch(token, poll);
             }
         }
-        Ok(Some(Header::LEN as u32 + n))
+        Ok(true)
     }
 
     fn has_output(&self) -> bool {
@@ -709,11 +751,10 @@ impl Queues {
                     }
                     break;
                 };
-                let Some(len) = host.fill(vq, &chain, poll)? else {
+                if !host.fill(vq, &chain, poll)? {
                     vq.unpop();
                     break;
-                };
-                vq.add_used(chain.head, len)?;
+                }
             }
             vq.signal()
         });
