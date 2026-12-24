@@ -54,16 +54,6 @@ fn descriptor(addr: u64, rest: u64) -> Descriptor {
     Descriptor::new(addr, rest as u32, (rest >> 32) as u16, (rest >> 48) as u16)
 }
 
-/// Evaluates `$body` with `$mem` the memory that `$view` has.
-macro_rules! with {
-    ($mem:ident = $view:expr => $body:expr) => {
-        match $view {
-            View::Ram($mem) => $body,
-            View::Translated($mem) => $body,
-        }
-    };
-}
-
 /// `at` bytes into the ring or table at `base`, which the driver may put
 /// anywhere.
 fn offset(base: u64, at: u64) -> Result<GuestAddress, Broken> {
@@ -285,7 +275,11 @@ impl Virtqueue {
         if !self.queue.ready() {
             return Ok(None);
         }
-        with!(mem = self.mem.during(io) => next_chain(mem, &mut self.queue, &mut self.available))
+        let (queue, available) = (&mut self.queue, &mut self.available);
+        match self.mem.during(io) {
+            View::Ram(mem) => next_chain(mem, queue, available),
+            View::Translated(mem) => next_chain(mem, queue, available),
+        }
     }
 
     /// Makes the chain last popped available again.
@@ -304,8 +298,10 @@ impl Virtqueue {
         chains: impl IntoIterator<Item = (u16, u32)>,
     ) -> Result<(), Broken> {
         let io = self.mem.begin();
-        let view = self.mem.during(&io);
-        let used = with!(mem = view => add_used(mem, &mut self.queue, chains))?;
+        let used = match self.mem.during(&io) {
+            View::Ram(mem) => add_used(mem, &mut self.queue, chains),
+            View::Translated(mem) => add_used(mem, &mut self.queue, chains),
+        }?;
         self.counts().used.add(used.into());
         Ok(())
     }
@@ -496,7 +492,10 @@ impl Virtqueue {
         access: Permissions,
         out: &mut IoVecs,
     ) -> Result<(), Broken> {
-        with!(mem = self.mem.during(io) => add_iovecs(mem, pieces, access, out))
+        match self.mem.during(io) {
+            View::Ram(mem) => add_iovecs(mem, pieces, access, out),
+            View::Translated(mem) => add_iovecs(mem, pieces, access, out),
+        }
     }
 }
 

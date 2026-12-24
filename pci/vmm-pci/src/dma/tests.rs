@@ -1,5 +1,4 @@
 use super::*;
-use crate::dma::ram;
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestMemory};
 

@@ -5,21 +5,26 @@
 //! those mappings to cache, and it reaches guest RAM by the translated
 //! addresses.
 
-use log::{debug, warn};
+mod in_flight;
+mod ram;
+
+pub use in_flight::InFlight;
+pub use ram::{private_ram, ram};
+
+use in_flight::{AllReaders, Readers};
+use log::warn;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::iter::FusedIterator;
 use std::ops::Range;
-use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
-    Address, FileOffset, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap,
-    GuestMemoryRegion, GuestMemoryResult, IommuMemory, Iotlb, Permissions,
+    Address, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
+    GuestMemoryResult, IommuMemory, Iotlb, Permissions,
 };
 
 /// Guest memory at the addresses one function's DMA uses.
@@ -32,7 +37,7 @@ pub struct Memory {
 impl Memory {
     pub fn new(ram: &GuestMemoryMmap, requester: Requester) -> Self {
         let translated = IommuMemory::new(ram.clone(), requester, true, ());
-        let readers = translated.iommu().readers();
+        let readers = translated.iommu().readers.add();
         Self {
             translated,
             readers,
@@ -44,8 +49,8 @@ impl Memory {
     #[must_use]
     pub fn for_thread(&self) -> Self {
         Self {
-            readers: self.iommu().readers(),
-            ..self.clone()
+            translated: self.translated.clone(),
+            readers: self.iommu().readers.add(),
         }
     }
 
@@ -55,33 +60,23 @@ impl Memory {
 
     /// Begins I/O that keeps the host's addresses of what it looks up.
     pub fn begin(&self) -> InFlight {
-        let mut epochs = self.readers.epochs.lock().unwrap();
-        let epoch = epochs.now;
-        epochs.count[parity(epoch)] += 1;
-        drop(epochs);
-        InFlight {
-            readers: Arc::clone(&self.readers),
-            epoch,
-        }
+        self.readers.begin()
     }
 
     /// The memory for as long as `io`, which this began: many accesses then
-    /// cost one beginning.
+    /// look up only once whether the function bypasses the IOMMU.
     ///
     /// # Panics
     ///
     /// If another `Memory` began `io`.
     pub fn during<'a>(&'a self, io: &'a InFlight) -> View<'a> {
-        assert!(Arc::ptr_eq(&self.readers, &io.readers), "I/O of another");
-        if self.bypasses() {
-            View::Ram(&self.iommu().ram)
+        assert!(io.is_of(&self.readers), "I/O of another");
+        let requester = self.iommu();
+        if requester.bypass.load(Ordering::Acquire) {
+            View::Ram(&requester.ram)
         } else {
             View::Translated(&self.translated)
         }
-    }
-
-    fn bypasses(&self) -> bool {
-        self.iommu().bypass.load(Ordering::Acquire)
     }
 }
 
@@ -90,11 +85,7 @@ impl GuestMemory for Memory {
     type Bitmap = ();
 
     fn check_range(&self, addr: GuestAddress, count: usize, access: Permissions) -> bool {
-        if self.bypasses() {
-            GuestMemory::check_range(&self.iommu().ram, addr, count, access)
-        } else {
-            self.translated.check_range(addr, count, access)
-        }
+        self.translated.check_range(addr, count, access)
     }
 
     fn get_slices(
@@ -103,136 +94,18 @@ impl GuestMemory for Memory {
         count: usize,
         access: Permissions,
     ) -> GuestMemoryResult<impl GuestMemorySliceIterator<'_, ()>> {
-        let io = self.bypasses().then(|| self.begin());
-        // Looked at again once begun, for a change waits only from then on.
-        let io = io.filter(|_| self.bypasses());
-        let slices = if io.is_some() {
-            let ram = &self.iommu().ram;
-            Either::Ram(GuestMemory::get_slices(ram, addr, count, access)?)
-        } else {
-            Either::Translated(self.translated.get_slices(addr, count, access)?)
-        };
-        Ok(Slices { slices, _io: io })
+        self.translated.get_slices(addr, count, access)
     }
 }
 
 /// What a function's accesses reach while some I/O is in flight. Each case
 /// is a type of its own, for its accesses to be compiled apart: those to RAM
-/// then cost a fifth.
+/// then cost half as much.
 #[derive(Clone, Copy, Debug)]
 pub enum View<'a> {
     /// The function bypasses the IOMMU.
     Ram(&'a GuestMemoryMmap),
     Translated(&'a IommuMemory<GuestMemoryMmap, Requester>),
-}
-
-/// Slices of RAM, or translated ones.
-enum Either<R, T> {
-    Ram(R),
-    Translated(T),
-}
-
-impl<R: Iterator, T: Iterator<Item = R::Item>> Iterator for Either<R, T> {
-    type Item = R::Item;
-
-    fn next(&mut self) -> Option<R::Item> {
-        match self {
-            Self::Ram(r) => r.next(),
-            Self::Translated(t) => t.next(),
-        }
-    }
-}
-
-impl<R: FusedIterator, T: FusedIterator<Item = R::Item>> FusedIterator for Either<R, T> {}
-
-impl<'a, R, T> GuestMemorySliceIterator<'a, ()> for Either<R, T>
-where
-    R: GuestMemorySliceIterator<'a, ()>,
-    T: GuestMemorySliceIterator<'a, ()>,
-{
-}
-
-/// The host's memory behind an access: while the IOMMU translates it,
-/// `slices` holds the IOTLB, and otherwise it is I/O in flight.
-struct Slices<I> {
-    slices: I,
-    _io: Option<InFlight>,
-}
-
-impl<I: Iterator> Iterator for Slices<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        self.slices.next()
-    }
-}
-
-impl<I: FusedIterator> FusedIterator for Slices<I> {}
-
-impl<'a, I: GuestMemorySliceIterator<'a, ()>> GuestMemorySliceIterator<'a, ()> for Slices<I> {}
-
-/// I/O that has begun: until this drops, no change that takes a mapping
-/// away returns, so what the I/O looked up stays the function's to reach.
-///
-/// It is a read-side critical section of sleepable RCU (SRCU), as Linux has
-/// it, and such a change waits for a grace period: for the I/O that began
-/// before it, however much begins meanwhile. Unlike a lock's, sections nest
-/// while a change waits, and may end on another thread.
-#[derive(Debug)]
-pub struct InFlight {
-    readers: Arc<Readers>,
-    epoch: u64,
-}
-
-impl InFlight {
-    /// Changes when a mapping is taken away: what was looked up in another
-    /// epoch may no longer be the function's to reach.
-    pub const fn epoch(&self) -> u64 {
-        self.epoch
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        let mut epochs = self.readers.epochs.lock().unwrap();
-        let count = &mut epochs.count[parity(self.epoch)];
-        *count -= 1;
-        // A change waits for this epoch only once it has begun the next.
-        if *count == 0 && epochs.now != self.epoch {
-            self.readers.drained.notify_all();
-        }
-    }
-}
-
-const fn parity(epoch: u64) -> usize {
-    (epoch % 2) as usize
-}
-
-/// The I/O in flight through one `Memory`, on cache lines of its own.
-#[derive(Debug, Default)]
-#[repr(align(128))]
-struct Readers {
-    epochs: Mutex<Epochs>,
-    /// No I/O of some epoch is left.
-    drained: Condvar,
-}
-
-#[derive(Debug, Default)]
-struct Epochs {
-    now: u64,
-    /// How much I/O began in this epoch and the one before, by parity.
-    count: [usize; 2],
-}
-
-impl Readers {
-    /// Waits for the I/O that has begun. Not for two changes at once: the
-    /// epoch before this one is to have none left.
-    fn synchronize(&self) {
-        let mut epochs = self.epochs.lock().unwrap();
-        let before = parity(epochs.now);
-        epochs.now += 1;
-        drop(self.drained.wait_while(epochs, |e| e.count[before] > 0));
-    }
 }
 
 /// For a device whose DMA the VMM does.
@@ -302,8 +175,7 @@ pub struct Requester {
     /// Held for a whole change, `state` only while it changes mappings: I/O
     /// the change waits for may need `state` to look up more.
     changing: Mutex<()>,
-    /// Those of every `Memory` of the function.
-    readers: Mutex<Vec<Weak<Readers>>>,
+    readers: AllReaders,
     refused: AtomicU64,
 }
 
@@ -329,7 +201,7 @@ impl Requester {
             bypass: AtomicBool::new(false),
             device_tlb: None,
             changing: Mutex::default(),
-            readers: Mutex::default(),
+            readers: AllReaders::default(),
             refused: AtomicU64::new(0),
         };
         r.bypass();
@@ -401,7 +273,7 @@ impl Requester {
         let changing = self.changing.lock().unwrap();
         let removed = f(&mut self.state.lock().unwrap());
         if removed {
-            self.synchronize(&changing);
+            self.readers.synchronize(&changing);
         }
     }
 
@@ -550,23 +422,6 @@ impl Requester {
         });
     }
 
-    fn readers(&self) -> Arc<Readers> {
-        let new = Arc::default();
-        let mut readers = self.readers.lock().unwrap();
-        readers.retain(|r| r.strong_count() > 0);
-        readers.push(Arc::downgrade(&new));
-        new
-    }
-
-    /// Waits for the I/O that may have looked up a mapping since removed.
-    /// For one change at a time.
-    fn synchronize(&self, _changing: &MutexGuard<'_, ()>) {
-        let readers = self.readers.lock().unwrap().clone();
-        for r in readers.iter().filter_map(Weak::upgrade) {
-            r.synchronize();
-        }
-    }
-
     fn add(&self, s: &mut State, m: Mapping) {
         let mut iotlb = self.iotlb.write().unwrap();
         // Only the length overflows, and IOVAs end within 64 bits.
@@ -641,54 +496,6 @@ impl vm_memory::Iommu for Requester {
             self.walk(&mut s, &(iova.0..end.0));
             lookup().map_err(|_| failed())
         })
-    }
-}
-
-/// Guest RAM at `ranges`, all in one memfd, so vfio-user devices can map
-/// it for DMA.
-pub fn ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
-    // SAFETY: memfd_create takes a NUL-terminated name and returns a new fd
-    // or -1.
-    let fd = unsafe { libc::memfd_create(c"guest-ram".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a new descriptor that nothing else owns.
-    let file = Arc::new(unsafe { File::from_raw_fd(fd) });
-    let mut offset = 0;
-    let mut regions = Vec::new();
-    for r in ranges {
-        let len = r.end - r.start;
-        let at = FileOffset::from_arc(Arc::clone(&file), offset);
-        regions.push((GuestAddress(r.start), len as usize, Some(at)));
-        offset += len;
-    }
-    file.set_len(offset)?;
-    let ram = GuestMemoryMmap::from_ranges_with_files(&regions).map_err(io::Error::other)?;
-    advise_huge_pages(&ram);
-    Ok(ram)
-}
-
-/// Guest RAM at `ranges` that no other process can map, nor a `Mapper`: the
-/// kernel gives it huge pages by default, as it does not to a memfd.
-pub fn private_ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
-    let regions: Vec<_> = (ranges.iter())
-        .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
-        .collect();
-    let ram = GuestMemoryMmap::from_ranges(&regions).map_err(io::Error::other)?;
-    advise_huge_pages(&ram);
-    Ok(ram)
-}
-
-fn advise_huge_pages(ram: &GuestMemoryMmap) {
-    for r in ram.iter() {
-        // SAFETY: the advice is for a region's own mapping, and changes none
-        // of its contents.
-        let failed =
-            unsafe { libc::madvise(r.as_ptr().cast(), r.len() as usize, libc::MADV_HUGEPAGE) != 0 };
-        if failed {
-            debug!("no huge pages: {}", io::Error::last_os_error());
-        }
     }
 }
 
