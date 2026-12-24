@@ -26,7 +26,6 @@ use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_api::config;
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
@@ -44,11 +43,7 @@ pub struct Blk {
     queue_max_sizes: Vec<u16>,
 }
 
-/// A ring, and the eventfd it signals completions on.
-struct Ring {
-    uring: IoUring,
-    done: Arc<EventFd>,
-}
+struct Ring(IoUring);
 
 impl fmt::Debug for Ring {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,16 +56,14 @@ impl Ring {
         let uring = IoUring::builder()
             .setup_r_disabled()
             .build(u32::from(QUEUE_SIZE))?;
-        let done = Arc::new(EventFd::new(EFD_NONBLOCK)?);
         let submitter = uring.submitter();
-        submitter.register_eventfd(done.as_raw_fd())?;
         submitter.register_restrictions(&mut [
             Restriction::sqe_op(opcode::Readv::CODE),
             Restriction::sqe_op(opcode::Writev::CODE),
             Restriction::sqe_op(opcode::Fsync::CODE),
         ])?;
         submitter.register_enable_rings()?;
-        Ok(Self { uring, done })
+        Ok(Self(uring))
     }
 }
 
@@ -168,7 +161,6 @@ impl VirtioDevice for Blk {
                 vq,
                 disk: self.disk.clone(),
                 write_flags,
-                done: Arc::clone(&ring.lock().unwrap().done),
                 ring: Arc::clone(ring),
                 slots: Vec::new(),
                 free: Vec::new(),
@@ -209,7 +201,6 @@ struct Requests {
     /// `RWF_*` for every write.
     write_flags: i32,
     ring: Arc<Mutex<Ring>>,
-    done: Arc<EventFd>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
 }
@@ -223,9 +214,8 @@ impl Requests {
             ring,
             slots,
             free,
-            ..
         } = self;
-        let ring = &mut ring.lock().unwrap().uring;
+        let ring = &mut ring.lock().unwrap().0;
         vq.drain(|vq, chain| {
             let Some(slot) = disk.start(vq, &chain)? else {
                 return Ok(());
@@ -264,30 +254,21 @@ impl Requests {
     }
 
     fn complete(&mut self) {
-        drop(self.done.read());
-        let mut finished = Vec::new();
-        for cqe in self.ring.lock().unwrap().uring.completion() {
+        for cqe in self.ring.lock().unwrap().0.completion() {
             let at = cqe.user_data() as usize;
-            if let Some(slot) = self.slots.get_mut(at).and_then(Option::take) {
-                let ok = usize::try_from(cqe.result()).is_ok_and(|n| n == slot.len);
-                finished.push((slot, ok));
-                self.free.push(at);
-            }
+            let Some(slot) = self.slots.get_mut(at).and_then(Option::take) else {
+                continue;
+            };
+            self.free.push(at);
+            let (status, used) = if usize::try_from(cqe.result()) == Ok(slot.len) {
+                (VIRTIO_BLK_S_OK, slot.used)
+            } else {
+                (VIRTIO_BLK_S_IOERR, 1)
+            };
+            self.vq
+                .guard(|vq| finish(vq, slot.head, slot.status, status, used));
         }
-        if finished.is_empty() {
-            return;
-        }
-        self.vq.guard(|vq| {
-            for (slot, ok) in finished {
-                let (status, used) = if ok {
-                    (VIRTIO_BLK_S_OK, slot.used)
-                } else {
-                    (VIRTIO_BLK_S_IOERR, 1)
-                };
-                finish(vq, slot.head, slot.status, status, used)?;
-            }
-            vq.signal()
-        });
+        self.vq.guard(Virtqueue::signal);
     }
 }
 
@@ -295,7 +276,7 @@ impl Drop for Requests {
     /// Waits for the requests in flight: once reset, the device leaves guest
     /// memory and the disk alone, and the ring is empty for the next worker.
     fn drop(&mut self) {
-        let ring = &mut self.ring.lock().unwrap().uring;
+        let ring = &mut self.ring.lock().unwrap().0;
         while self.slots.iter().any(Option::is_some) {
             if let Err(e) = ring.submit_and_wait(1)
                 && e.kind() != io::ErrorKind::Interrupted
@@ -405,16 +386,17 @@ impl Disk {
 impl Handler for Requests {
     fn start(&mut self, poll: &Poll) {
         poll.watch(&*self.vq.kick, KICK, EventSet::IN);
-        poll.watch(&*self.done, DONE, EventSet::IN);
+        poll.watch(&self.ring.lock().unwrap().0, DONE, EventSet::IN);
         self.submit();
+        self.complete();
     }
 
     fn event(&mut self, token: u64, _events: EventSet, _poll: &Poll) {
-        if token == DONE {
-            self.complete();
-        } else {
+        if token == KICK {
             self.submit();
         }
+        // The page cache has completed some already.
+        self.complete();
     }
 
     fn idle(&self) -> bool {
@@ -428,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_ring_only_reads_writes_and_flushes() {
-        let mut ring = Ring::new().unwrap().uring;
+        let mut ring = Ring::new().unwrap().0;
         let socket = opcode::Socket::new(libc::AF_INET, libc::SOCK_STREAM, 0).build();
         // SAFETY: the entry points to nothing.
         unsafe { ring.submission().push(&socket) }.unwrap();
