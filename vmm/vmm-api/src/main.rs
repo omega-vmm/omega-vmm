@@ -5,7 +5,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use vmm_api::config::{Devices, PortError, State, Status};
+use vmm_api::config::{PortError, State, Status};
+use vmm_api::flags::Devices;
 use vmm_api::request;
 
 /// Control a running omega-vmm through its REST API (omega-vmm --api-socket), which

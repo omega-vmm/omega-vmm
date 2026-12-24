@@ -4,9 +4,9 @@ use omega_vmm::OnReset;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
-    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Iommu, Node,
-    Size,
+    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Node, Size,
 };
+use vmm_api::flags::{self, Devices};
 use vmm_seccomp::Seccomp;
 
 /// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over
@@ -75,7 +75,7 @@ struct Args {
     #[arg(
         long,
         value_name = "[cpus=LIST,]memory=SIZE[,distances=D:...]",
-        value_parser = config::numa_node
+        value_parser = flags::numa_node
     )]
     numa: Vec<Node>,
     /// The IOMMU behind root ports with iommu=on.

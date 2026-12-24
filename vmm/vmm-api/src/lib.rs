@@ -3,5 +3,6 @@
 
 mod client;
 pub mod config;
+pub mod flags;
 
 pub use client::request;

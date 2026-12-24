@@ -116,12 +116,10 @@ mod tests {
     use super::*;
     use crate::layout;
     use vmm_api::config::{self, Size};
+    use vmm_api::flags;
 
     fn vm(cpus: &str, nodes: &[&str]) -> Vm {
-        let numa: Vec<config::Node> = nodes
-            .iter()
-            .map(|n| config::numa_node(n).unwrap())
-            .collect();
+        let numa: Vec<config::Node> = nodes.iter().map(|n| flags::numa_node(n).unwrap()).collect();
         Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
