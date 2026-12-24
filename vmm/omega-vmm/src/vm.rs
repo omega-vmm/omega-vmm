@@ -1,13 +1,14 @@
 use crate::boot;
 use crate::layout;
 use crate::topology::Topology;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
-    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
+    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
     kvm_userspace_memory_region,
 };
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
@@ -31,9 +32,11 @@ pub(crate) enum Exit {
 
 #[derive(Debug)]
 pub(crate) struct Vm {
-    kvm: Kvm,
     fd: Arc<VmFd>,
+    /// What KVM can offer a vCPU.
+    cpuid: CpuId,
     pub mem: GuestMemoryMmap,
+    pub mmio64: Range<u64>,
 }
 
 impl Vm {
@@ -43,6 +46,17 @@ impl Vm {
             libc::EACCES => anyhow!("no access to /dev/kvm: add yourself to the kvm group"),
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
+        let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        let address_sizes = (cpuid.as_slice().iter())
+            .find(|e| e.function == 0x8000_0008)
+            .context("KVM does not say how wide physical addresses are")?;
+        let mmio64 = layout::mmio64(address_sizes.eax & 0xff);
+        let ram = layout::ram(size);
+        ensure!(
+            ram.iter().all(|r| r.end <= mmio64.start),
+            "the VM's memory does not fit below its devices', at {} GiB",
+            mmio64.start >> 30
+        );
         let vm = kvm.create_vm()?;
         vm.set_tss_address(TSS_ADDRESS)?;
         vm.create_irq_chip()?;
@@ -51,7 +65,7 @@ impl Vm {
             ..Default::default()
         })?;
 
-        let mem = dma::ram(&layout::ram(size))?;
+        let mem = dma::ram(&ram)?;
         for (slot, r) in mem.iter().enumerate() {
             let region = kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -64,9 +78,10 @@ impl Vm {
             unsafe { vm.set_user_memory_region(region)? };
         }
         Ok(Self {
-            kvm,
             fd: Arc::new(vm),
+            cpuid,
             mem,
+            mmio64,
         })
     }
 
@@ -119,11 +134,10 @@ impl Vm {
         seccomp: Seccomp,
     ) -> Result<Exit> {
         let (tx, rx) = exit;
-        let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
         let mut vcpus = Vec::new();
         for n in 0..topology.count() {
             let vcpu = self.fd.create_vcpu(topology.apic_id(n).into())?;
-            let mut cpuid = supported.clone();
+            let mut cpuid = self.cpuid.clone();
             topology.set_cpuid(&mut cpuid, n)?;
             vcpu.set_cpuid2(&cpuid)?;
             if n == 0 {

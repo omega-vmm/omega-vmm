@@ -19,7 +19,7 @@ use device_manager::DeviceManager;
 use devices::acpi::AcpiShutdownDevice;
 use devices::serial::{SerialDevice, SerialInput};
 use devices::vtd::Registers;
-use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, MMIO64, PCI_CONFIG_IO, VTD};
+use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, PCI_CONFIG_IO, VTD};
 use log::{info, warn};
 use std::fs::File;
 use std::io::Write;
@@ -93,7 +93,7 @@ pub fn run(
     io.register_pio_resources(pio_device, &[pio(&PCI_CONFIG_IO)])?;
     let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
         Arc::<DeviceManager>::clone(&device_manager);
-    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(&MMIO64)])?;
+    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(&vm.mmio64)])?;
     if let Some(unit) = device_manager.remapping_unit() {
         io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
     }
@@ -102,6 +102,7 @@ pub fn run(
         topology,
         numa: &nodes,
         host_bridges: device_manager.host_bridges(),
+        mmio64: vm.mmio64.clone(),
         iommu: device_manager.iommu(),
     };
     let rsdp = acpi::write(&vm.mem, platform)?;

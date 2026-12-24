@@ -4,9 +4,7 @@
 //! hierarchy.
 
 use crate::devices::acpi::{RESET_VALUE, S5};
-use crate::layout::{
-    ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, MMIO64, VTD,
-};
+use crate::layout::{ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, VTD};
 use crate::numa::Node;
 use crate::topology::Topology;
 use acpi_tables::Aml;
@@ -39,6 +37,7 @@ pub(crate) struct Platform<'a> {
     pub numa: &'a [Node],
     /// Each host bridge's NUMA node and buses, host bridge 0's first.
     pub host_bridges: Vec<(u8, RangeInclusive<u8>)>,
+    pub mmio64: Range<u64>,
     pub iommu: Option<Iommu>,
 }
 
@@ -59,7 +58,7 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
     };
     let rsdp_at = tables.reserve(Rsdp::len());
     let numa = !p.numa.is_empty();
-    let dsdt = tables.put(dsdt(&p.host_bridges, numa).as_slice())?;
+    let dsdt = tables.put(dsdt(&p.host_bridges, &p.mmio64, numa).as_slice())?;
 
     let mut fadt = FADTBuilder::new(OEM, TABLE, 1)
         .flag(Flags::HwReducedAcpi)
@@ -224,11 +223,11 @@ const fn share(window: &Range<u64>, i: usize, n: usize) -> Range<u64> {
     start..start + len
 }
 
-fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], numa: bool) -> Sdt {
+fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bool) -> Sdt {
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
     for (i, (node, buses)) in host_bridges.iter().enumerate() {
         let n = host_bridges.len();
-        let (mmio32, mmio64) = (share(&MMIO32, i, n), share(&MMIO64, i, n));
+        let (mmio32, mmio64) = (share(&MMIO32, i, n), share(mmio64, i, n));
         let mmio32 = AddressSpace::new_memory(
             AddressSpaceCacheable::NotCacheable,
             true,
