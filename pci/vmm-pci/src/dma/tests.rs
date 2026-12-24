@@ -52,7 +52,7 @@ fn setup() -> (Memory, Recorder) {
     let ram = ram(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
     let rec = Recorder::default();
     let r = Requester::new(ram.clone(), Some(Box::new(rec.clone())));
-    (IommuMemory::new(ram, r, true, ()), rec)
+    (Memory::new(&ram, r), rec)
 }
 
 fn map(iova: u64, len: u64, gpa: u64, perm: Permissions) -> Mapping {
@@ -79,7 +79,8 @@ fn a_function_reaches_all_ram_at_first() {
     let phys = mem.physical_memory().is_none();
     assert!(phys, "through the IOMMU");
     assert_eq!(
-        mem.get_backend()
+        mem.direct
+            .get_backend()
             .read_obj::<u32>(GuestAddress(HIGH + 8))
             .unwrap(),
         7
@@ -91,7 +92,8 @@ fn mappings_replace_the_identity() {
     let (mem, rec) = setup();
     rec.take();
     let r = mem.iommu();
-    mem.get_backend()
+    mem.direct
+        .get_backend()
         .write_obj(9_u32, GuestAddress(HIGH + 0x2000))
         .unwrap();
     r.set([map(0x4000_0000, 0x1000, HIGH + 0x2000, Permissions::Read)]);
@@ -199,4 +201,27 @@ fn an_update_changes_only_what_differs_in_its_range() {
         "outside the range"
     );
     assert!(mem.read_obj::<u8>(GuestAddress(0x1000)).is_err());
+}
+
+#[test]
+fn every_change_of_the_mappings_ends_a_bypass() {
+    let (mem, _) = setup();
+    let r = mem.iommu();
+    let reaches = |addr| mem.read_obj::<u32>(GuestAddress(addr)).is_ok();
+    let page = map(0x4000_0000, 0x1000, HIGH, Permissions::Read);
+
+    assert!(reaches(0));
+    r.set([]);
+    assert!(!reaches(0));
+    r.bypass();
+    assert!(reaches(0));
+    r.unmap(0);
+    assert!(!reaches(0) && reaches(HIGH));
+    r.bypass();
+    r.map(page);
+    assert!(reaches(page.iova));
+    r.bypass();
+    assert!(reaches(0) && !reaches(page.iova));
+    r.update(&(0..LOW), []);
+    assert!(!reaches(0) && reaches(HIGH));
 }

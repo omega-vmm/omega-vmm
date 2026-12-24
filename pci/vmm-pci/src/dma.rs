@@ -14,19 +14,65 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
-    FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, IommuMemory,
-    Iotlb, Permissions,
+    FileOffset, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
+    GuestMemoryResult, IommuMemory, Iotlb, Permissions,
 };
 
 /// Guest memory at the addresses one function's DMA uses.
-pub type Memory = IommuMemory<GuestMemoryMmap, Requester>;
+#[derive(Clone, Debug)]
+pub struct Memory {
+    translated: IommuMemory<GuestMemoryMmap, Requester>,
+    /// For while the function bypasses the IOMMU: without the cost of
+    /// looking each address up.
+    direct: IommuMemory<GuestMemoryMmap, Requester>,
+}
+
+impl Memory {
+    pub fn new(ram: &GuestMemoryMmap, requester: Requester) -> Self {
+        let translated = IommuMemory::new(ram.clone(), requester, true, ());
+        let mut direct = translated.clone();
+        direct.set_iommu_enabled(false);
+        Self { translated, direct }
+    }
+
+    pub fn iommu(&self) -> &Arc<Requester> {
+        self.translated.iommu()
+    }
+
+    fn now(&self) -> &IommuMemory<GuestMemoryMmap, Requester> {
+        if self.iommu().bypass.load(Ordering::Acquire) {
+            &self.direct
+        } else {
+            &self.translated
+        }
+    }
+}
+
+impl GuestMemory for Memory {
+    type PhysicalMemory = GuestMemoryMmap;
+    type Bitmap = ();
+
+    fn check_range(&self, addr: GuestAddress, count: usize, access: Permissions) -> bool {
+        self.now().check_range(addr, count, access)
+    }
+
+    fn get_slices(
+        &self,
+        addr: GuestAddress,
+        count: usize,
+        access: Permissions,
+    ) -> GuestMemoryResult<impl GuestMemorySliceIterator<'_, ()>> {
+        self.now().get_slices(addr, count, access)
+    }
+}
 
 /// For a device whose DMA the VMM does.
 pub fn memory(ram: &GuestMemoryMmap) -> Memory {
-    IommuMemory::new(ram.clone(), Requester::new(ram.clone(), None), true, ())
+    Memory::new(ram, Requester::new(ram.clone(), None))
 }
 
 /// Device addresses `iova..iova + len` at guest physical `gpa`.
@@ -58,6 +104,8 @@ pub struct Requester {
     ram: GuestMemoryMmap,
     iotlb: RwLock<Iotlb>,
     state: Mutex<State>,
+    /// The mappings are those of `bypass`; changes with `state` locked.
+    bypass: AtomicBool,
     ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
 }
@@ -77,6 +125,7 @@ impl Requester {
                 mappings: BTreeMap::new(),
                 mapper,
             }),
+            bypass: AtomicBool::new(false),
             ats: AtomicBool::new(false),
             device_tlb: None,
         };
@@ -132,7 +181,9 @@ impl Requester {
             gpa: r.start_addr().0,
             perm: Permissions::ReadWrite,
         });
-        self.set(identity);
+        let mut s = self.state.lock().unwrap();
+        self.replace(&mut s, &(0..u64::MAX), identity);
+        self.bypass.store(true, Ordering::Release);
     }
 
     /// Replaces every mapping with `mappings`.
@@ -143,8 +194,24 @@ impl Requester {
     /// Replaces the mappings that overlap `range` with `mappings`, which
     /// lie within it; a mapping in both stays as it is.
     pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
+        let mut s = self.translate_from_now();
+        self.replace(&mut s, range, mappings);
+    }
+
+    /// Locks the mappings to change them, and has every access follow them.
+    fn translate_from_now(&self) -> MutexGuard<'_, State> {
+        let s = self.state.lock().unwrap();
+        self.bypass.store(false, Ordering::Release);
+        s
+    }
+
+    fn replace<I: IntoIterator<Item = Mapping>>(
+        &self,
+        s: &mut State,
+        range: &Range<u64>,
+        mappings: I,
+    ) {
         let now: BTreeMap<u64, Mapping> = mappings.into_iter().map(|m| (m.iova, m)).collect();
-        let mut s = self.state.lock().unwrap();
         let before = (s.mappings.range(..range.start).next_back())
             .filter(|(_, m)| m.iova + m.len > range.start);
         let stale: Vec<u64> = (before.into_iter())
@@ -154,24 +221,24 @@ impl Requester {
             .collect();
         for iova in stale {
             if let Some(m) = s.mappings.remove(&iova) {
-                self.remove(&mut s, &m);
+                self.remove(s, &m);
             }
         }
         for m in now.into_values() {
             if !s.mappings.contains_key(&m.iova) {
-                self.add(&mut s, m);
+                self.add(s, m);
             }
         }
     }
 
     pub fn map(&self, m: Mapping) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.translate_from_now();
         self.add(&mut s, m);
     }
 
     /// Removes the mapping that starts at `iova`.
     pub fn unmap(&self, iova: u64) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.translate_from_now();
         if let Some(m) = s.mappings.remove(&iova) {
             self.remove(&mut s, &m);
         }

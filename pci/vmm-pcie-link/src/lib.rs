@@ -14,9 +14,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
-use vm_memory::{
-    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, IommuMemory, Permissions,
-};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, Permissions};
 use vmm_api::config::{self, PcieLink};
 use vmm_pci::config_space::{copy_lanes, lanes};
 use vmm_pci::dma::{self, DeviceTlb, Requester};
@@ -43,7 +41,7 @@ type Functions = RwLock<BTreeMap<u8, dma::Memory>>;
 fn memory(ram: &GuestMemoryMmap, link: &Arc<DownstreamPort>) -> dma::Memory {
     let atc = Box::new(Atc(Arc::downgrade(link)));
     let requester = Requester::new(ram.clone(), None).with_device_tlb(atc);
-    IommuMemory::new(ram.clone(), requester, true, ())
+    dma::Memory::new(ram, requester)
 }
 
 /// The Address Translation Caches of the device on a link.
