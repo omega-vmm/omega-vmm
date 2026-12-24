@@ -507,6 +507,18 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
     assert_eq!(link & pcie::LINK_ACTIVE, 0);
     let port = rc.port("rp0").unwrap();
     assert_eq!(port.status(None).state, State::Empty);
+    assert_eq!(detected(&rc, "surprise-down-error"), [("rp0".into(), 1)]);
+    rc.reset();
+    assert_eq!(detected(&rc, "surprise-down-error"), [("rp0".into(), 1)]);
+}
+
+/// The ports that detected `error`, and how often.
+fn detected(rc: &RootComplex, error: &str) -> Vec<(String, u64)> {
+    let counts = rc.counts().into_iter().filter(|c| c.value > 0);
+    counts
+        .filter(|c| c.labels[1].1 == error)
+        .map(|c| (c.labels[0].1.clone(), c.value))
+        .collect()
 }
 
 const AER: u16 = spec::EXT_CAPS;

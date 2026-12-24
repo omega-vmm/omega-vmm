@@ -7,6 +7,7 @@ mod aer;
 mod bridge;
 mod bus;
 pub mod config_space;
+mod count;
 pub mod dma;
 pub mod port;
 pub mod root;
@@ -15,6 +16,7 @@ pub mod switch;
 
 pub use aer::{ErrorMessage, Severity};
 pub use bus::Bus;
+pub use count::{Count, Counter};
 pub use pci_irq::{Access, Irq, Msis, recording_irq};
 
 use crate::dma::Requester;
@@ -108,6 +110,8 @@ pub trait PciDevice: Send + fmt::Debug {
     /// Routes the Error Messages at or below this device, which is at
     /// `at`, toward the Root Complex: appends those it sends upstream.
     fn route_errors(&mut self, _at: Bdf, _out: &mut Vec<ErrorMessage>) {}
+    /// Appends what this device and those below have counted.
+    fn counts(&self, _out: &mut Vec<Count>) {}
 }
 
 /// An address whose writes only signal `fd`, so the hypervisor can signal

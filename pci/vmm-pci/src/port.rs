@@ -1,7 +1,7 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
 use super::{
-    Access, Bdf, ConfigRequest, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, routing,
+    Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, routing,
 };
 use crate::dma::Requester;
 use log::info;
@@ -29,6 +29,8 @@ pub struct Port {
     /// A root port's NUMA node.
     numa: u8,
     acs: u16,
+    /// How often it detected each error, by `PortError`; kept as it resets.
+    errors: [u64; PortError::ALL.len()],
 }
 
 /// What a slot waits for the guest to power it off for.
@@ -58,6 +60,7 @@ impl Port {
             iommu: false,
             numa: 0,
             acs: cap,
+            errors: [0; PortError::ALL.len()],
         }
     }
 
@@ -176,6 +179,7 @@ impl Port {
             info!("{}: surprise removal", self.id);
             self.remove();
             self.sync_link();
+            self.count(PortError::SurpriseDownError);
             self.bridge.detect(PortError::SurpriseDownError);
             self.update_irq();
         }
@@ -185,12 +189,21 @@ impl Port {
     /// Complex's `route_errors` delivers the message it sends.
     pub fn detect(&mut self, error: PortError) -> bool {
         info!("{}: {error}", self.id);
-        self.bridge.detect(error)
+        let detected = self.bridge.detect(error);
+        if detected {
+            self.count(error);
+        }
+        detected
+    }
+
+    const fn count(&mut self, error: PortError) {
+        self.errors[error as usize] += 1;
     }
 
     /// The Root Complex's `route_errors` delivers the message it sends.
     pub fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
         info!("{}: ACS Violation", self.id);
+        self.count(PortError::AcsViolation);
         self.bridge.acs_violation(header, completed);
     }
 
@@ -381,6 +394,18 @@ impl PciDevice for Port {
         }
         self.bridge.route_errors(at, received, out);
         self.update_irq();
+    }
+
+    /// Errors not seen yet too: a rate needs the 0 before the first.
+    fn counts(&self, out: &mut Vec<Count>) {
+        out.extend(PortError::ALL.iter().map(|&error| Count {
+            name: "pcie_port_errors_total",
+            labels: vec![("port", self.id.clone()), ("error", error.to_string())],
+            value: self.errors[error as usize],
+        }));
+        if let Some(dev) = &self.link {
+            dev.counts(out);
+        }
     }
 
     fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {

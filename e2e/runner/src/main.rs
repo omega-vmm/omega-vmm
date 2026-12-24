@@ -151,7 +151,7 @@ fn virtio() -> Result<u8> {
     let run = run("virtio")?;
     let disk = run.tmp.join("disk.img");
     File::create(&disk)?.set_len(SECTORS << 9)?;
-    let vsock = run.socket("vsock")?;
+    let (api, vsock) = (run.socket("api")?, run.socket("vsock")?);
     let echo = UnixListener::bind(format!("{vsock}_{ECHO}"))?;
     thread::spawn(move || -> io::Result<()> {
         let (stream, _) = echo.accept()?;
@@ -173,6 +173,8 @@ fn virtio() -> Result<u8> {
             &format!("tap={TAP},queues=4,bus=rp1"),
             "--vsock",
             &format!("cid={CID},socket={vsock}"),
+            "--api-socket",
+            &api,
         ],
     )?;
     let echoed = vm.step(Some(VSOCK)) && {
@@ -186,7 +188,17 @@ fn virtio() -> Result<u8> {
         }
         result.is_ok()
     };
+    let mut missing = Vec::new();
     let attached = if vm.step(Some(PAIRS)) {
+        missing = missing_metrics(
+            &api,
+            &[
+                "virtio_net_receive_packets_total{",
+                "virtio_net_receive_bytes_total{",
+                "virtio_net_transmit_packets_total{",
+                "virtio_net_transmit_bytes_total{",
+            ],
+        )?;
         let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
         let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
         names.filter(|n| n.starts_with("rx-")).count()
@@ -212,55 +224,68 @@ fn virtio() -> Result<u8> {
         return Ok(1);
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
-    Ok(if echoed { status } else { 1 })
+    let counted = check_metrics(&missing);
+    Ok(if echoed && counted { status } else { 1 })
 }
 
 fn power() -> Result<u8> {
     let run = run("power")?;
     let api = run.socket("api")?;
-    let mut vm = run.boot(
-        "e2e-guest power-button",
-        &["--cpus", "2", "--api-socket", &api],
-    )?;
+    let args = ["--cpus", "2", "--root-port", "id=rp0", "--api-socket", &api];
+    let mut vm = run.boot("e2e-guest power-button", &args)?;
     let mut missing = Vec::new();
     if vm.step(Some(POWER)) {
-        missing = missing_metrics(&api)?;
         let remote = std::env::current_exe()?.with_file_name("omega-remote");
-        run_ok(Command::new(remote).args(["--api-socket", &api, "shutdown"]))?;
+        let remote = |args: &[&str]| {
+            run_ok(
+                Command::new(&remote)
+                    .args(["--api-socket", &api])
+                    .args(args),
+            )
+        };
+        remote(&["inject-error", "rp0", "bad-tlp"])?;
+        missing = missing_metrics(
+            &api,
+            &[
+                "kvm_vm_pages_4k ",
+                r#"kvm_vcpu_exits_total{vcpu="0"}"#,
+                r#"kvm_vcpu_exits_total{vcpu="1"}"#,
+                r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
+                r#"{reason="io",device="serial",access="write"}"#,
+                r#"{reason="mmio",device="pci_config",access="read"}"#,
+                r#"pcie_port_errors_total{port="rp0",error="bad-tlp"} 1"#,
+            ],
+        )?;
+        remote(&["shutdown"])?;
     }
     let status = vm.wait()?;
-    if missing.is_empty() {
-        println!("{}", Line::Ok("metrics of the VM and each vCPU"));
-        Ok(status)
-    } else {
-        println!("{}", Line::Fail(format!("no metrics {missing:?}")));
-        Ok(1)
-    }
+    Ok(if check_metrics(&missing) { status } else { 1 })
 }
 
-/// Which metrics the API at `socket` lacks, or gives as 0.
-fn missing_metrics(socket: &str) -> Result<Vec<&'static str>> {
+/// Which of `samples` the API at `socket` has no metric like, or only 0.
+fn missing_metrics<'a>(socket: &str, samples: &[&'a str]) -> Result<Vec<&'a str>> {
     let mut stream = UnixStream::connect(socket).context(socket.to_owned())?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.write_all(b"GET /v1/metrics HTTP/1.1\r\nHost: vmm\r\nConnection: close\r\n\r\n")?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
     ensure!(reply.starts_with("HTTP/1.1 200"), "metrics: {reply}");
-    let counted = |sample: &&str| {
+    let counted = |sample: &str| {
         (reply.lines())
-            .filter(|line| line.contains(*sample))
+            .filter(|line| line.contains(sample))
             .any(|line| !line.ends_with(" 0"))
     };
-    let mut samples = vec![
-        "kvm_vm_pages_4k ",
-        r#"kvm_vcpu_exits_total{vcpu="0"}"#,
-        r#"kvm_vcpu_exits_total{vcpu="1"}"#,
-        r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
-        r#"{reason="io",device="serial",access="write"}"#,
-        r#"{reason="mmio",device="pci_config",access="read"}"#,
-    ];
-    samples.retain(|s| !counted(s));
-    Ok(samples)
+    Ok((samples.iter().copied()).filter(|s| !counted(s)).collect())
+}
+
+/// Prints whether metrics are `missing`; true if none are.
+fn check_metrics(missing: &[&str]) -> bool {
+    if missing.is_empty() {
+        println!("{}", Line::Ok("metrics"));
+    } else {
+        println!("{}", Line::Fail(format!("no metrics {missing:?}")));
+    }
+    missing.is_empty()
 }
 
 fn reboot() -> Result<u8> {

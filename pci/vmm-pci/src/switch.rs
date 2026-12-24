@@ -2,8 +2,8 @@ use super::bridge::Bridge;
 use super::config_space::PortType;
 use super::port::{self, Port};
 use super::{
-    Access, Bdf, Bus, ConfigRequest, DOWNSTREAM_PORT, Doorbell, ErrorMessage, Irq, PciDevice,
-    UPSTREAM_PORT, routing,
+    Access, Bdf, Bus, ConfigRequest, Count, DOWNSTREAM_PORT, Doorbell, ErrorMessage, Irq,
+    PciDevice, UPSTREAM_PORT, routing,
 };
 use crate::dma::Requester;
 use std::sync::Arc;
@@ -108,6 +108,10 @@ impl PciDevice for Switch {
 
     fn ports(&self, _at: Option<Bdf>, out: &mut Vec<Status>) {
         self.ports.ports(self.upstream.secondary(), out);
+    }
+
+    fn counts(&self, out: &mut Vec<Count>) {
+        self.ports.counts(out);
     }
 
     fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {

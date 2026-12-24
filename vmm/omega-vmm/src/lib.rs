@@ -143,6 +143,9 @@ pub fn run(
         .transpose()?;
     let reboot = || {
         info!("the guest reset");
+        if let Some(metrics) = &metrics {
+            metrics.reboots.add(1);
+        }
         device_manager.reset()?;
         if let Some(uart) = &uart {
             uart.lock().unwrap().reset();

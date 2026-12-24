@@ -18,7 +18,7 @@ use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
 use vmm_pci::routing::{AcsViolation, Routing};
 use vmm_pci::switch::Switch;
-use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
+use vmm_pci::{Access, Bdf, Count, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::{Event, LinkDevice};
 use vmm_seccomp::Seccomp;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
@@ -309,6 +309,11 @@ impl DeviceManager {
 
     pub(crate) fn config(&self) -> Vec<Device> {
         self.root.lock().unwrap().config()
+    }
+
+    /// What the devices have counted.
+    pub(crate) fn counts(&self) -> Vec<Count> {
+        self.root.lock().unwrap().counts()
     }
 
     pub(crate) fn ports(&self) -> Vec<Status> {

@@ -484,6 +484,30 @@ pub enum PortError {
     UncorrectableInternalError,
 }
 
+impl PortError {
+    /// Each, in order.
+    pub const ALL: [Self; 18] = [
+        Self::ReceiverError,
+        Self::BadTlp,
+        Self::BadDllp,
+        Self::ReplayNumRollover,
+        Self::ReplayTimerTimeout,
+        Self::CorrectedInternalError,
+        Self::DataLinkProtocolError,
+        Self::SurpriseDownError,
+        Self::PoisonedTlpReceived,
+        Self::FlowControlProtocolError,
+        Self::CompletionTimeout,
+        Self::CompleterAbort,
+        Self::UnexpectedCompletion,
+        Self::ReceiverOverflow,
+        Self::MalformedTlp,
+        Self::UnsupportedRequestError,
+        Self::AcsViolation,
+        Self::UncorrectableInternalError,
+    ];
+}
+
 impl fmt::Display for PortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = clap::ValueEnum::to_possible_value(self).expect("every error has a name");

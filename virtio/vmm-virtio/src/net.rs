@@ -27,6 +27,7 @@ use virtio_bindings::virtio_net::{
 use virtio_spec::features::bit;
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
+use vmm_pci::{Count, Counter};
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -76,6 +77,46 @@ pub struct Net {
     /// False for a socket standing in for a tap, which has no offloads.
     tap: bool,
     queue_max_sizes: Vec<u16>,
+    /// Each queue pair's, kept as the device resets.
+    counts: Vec<Arc<FrameCounts>>,
+}
+
+/// What a queue pair moved: frames as they cross the tap, where one of a
+/// segmentation offload is one, and their bytes without the virtio header.
+///
+/// On a cache line of its own, as each worker writes its pair's.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct FrameCounts {
+    received: Counter,
+    received_bytes: Counter,
+    /// Times frames came to wait for the driver's buffers.
+    starved: Counter,
+    sent: Counter,
+    sent_bytes: Counter,
+    /// Frames from the driver that the tap or their memory refused.
+    dropped: Counter,
+}
+
+impl FrameCounts {
+    fn receive(&self, len: usize) {
+        self.received.add(1);
+        self.received_bytes
+            .add(len.saturating_sub(VNET_HDR_LEN) as u64);
+    }
+
+    /// `written` is what the tap took, header included; 0 if the frame was
+    /// not in memory.
+    fn send(&self, written: &io::Result<usize>) {
+        match written {
+            Ok(len) if *len > 0 => {
+                self.sent.add(1);
+                self.sent_bytes.add(len.saturating_sub(VNET_HDR_LEN) as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(_) | Err(_) => self.dropped.add(1),
+        }
+    }
 }
 
 impl Net {
@@ -95,6 +136,7 @@ impl Net {
         Self {
             mac: config.mac.unwrap_or_else(Mac::random),
             config: config.clone(),
+            counts: taps.iter().map(|_| Arc::default()).collect(),
             taps: taps.into_iter().map(Arc::new).collect(),
             tap,
             queue_max_sizes,
@@ -186,6 +228,7 @@ impl VirtioDevice for Net {
                 buffers: IoVecs::default(),
                 room: 0,
                 iovecs: IoVecs::default(),
+                counts: Arc::clone(&self.counts[n]),
             };
             workers.spawn(Thread::Net, format!("net{n}"), pair)?;
         }
@@ -200,6 +243,27 @@ impl VirtioDevice for Net {
             mac: Some(self.mac),
             ..self.config.clone()
         }))
+    }
+
+    fn counts(&self, out: &mut Vec<Count>) {
+        for (queue, c) in self.counts.iter().enumerate() {
+            let counts = [
+                ("virtio_net_receive_packets_total", &c.received),
+                ("virtio_net_receive_bytes_total", &c.received_bytes),
+                ("virtio_net_receive_no_buffers_total", &c.starved),
+                ("virtio_net_transmit_packets_total", &c.sent),
+                ("virtio_net_transmit_bytes_total", &c.sent_bytes),
+                ("virtio_net_transmit_drop_total", &c.dropped),
+            ];
+            out.extend(counts.map(|(name, counter)| Count {
+                name,
+                labels: vec![
+                    ("tap", self.config.tap.clone()),
+                    ("queue", queue.to_string()),
+                ],
+                value: counter.get(),
+            }));
+        }
     }
 }
 
@@ -229,6 +293,7 @@ struct Pair {
     room: usize,
     /// The frame `transmit` is sending.
     iovecs: IoVecs,
+    counts: Arc<FrameCounts>,
 }
 
 /// A pair's tap queue, and what its worker waits on it for.
@@ -289,6 +354,7 @@ impl Pair {
                 return Ok(false);
             }
         };
+        self.counts.receive(left);
         let (mut chains, mut iovecs) = (0, 0);
         for h in &mut self.held {
             self.room -= h.len;
@@ -320,6 +386,7 @@ impl Pair {
         }
         if starved != self.tap.starved {
             self.tap.starved = starved;
+            self.counts.starved.add(starved.into());
             self.watch_tap(poll);
         }
     }
@@ -360,6 +427,7 @@ impl Pair {
                         Err(Broken) => Ok(0),
                     };
                     iovecs.clear();
+                    self.counts.send(&sent);
                     if let Err(e) = sent {
                         if e.kind() == io::ErrorKind::WouldBlock {
                             vq.unpop();

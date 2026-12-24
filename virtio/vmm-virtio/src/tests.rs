@@ -291,6 +291,28 @@ mod net_device {
     virtio_host::virtio_conformance!(VIRTIO);
     virtio_host::virtio_net_tests!(net_bench);
 
+    #[test]
+    fn frames_are_counted() {
+        let mut d = Driver::ready(net_bench(), REQUIRED);
+        let counts = |d: &Driver<Bench>| {
+            let mut out = Vec::new();
+            PciDevice::counts(&d.dev.dev, &mut out);
+            out.iter().map(|c| c.value).collect::<Vec<_>>()
+        };
+        d.dev.arrive(&[0; 100]);
+        assert_eq!(counts(&d), [0, 0, 1, 0, 0, 0], "no buffers");
+        let buf = d.buffer(2048, true);
+        d.add(RXQ, &[buf]);
+        d.kick(RXQ);
+        assert_eq!(counts(&d), [1, 100, 1, 0, 0, 0]);
+        let (frame, _) = net::nop(&mut d);
+        let len: u32 = frame.iter().map(|b| b.len).sum();
+        d.add(TXQ, &frame);
+        d.kick(TXQ);
+        let bytes = u64::from(len) - VNET_HDR_LEN as u64;
+        assert_eq!(counts(&d), [1, 100, 1, 1, bytes, 0]);
+    }
+
     /// The device holds the chains it has not used, which are never more
     /// than the queue's size.
     #[test]

@@ -1,12 +1,12 @@
-//! What the VMM and KVM count of the running VM, in Prometheus's text
-//! format. Every count starts again when the guest reboots.
+//! What the VMM and KVM count, in Prometheus's text format. The counts of
+//! vCPUs, and KVM's, start again when the guest reboots.
 
 use crate::kvm_stats::KvmStats;
 use crate::vcpu_exits::{self, ExitDurations};
 use std::fmt::{Display, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use vmm_pci::{Count, Counter};
 
 /// A histogram's buckets are up to 2^FIRST ns, or 64 ns, and up to twice
 /// that and so on, to 2^LAST ns, or 1 s; one more is for what is longer.
@@ -14,10 +14,13 @@ const FIRST: u32 = 6;
 const LAST: u32 = 30;
 const BUCKETS: usize = (LAST - FIRST + 2) as usize;
 
-/// The metrics of the VM while it runs.
 #[derive(Debug, Default)]
-pub(crate) struct Metrics(Mutex<Option<Running>>);
+pub(crate) struct Metrics {
+    pub reboots: Counter,
+    running: Mutex<Option<Running>>,
+}
 
+/// The metrics of the VM while it runs.
 #[derive(Debug)]
 pub(crate) struct Running {
     /// Each vCPU's.
@@ -28,12 +31,24 @@ pub(crate) struct Running {
 
 impl Metrics {
     pub(crate) fn set(&self, running: Option<Running>) {
-        *self.0.lock().unwrap() = running;
+        *self.running.lock().unwrap() = running;
     }
 
-    pub(crate) fn text(&self) -> String {
+    /// With what the `devices` count.
+    pub(crate) fn text(&self, mut devices: Vec<Count>) -> String {
+        const REBOOTS: &str = "vmm_guest_reboots_total";
         let mut out = Text::default();
-        if let Some(running) = &*self.0.lock().unwrap() {
+        out.metric(REBOOTS, "counter");
+        out.sample(REBOOTS, "", self.reboots.get());
+        // A metric's samples go together.
+        devices.sort_by_key(|c| c.name);
+        for metric in devices.chunk_by(|a, b| a.name == b.name) {
+            out.metric(metric[0].name, "counter");
+            for count in metric {
+                out.sample(count.name, &labels(&count.labels), count.value);
+            }
+        }
+        if let Some(running) = &*self.running.lock().unwrap() {
             vcpu_exits::write(&running.exits, &mut out);
             running.kvm.iter().for_each(|stats| stats.write(&mut out));
         }
@@ -41,12 +56,19 @@ impl Metrics {
     }
 }
 
-/// Durations. One thread at a time may record: it uses no atomic
-/// read-modify-write, so what two record at once may be lost.
+fn labels(labels: &[(&str, String)]) -> String {
+    let label = |(key, value): &(&str, String)| {
+        let value = value.replace('\\', r"\\").replace('"', "\\\"");
+        format!("{key}=\"{}\"", value.replace('\n', r"\n"))
+    };
+    labels.iter().map(label).collect::<Vec<_>>().join(",")
+}
+
+/// Durations. One thread at a time may record, as with a `Counter`.
 #[derive(Debug, Default)]
 pub(crate) struct Histogram {
-    buckets: [AtomicU64; BUCKETS],
-    sum_ns: AtomicU64,
+    buckets: [Counter; BUCKETS],
+    sum_ns: Counter,
 }
 
 impl Histogram {
@@ -54,8 +76,8 @@ impl Histogram {
         let ns = duration.as_nanos() as u64;
         let power = ns.next_power_of_two().trailing_zeros();
         let bucket = power.clamp(FIRST, LAST + 1) - FIRST;
-        add(&self.buckets[bucket as usize], 1);
-        add(&self.sum_ns, ns);
+        self.buckets[bucket as usize].add(1);
+        self.sum_ns.add(ns);
     }
 
     /// Writes `parts` as one histogram, `name`, unless all are empty.
@@ -69,20 +91,15 @@ impl Histogram {
         let mut sum_ns = 0;
         for part in parts {
             for (count, bucket) in counts.iter_mut().zip(&part.buckets) {
-                *count += bucket.load(Ordering::Relaxed);
+                *count += bucket.get();
             }
-            sum_ns += part.sum_ns.load(Ordering::Relaxed);
+            sum_ns += part.sum_ns.get();
         }
         if counts.iter().any(|&n| n > 0) {
             let bounds = (FIRST..=LAST).map(|power| seconds(1 << power));
             out.histogram(name, labels, bounds, &counts, seconds(sum_ns));
         }
     }
-}
-
-fn add(counter: &AtomicU64, n: u64) {
-    let value = counter.load(Ordering::Relaxed).wrapping_add(n);
-    counter.store(value, Ordering::Relaxed);
 }
 
 const fn seconds(ns: u64) -> f64 {
@@ -167,7 +184,24 @@ mod tests {
     }
 
     #[test]
-    fn nothing_while_no_vm_runs() {
-        assert_eq!(Metrics::default().text(), "");
+    fn what_devices_count_is_grouped_by_metric() {
+        let count = |name, port: &str| Count {
+            name,
+            labels: vec![("port", port.to_owned())],
+            value: 1,
+        };
+        let metrics = Metrics::default();
+        metrics.reboots.add(2);
+        let devices = vec![count("b", "x"), count("a", "\"\\\n"), count("b", "y")];
+        let expected = r#"
+# TYPE vmm_guest_reboots_total counter
+vmm_guest_reboots_total 2
+# TYPE a counter
+a{port="\"\\\n"} 1
+# TYPE b counter
+b{port="x"} 1
+b{port="y"} 1
+"#;
+        assert_eq!(metrics.text(devices), expected.trim_start());
     }
 }

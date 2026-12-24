@@ -1,7 +1,7 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
 use super::routing::Routing;
-use super::{Access, Bdf, Bus, ConfigRequest, Doorbell, HOST_BRIDGE, PciDevice};
+use super::{Access, Bdf, Bus, ConfigRequest, Count, Doorbell, HOST_BRIDGE, PciDevice};
 use crate::dma::Requester;
 use anyhow::{Context, Result, ensure};
 use std::ops::{Range, RangeInclusive};
@@ -212,6 +212,13 @@ impl RootComplex {
     /// How requests and completions from below the root ports route.
     pub fn routing(&self) -> Routing {
         Routing::new(self.devices().filter_map(PciDevice::routing).collect())
+    }
+
+    /// What every device has counted.
+    pub fn counts(&self) -> Vec<Count> {
+        let mut out = Vec::new();
+        self.roots.iter().for_each(|r| r.bus.counts(&mut out));
+        out
     }
 
     pub fn ports(&self) -> Vec<Status> {

@@ -45,7 +45,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
-use vmm_pci::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice};
+use vmm_pci::{Access, Bdf, ConfigRequest, Count, Doorbell, Irq, PciDevice};
 use vmm_seccomp::Seccomp;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -98,6 +98,8 @@ pub trait VirtioDevice: Send + fmt::Debug {
     fn device_config(&self) -> Option<config::Device> {
         None
     }
+    /// Appends what it has counted.
+    fn counts(&self, _out: &mut Vec<Count>) {}
 }
 
 /// How a device's workers interrupt the driver.
@@ -563,6 +565,10 @@ impl PciDevice for VirtioPci {
 
     fn device_config(&self) -> Option<config::Device> {
         self.dev.device_config()
+    }
+
+    fn counts(&self, out: &mut Vec<Count>) {
+        self.dev.counts(out);
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {

@@ -54,19 +54,20 @@ pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
     let content = |of: &str| Header::from_bytes("Content-Type", of).unwrap();
     let json = content("application/json");
     let prometheus = content("text/plain; version=0.0.4");
-    let metrics = Arc::clone(&vmm.metrics);
+    let (metrics, device_manager) = (Arc::clone(&vmm.metrics), Arc::clone(&vmm.device_manager));
     // Each request on a thread of its own, for a client may never finish
     // sending one; those that have arrived are handled one at a time.
     let handling = Arc::new(Mutex::new(vmm));
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
             let handling = Arc::clone(&handling);
-            let (metrics, json, prometheus) =
-                (Arc::clone(&metrics), json.clone(), prometheus.clone());
+            let (metrics, device_manager) = (Arc::clone(&metrics), Arc::clone(&device_manager));
+            let (json, prometheus) = (json.clone(), prometheus.clone());
             let answer = move || {
-                // Even while a request to change the VM is handled.
+                // Even while another request is handled.
                 if *request.method() == Method::Get && request.url() == "/v1/metrics" {
-                    let response = Response::from_string(metrics.text()).with_header(prometheus);
+                    let response = Response::from_string(metrics.text(device_manager.counts()))
+                        .with_header(prometheus);
                     return respond(request, response);
                 }
                 let (status, reply) = match read_body(&mut request) {

@@ -1,5 +1,5 @@
 use super::port::Port;
-use super::{Access, Bdf, ConfigRequest, Doorbell, ErrorMessage, PciDevice};
+use super::{Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, PciDevice};
 use crate::dma::Requester;
 use std::sync::Arc;
 use vmm_api::config::Status;
@@ -71,6 +71,10 @@ impl<D: PciDevice + ?Sized> Bus<D> {
         for (n, d) in self.0.iter_mut().enumerate() {
             d.route_errors(Bdf::new(number, n as u8, 0), out);
         }
+    }
+
+    pub fn counts(&self, out: &mut Vec<Count>) {
+        self.0.iter().for_each(|d| d.counts(out));
     }
 
     pub fn ports(&self, number: Option<u8>, out: &mut Vec<Status>) {
