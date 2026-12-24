@@ -266,6 +266,16 @@ impl VirtioPci {
         self.workers.settle();
     }
 
+    /// For the log. `Debug` would have a device's files read their paths,
+    /// which the seccomp filter of a vCPU does not allow.
+    fn name(&self) -> String {
+        let config = self.dev.device_config();
+        config.map_or_else(
+            || format!("virtio device type {}", self.dev.device_type()),
+            |c| c.to_string(),
+        )
+    }
+
     fn reset_device(&mut self) {
         self.workers.stop();
         self.dev.reset();
@@ -333,9 +343,9 @@ impl VirtioPci {
             let irq = self.irq.clone();
             vqs.push(Virtqueue::new(queue, self.mem.clone(), kick, irq, index));
         }
-        debug!("{:?}: driver ok, features {features:#x}", self.dev);
+        debug!("{}: driver ok, features {features:#x}", self.name());
         if let Err(e) = self.dev.activate(features, vqs, &mut self.workers) {
-            warn!("{:?}: {e}", self.dev);
+            warn!("{}: {e}", self.name());
             self.workers.stop();
             self.irq.needs_reset();
         }
