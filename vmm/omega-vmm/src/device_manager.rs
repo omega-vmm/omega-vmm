@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::{self, Device, PortError, Status};
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::mappings_max;
@@ -281,6 +281,10 @@ impl DeviceManager {
     pub(crate) fn plug(&self, id: &str, dev: &Device) -> Result<Status, Error> {
         let old = self.port(id)?.device;
         self.check_ids(std::slice::from_ref(dev), old.as_ref())?;
+        if dev.maps_memory() && self.mem.iter().any(|r| r.file_offset().is_none()) {
+            let e = anyhow!("{dev} maps the guest's memory, which takes --shared-memory");
+            return Err(Error::Invalid(e));
+        }
         let built = self.build(dev, false)?;
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;

@@ -48,6 +48,10 @@ pub struct Vm {
     pub cmdline: String,
     #[serde(default = "default_memory")]
     pub memory: Size,
+    /// Whether other processes can map the memory, which plugging in a
+    /// device that does takes; it is so anyway if `pci` has one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_memory: bool,
     #[serde(default = "default_cpus")]
     pub cpus: Cpus,
     /// The NUMA nodes, node n at index n; none is one node with every CPU
@@ -1060,6 +1064,7 @@ mod tests {
             r#"{
                 "kernel": "vmlinuz",
                 "memory": "1G",
+                "shared_memory": true,
                 "pci": [
                     {"type": "root_port", "id": "rp0", "device":
                         {"type": "switch", "id": "sw0", "ports": [

@@ -205,6 +205,7 @@ mod tests {
             initramfs: Vec::new(),
             cmdline: "console=ttyS0".into(),
             memory: Size(1 << 30),
+            shared_memory: false,
             cpus: "2".parse().unwrap(),
             numa: Vec::new(),
             iommu: Iommu::Virtio,
@@ -258,15 +259,18 @@ mod tests {
         assert_eq!(status("GET", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("PUT", "/v1/ports/rp0/device", "{"), 400);
-        let missing = r#"{"type": "vfio_user", "socket": "/nonexistent.sock"}"#;
-        let (code, body) = handle(&vmm, "PUT", "/v1/ports/rp0/device", missing);
-        assert_eq!(code, 400);
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap()
-                .contains("/nonexistent.sock")
-        );
+        let refused = [
+            (r#"{"type": "disk", "path": "/none.img"}"#, "/none.img"),
+            (
+                r#"{"type": "vfio_user", "socket": "/none.sock"}"#,
+                "--shared-memory",
+            ),
+        ];
+        for (device, why) in refused {
+            let (code, body) = handle(&vmm, "PUT", "/v1/ports/rp0/device", device);
+            assert_eq!(code, 400);
+            assert!(body["error"].as_str().unwrap().contains(why), "{body}");
+        }
         let rp = r#"{"type": "root_port", "id": "rp2"}"#;
         assert_eq!(status("PUT", "/v1/ports/rp0/device", rp), 400);
         assert_eq!(status("PUT", "/v1/ports/rp9/device", rp), 404);

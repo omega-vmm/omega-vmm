@@ -127,6 +127,7 @@ mod tests {
             initramfs: Vec::new(),
             cmdline: String::new(),
             memory: Size(numa.iter().map(|n| n.memory.0).sum()),
+            shared_memory: false,
             cpus: cpus.parse().unwrap(),
             numa,
             iommu: config::Iommu::Virtio,

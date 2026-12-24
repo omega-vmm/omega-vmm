@@ -38,8 +38,8 @@ struct Args {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "cpus", "numa",
-                              "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
+        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "shared_memory", "cpus",
+                              "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.
@@ -54,6 +54,11 @@ struct Args {
     /// instead.
     #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY, conflicts_with = "numa")]
     memory: Size,
+    /// Let omega-remote plug in vfio-user and VFIO devices, which map the
+    /// guest's memory. The host's kernel by default gives such memory no
+    /// huge pages; a VM that starts with such a device has it anyway.
+    #[arg(long)]
+    shared_memory: bool,
     /// N cores, or a topology: vCPU n is thread n % threads of its core,
     /// the next vCPU the next thread or core. APIC IDs number each level
     /// in a power of 2 and stop at 254.
@@ -112,6 +117,7 @@ impl Args {
             initramfs: self.initramfs,
             cmdline: self.cmdline,
             memory,
+            shared_memory: self.shared_memory,
             cpus: self.cpus,
             numa: self.numa,
             iommu: self.iommu,

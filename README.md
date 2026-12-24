@@ -20,7 +20,8 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
   multi-queue; virtio-vsock on Unix sockets; virtio-console;
   virtio-iommu or Intel VT-d.
 - **Passthrough**: host PCI functions bound to vfio-pci, through VFIO and
-  iommufd; devices served over vfio-user.
+  iommufd; devices served over vfio-user. Plugging one into a running VM
+  takes `--shared-memory`, without which RAM has huge pages.
 - **Control**: a REST API on a Unix socket, and `omega-remote` to use it.
   `omega-remote shutdown` presses the power button. A guest that resets
   boots again, unless `--no-reboot`.

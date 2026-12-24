@@ -75,8 +75,7 @@ pub fn run(
     signals::interrupt_vcpus()?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
-    // omega-remote may plug in a device that maps it.
-    let shared = api_socket.is_some() || config.pci.iter().any(Device::maps_memory);
+    let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
     let mut vm = vm::Vm::new(config.memory.0, shared)?;
     let device_manager = DeviceManager::new(
         vm.irq(),
