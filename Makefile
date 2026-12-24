@@ -5,10 +5,18 @@ help: ## List targets
 
 lint: ## rustfmt and clippy
 	cargo fmt --all --check
+	cargo fmt --manifest-path fuzz/Cargo.toml --check
 	cargo clippy --all-targets -- -D warnings
 
 test: ## Unit, PCI Express hierarchy and virtio conformance tests (no VM)
 	cargo test
+
+# cargo-fuzz's sanitizer needs unstable flags of the pinned compiler.
+fuzz: ## Fuzz what a guest or a linked device controls, FUZZ_SECONDS (60) a target; needs cargo-fuzz
+	for t in link pci virtio vtd; do \
+		RUSTC_BOOTSTRAP=1 cargo fuzz run $$t -- -max_total_time=$(or $(FUZZ_SECONDS),60) \
+			-max_len=8192 -timeout=10 -malloc_limit_mb=600 || exit 1; \
+	done
 
 vmm: ## Build omega-vmm, omega-remote and the e2e runner
 	cargo build --release -p omega-vmm -p vmm-api -p e2e-runner
@@ -51,4 +59,4 @@ clean: ## Remove build outputs (keeps downloads)
 distclean: clean ## Also remove build/; keeps the download cache
 	rm -rf build
 
-.PHONY: help lint test vmm fetch fetch-ubuntu guest e2e ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean
+.PHONY: help lint test fuzz vmm fetch fetch-ubuntu guest e2e ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean

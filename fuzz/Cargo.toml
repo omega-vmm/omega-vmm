@@ -1,0 +1,52 @@
+[package]
+name = "omega-vmm-fuzz"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not of the workspace: cargo-fuzz builds it with a sanitizer.
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1.4.2", features = ["derive"] }
+libfuzzer-sys = "0.4.10"
+pci-spec = { path = "../pci/pci-spec" }
+pcie-link = { path = "../pci/pcie-link" }
+virtio-spec = { path = "../virtio/virtio-spec" }
+vm-memory = "0.18.0"
+vmm-api = { path = "../vmm/vmm-api" }
+vmm-pci = { path = "../pci/vmm-pci" }
+vmm-seccomp = { path = "../vmm/vmm-seccomp" }
+vmm-virtio = { path = "../virtio/vmm-virtio" }
+vmm-vtd = { path = "../iommu/vmm-vtd" }
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci"
+path = "fuzz_targets/pci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "virtio"
+path = "fuzz_targets/virtio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vtd"
+path = "fuzz_targets/vtd.rs"
+test = false
+doc = false
+bench = false

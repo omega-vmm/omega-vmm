@@ -75,6 +75,7 @@ fetches it and runs [`examples/ubuntu.sh`](examples/ubuntu.sh).
 
 ```sh
 make test                  # the hierarchy, IOMMUs, devices, conformance; no VM
+make fuzz                  # what a guest or a linked device controls, with cargo-fuzz
 make e2e                   # CPU topology and NUMA, the VMM's virtio devices
 make ubuntu-e2e            # Ubuntu's cloud image, checked by cloud-init
 sudo tools/vfio-bind.sh 0000:01:00.0
@@ -95,6 +96,7 @@ The crates, by domain, as [rust-vmm](https://github.com/rust-vmm/rust-vmm)'s:
 | [`nvme/`](nvme) | the NVM Express specification |
 | [`vmm/`](vmm) | `omega-vmm`, `omega-remote` with the VM's JSON, and the seccomp filters |
 | [`e2e/`](e2e) | the guest image's tests, and their runner, a library too |
+| [`fuzz/`](fuzz) | fuzz targets for the link, the hierarchy, virtio and VT-d |
 | [`tools/`](tools), [`examples/`](examples) | the scripts the Makefile runs; VMs to try |
 
 ## License
