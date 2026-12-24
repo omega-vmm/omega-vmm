@@ -78,6 +78,8 @@ pub(crate) struct DeviceManager {
     events: Sender<Event>,
     /// For the devices' workers.
     seccomp: Seccomp,
+    /// A device may map guest RAM.
+    shared: bool,
 }
 
 impl DeviceManager {
@@ -88,6 +90,7 @@ impl DeviceManager {
         mem: GuestMemoryMmap,
         io_events: IoEvents,
         seccomp: Seccomp,
+        shared: bool,
     ) -> Arc<Self> {
         let (events, rx) = mpsc::channel();
         Arc::new_cyclic(|dm: &Weak<Self>| {
@@ -114,6 +117,7 @@ impl DeviceManager {
                 routing: Arc::default(),
                 events,
                 seccomp,
+                shared,
             }
         })
     }
@@ -227,7 +231,7 @@ impl DeviceManager {
                     }
                 }
                 config::Iommu::Intel => {
-                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone());
+                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared);
                     Iommu::Intel(Arc::new(unit))
                 }
             };

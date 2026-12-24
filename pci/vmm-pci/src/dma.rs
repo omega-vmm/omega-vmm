@@ -220,6 +220,24 @@ pub trait Mapper: Send + fmt::Debug {
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
 }
 
+/// An IOMMU's tables, for a function whose translations it looks up as the
+/// function needs them.
+pub trait Walker: Send + fmt::Debug {
+    /// What the tables map in `range`, to be cached until invalidated.
+    fn walk(&self, range: &Range<u64>) -> Translations;
+    /// Whether the function may use Address Translation Services.
+    fn ats(&self) -> bool;
+}
+
+/// What a `Walker` finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Translations {
+    /// The function reaches guest RAM at its own addresses.
+    Bypass,
+    /// These alone, in the range asked for.
+    Mappings(Vec<Mapping>),
+}
+
 /// A function's Address Translation Cache.
 pub trait DeviceTlb: Send + Sync + fmt::Debug {
     /// Has `function` drop the translations it caches of the `size` bytes
@@ -238,6 +256,9 @@ pub struct Requester {
     ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
     mappings_max: usize,
+    /// Held for a whole change, `state` only while it changes mappings: I/O
+    /// the change waits for may need `state` to look up more.
+    changing: Mutex<()>,
     /// Those of every `Memory` of the function.
     readers: Mutex<Vec<Weak<Readers>>>,
     refused: AtomicU64,
@@ -247,6 +268,8 @@ pub struct Requester {
 struct State {
     mappings: BTreeMap<u64, Mapping>,
     mapper: Option<Box<dyn Mapper>>,
+    /// Where to look up what `mappings` lacks, if it is only a cache.
+    walker: Option<Box<dyn Walker>>,
 }
 
 impl Requester {
@@ -258,10 +281,12 @@ impl Requester {
             state: Mutex::new(State {
                 mappings: BTreeMap::new(),
                 mapper,
+                walker: None,
             }),
             bypass: AtomicBool::new(false),
             ats: AtomicBool::new(false),
             device_tlb: None,
+            changing: Mutex::default(),
             readers: Mutex::default(),
             refused: AtomicU64::new(0),
         };
@@ -290,16 +315,97 @@ impl Requester {
     }
 
     pub fn ats(&self) -> bool {
-        self.ats.load(Ordering::Acquire)
+        let s = self.state.lock().unwrap();
+        (s.walker.as_ref()).map_or_else(|| self.ats.load(Ordering::Acquire), |w| w.ats())
     }
 
     /// The guest physical page that the page at `iova` maps to, and its
     /// permissions; None if it is not mapped.
     pub fn translation(&self, iova: u64) -> Option<(u64, Permissions)> {
         let page = iova & !0xfff;
-        let s = self.state.lock().unwrap();
-        let (_, m) = s.mappings.range(..=page).next_back()?;
-        (page - m.iova < m.len).then(|| (m.gpa + (page - m.iova), m.perm))
+        let mut s = self.state.lock().unwrap();
+        let cached = |s: &State| {
+            let (_, m) = s.mappings.range(..=page).next_back()?;
+            (page - m.iova < m.len).then(|| (m.gpa + (page - m.iova), m.perm))
+        };
+        cached(&s).or_else(|| {
+            self.walk(&mut s, &(page..page.saturating_add(1)));
+            cached(&s)
+        })
+    }
+
+    /// Has the function reach what `walker` finds, and forget what it did
+    /// before. For a function without a `Mapper`, which is told of mappings
+    /// before it uses them.
+    pub fn follow(&self, walker: Box<dyn Walker>) {
+        self.change(|s| {
+            self.bypass.store(false, Ordering::Release);
+            s.walker = Some(walker);
+            self.forget(s, &(0..u64::MAX));
+            true
+        });
+    }
+
+    /// Forgets what the walker found in `range`.
+    pub fn invalidate(&self, range: &Range<u64>) {
+        self.change(|s| {
+            let translates = !self.bypass.load(Ordering::Acquire);
+            if translates {
+                self.forget(s, range);
+            }
+            // Even if it forgot nothing: `walk` may have, and does not wait.
+            translates
+        });
+    }
+
+    /// Has `f` change the mappings, and if it says it took any away, waits
+    /// for the I/O that may have looked them up.
+    fn change(&self, f: impl FnOnce(&mut State) -> bool) {
+        let changing = self.changing.lock().unwrap();
+        let removed = f(&mut self.state.lock().unwrap());
+        if removed {
+            self.synchronize(&changing);
+        }
+    }
+
+    fn forget(&self, s: &mut State, range: &Range<u64>) {
+        if s.mapper.is_none() && *range == (0..u64::MAX) {
+            s.mappings.clear();
+            self.iotlb.write().unwrap().invalidate_all();
+        } else {
+            self.replace(s, range, []);
+        }
+    }
+
+    /// Caches what the walker, if there is one, finds in `range`. With `s`
+    /// locked, no invalidation comes between its reading the tables and
+    /// this keeping what they said. The caller may have I/O in flight, so
+    /// this cannot wait for any: the driver's next invalidation does.
+    fn walk(&self, s: &mut State, range: &Range<u64>) {
+        let Some(walker) = &s.walker else {
+            return;
+        };
+        match walker.walk(range) {
+            Translations::Bypass => {
+                self.replace(s, &(0..u64::MAX), self.identity());
+                self.bypass.store(true, Ordering::Release);
+            }
+            Translations::Mappings(m) => {
+                if s.mappings.len() + m.len() > self.mappings_max {
+                    self.forget(s, &(0..u64::MAX));
+                }
+                self.replace(s, range, m);
+            }
+        }
+    }
+
+    fn identity(&self) -> impl Iterator<Item = Mapping> {
+        self.ram.iter().map(|r| Mapping {
+            iova: r.start_addr().0,
+            len: r.len(),
+            gpa: r.start_addr().0,
+            perm: Permissions::ReadWrite,
+        })
     }
 
     /// Has the function's Address Translation Cache, if it has one, drop
@@ -317,15 +423,12 @@ impl Requester {
 
     /// Reaches guest RAM at its own addresses.
     pub fn bypass(&self) {
-        let identity = self.ram.iter().map(|r| Mapping {
-            iova: r.start_addr().0,
-            len: r.len(),
-            gpa: r.start_addr().0,
-            perm: Permissions::ReadWrite,
+        self.change(|s| {
+            s.walker = None;
+            let removed = self.replace(s, &(0..u64::MAX), self.identity());
+            self.bypass.store(true, Ordering::Release);
+            removed
         });
-        let mut s = self.state.lock().unwrap();
-        self.replace(&mut s, &(0..u64::MAX), identity);
-        self.bypass.store(true, Ordering::Release);
     }
 
     /// Replaces every mapping with `mappings`.
@@ -337,23 +440,20 @@ impl Requester {
     /// lie within it; a mapping in both stays as it is, and those past
     /// `mappings_max` are left out.
     pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
-        let mut s = self.translate_from_now();
-        self.replace(&mut s, range, mappings);
+        self.change(|s| {
+            self.bypass.store(false, Ordering::Release);
+            s.walker = None;
+            self.replace(s, range, mappings)
+        });
     }
 
-    /// Locks the mappings to change them, and has every access follow them.
-    fn translate_from_now(&self) -> MutexGuard<'_, State> {
-        let s = self.state.lock().unwrap();
-        self.bypass.store(false, Ordering::Release);
-        s
-    }
-
+    /// Whether it took any mapping away.
     fn replace<I: IntoIterator<Item = Mapping>>(
         &self,
         s: &mut State,
         range: &Range<u64>,
         mappings: I,
-    ) {
+    ) -> bool {
         let now: BTreeMap<u64, Mapping> = mappings.into_iter().map(|m| (m.iova, m)).collect();
         let before = (s.mappings.range(..range.start).next_back())
             .filter(|(_, m)| m.iova + m.len > range.start);
@@ -367,9 +467,6 @@ impl Requester {
                 self.remove(s, &m);
             }
         }
-        if !stale.is_empty() {
-            self.synchronize(s);
-        }
         for m in now.into_values() {
             if s.mappings.contains_key(&m.iova) {
                 continue;
@@ -380,20 +477,27 @@ impl Requester {
             }
             self.add(s, m);
         }
+        !stale.is_empty()
     }
 
     pub fn map(&self, m: Mapping) {
-        let mut s = self.translate_from_now();
-        self.add(&mut s, m);
+        self.change(|s| {
+            self.bypass.store(false, Ordering::Release);
+            self.add(s, m);
+            false
+        });
     }
 
     /// Removes the mapping that starts at `iova`.
     pub fn unmap(&self, iova: u64) {
-        let mut s = self.translate_from_now();
-        if let Some(m) = s.mappings.remove(&iova) {
-            self.remove(&mut s, &m);
-            self.synchronize(&s);
-        }
+        self.change(|s| {
+            self.bypass.store(false, Ordering::Release);
+            let m = s.mappings.remove(&iova);
+            if let Some(m) = &m {
+                self.remove(s, m);
+            }
+            m.is_some()
+        });
     }
 
     fn readers(&self) -> Arc<Readers> {
@@ -404,9 +508,9 @@ impl Requester {
         new
     }
 
-    /// Waits for the I/O that may have looked up a mapping since removed;
-    /// `State` is locked, for one change at a time.
-    fn synchronize(&self, _: &State) {
+    /// Waits for the I/O that may have looked up a mapping since removed.
+    /// For one change at a time.
+    fn synchronize(&self, _changing: &MutexGuard<'_, ()>) {
         let readers = self.readers.lock().unwrap().clone();
         for r in readers.iter().filter_map(Weak::upgrade) {
             r.synchronize();
@@ -479,8 +583,14 @@ impl vm_memory::Iommu for Requester {
             }
         };
         // `lookup` takes a range that wraps for an empty one.
-        iova.checked_add(length as u64).ok_or_else(failed)?;
-        Iotlb::lookup(self.iotlb.read().unwrap(), iova, length, access).map_err(|_| failed())
+        let end = iova.checked_add(length as u64).ok_or_else(failed)?;
+        let lookup = || Iotlb::lookup(self.iotlb.read().unwrap(), iova, length, access);
+        lookup().or_else(|_| {
+            // Locked until looked up: an invalidation may forget it again.
+            let mut s = self.state.lock().unwrap();
+            self.walk(&mut s, &(iova.0..end.0));
+            lookup().map_err(|_| failed())
+        })
     }
 }
 

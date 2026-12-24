@@ -35,9 +35,13 @@ impl Vm {
     /// One function, 01:00.0, whose IOVA maps DATA through 4-level tables
     /// it has not yet been told of.
     fn new() -> Self {
+        Self::with(true)
+    }
+
+    fn with(caching: bool) -> Self {
         let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
         let (irq, msis) = recording_irq();
-        let unit = RemappingUnit::new(ram.clone(), irq);
+        let unit = RemappingUnit::new(ram.clone(), irq, caching);
         let dma = dma::memory(&ram);
         unit.sync(vec![(Bdf::from_id(SID), Arc::clone(dma.iommu()))]);
         let vm = Self {
@@ -436,4 +440,46 @@ fn a_tail_outside_the_queue_stops_it() {
     vm.enable();
     vm.write(IQT, 0x1000);
     assert_eq!(vm.read32(FSTS + 4), IQE);
+}
+
+#[test]
+fn without_caching_mode_new_entries_need_no_invalidation() {
+    let mut vm = Vm::with(false);
+    assert_eq!(vm.read(CAP) & CM, 0);
+    vm.set_context(0, 0);
+    vm.enable();
+    assert_eq!(vm.reads(IOVA), None, "no context");
+    vm.set_context(PML4 | 1, 2 | DOMAIN << 8);
+    assert_eq!(vm.reads(IOVA), Some(0x1234_5678));
+    assert_eq!(vm.reads(DATA), None);
+    vm.put(PT + 8, DATA | 1);
+    assert!(!vm.writes(IOVA + 0x1000));
+    assert_eq!(vm.reads(IOVA + 0x1000), Some(0x1234_5678));
+
+    vm.put(PT, 0);
+    vm.put(PT + 8, 0);
+    vm.invalidate_page(IOVA);
+    assert_eq!(vm.reads(IOVA), None);
+    vm.submit([2 | 2 << 4 | DOMAIN << 16, 0]);
+    assert_eq!(vm.reads(IOVA + 0x1000), None);
+}
+
+#[test]
+fn without_caching_mode_contexts_take_effect_when_invalidated() {
+    let mut vm = Vm::with(false);
+    vm.set_context(2 << 2 | 1, DOMAIN << 8);
+    vm.enable();
+    assert_eq!(vm.reads(DATA), Some(0x1234_5678), "pass-through");
+    vm.set_context(PML4 | 1 << 2 | 1, 2 | DOMAIN << 8);
+    vm.submit([1 | 2 << 4 | DOMAIN << 16, 0]);
+    assert_eq!(vm.reads(DATA), None);
+    assert_eq!(vm.reads(IOVA), Some(0x1234_5678));
+    assert!(vm.dma.iommu().ats());
+    assert_eq!(
+        vm.dma.iommu().translation(IOVA),
+        Some((DATA, Permissions::ReadWrite))
+    );
+    vm.unit.reset();
+    assert_eq!(vm.reads(DATA), Some(0x1234_5678), "translation off");
+    assert!(!vm.dma.iommu().ats());
 }

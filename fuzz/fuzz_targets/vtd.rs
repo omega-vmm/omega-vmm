@@ -62,9 +62,10 @@ enum Register {
     QueueAddress = 0x90,
 }
 
-fuzz_target!(|ops: Vec<Op>| {
+fuzz_target!(|input: (bool, Vec<Op>)| {
+    let (caching, ops) = input;
     let ram = ram(std::slice::from_ref(&(0..PAGES << 12))).unwrap();
-    let unit = RemappingUnit::new(ram.clone(), Irq::new(|_, _| {}));
+    let unit = RemappingUnit::new(ram.clone(), Irq::new(|_, _| {}), caching);
     let functions = [dma::memory(&ram), dma::memory(&ram)];
     let at = |n: u16| Bdf::from_id(n);
     unit.sync(vec![

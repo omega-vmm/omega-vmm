@@ -78,7 +78,8 @@ pub fn run(
     // omega-remote may plug in a device that maps it.
     let shared = api_socket.is_some() || config.pci.iter().any(Device::maps_memory);
     let mut vm = vm::Vm::new(config.memory.0, shared)?;
-    let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp);
+    let device_manager =
+        DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp, shared);
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
     let mut uart = None;

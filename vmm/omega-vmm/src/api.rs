@@ -187,6 +187,7 @@ mod tests {
             mem,
             IoEvents::new(|_, _| {}),
             Seccomp::On,
+            true,
         );
         let rp = |id: &str| {
             Device::RootPort(RootPort {

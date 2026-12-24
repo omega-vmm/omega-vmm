@@ -1,7 +1,8 @@
 //! What each function reaches, against a model, after any sequence of what
 //! a driver and the hierarchy may do: each page its domain's table mapped
 //! when last invalidated, at its address and with its permissions, and
-//! nothing else.
+//! nothing else. Without Caching Mode, a page is as the table had it when
+//! a function first needed it since.
 
 use super::*;
 use proptest::collection::vec;
@@ -125,6 +126,7 @@ impl dma::Mapper for Told {
 }
 
 struct Checked {
+    caching: bool,
     vm: Vm,
     functions: [(dma::Memory, Told); FUNCTIONS],
     translating: bool,
@@ -134,15 +136,16 @@ struct Checked {
     reach: [Reach; FUNCTIONS],
 }
 
-fn function(ram: &GuestMemoryMmap) -> (dma::Memory, Told) {
+fn function(ram: &GuestMemoryMmap, caching: bool) -> (dma::Memory, Told) {
     let told = Told::default();
-    let requester = Requester::new(ram.clone(), Some(Box::new(told.clone())));
+    let mapper = caching.then(|| -> Box<dyn dma::Mapper> { Box::new(told.clone()) });
+    let requester = Requester::new(ram.clone(), mapper);
     (dma::Memory::new(ram, requester), told)
 }
 
 impl Checked {
-    fn new() -> Self {
-        let vm = Vm::new();
+    fn new(caching: bool) -> Self {
+        let vm = Vm::with(caching);
         for d in 0..DOMAINS {
             let at = tables(d);
             vm.put(at, (at + 0x1000) | RW);
@@ -155,8 +158,9 @@ impl Checked {
         for sid in SIDS {
             vm.put(ROOT + u64::from(sid >> 8) * 16, context_table(sid) | 1);
         }
-        let functions = array::from_fn(|_| function(&vm.ram));
+        let functions = array::from_fn(|_| function(&vm.ram, caching));
         let mut c = Self {
+            caching,
             vm,
             functions,
             translating: false,
@@ -192,13 +196,15 @@ impl Checked {
         self.contexts[f] = context;
     }
 
-    /// Has the model read function `f`'s context and its table again.
+    /// Has the model read function `f`'s context and its table again, or
+    /// forget the table.
     fn follow(&mut self, f: usize) {
         self.reach[f] = match self.contexts[f] {
             _ if !self.translating => Reach::Ram,
             Context::Blocked => Reach::Nothing,
             Context::PassThrough => Reach::Ram,
-            Context::Domain(d) => Reach::Table(d, self.tables[d]),
+            Context::Domain(d) if self.caching => Reach::Table(d, self.tables[d]),
+            Context::Domain(d) => Reach::Table(d, [None; PAGES]),
         };
     }
 
@@ -219,7 +225,11 @@ impl Checked {
             Op::Context(f, context) => {
                 self.write_context(f, context);
                 self.submit([1 | 3 << 4 | u64::from(SIDS[f]) << 32, 0]);
-                self.follow(f);
+                if self.caching {
+                    self.follow(f);
+                } else {
+                    self.follow_all();
+                }
             }
             Op::Translate(on) => {
                 self.vm.write32(GCMD, QIE | if on { TE } else { 0 });
@@ -229,7 +239,7 @@ impl Checked {
                 }
             }
             Op::Swap(f) => {
-                self.functions[f] = function(&self.vm.ram);
+                self.functions[f] = function(&self.vm.ram, self.caching);
                 self.sync();
                 self.follow(f);
             }
@@ -259,9 +269,12 @@ impl Checked {
         };
         self.submit(descriptor);
         for reach in &mut self.reach {
-            if let Reach::Table(of, table) = reach
-                && (*of == d || matches!(scope, Scope::All))
-            {
+            let Reach::Table(of, table) = reach else {
+                continue;
+            };
+            if !self.caching {
+                table[pages.clone()].fill(None);
+            } else if *of == d || matches!(scope, Scope::All) {
                 table[pages.clone()].copy_from_slice(&self.tables[*of][pages.clone()]);
             }
         }
@@ -277,9 +290,10 @@ impl Checked {
         self.vm.write(IQT, self.vm.tail);
     }
 
-    fn check(&self) {
+    fn check(&mut self) {
         assert_eq!(self.vm.read32(FSTS + 4), 0);
-        for (f, ((mem, told), reach)) in self.functions.iter().zip(&self.reach).enumerate() {
+        let functions = self.functions.iter().zip(&mut self.reach);
+        for (f, ((mem, told), reach)) in functions.enumerate() {
             let reads = |at| mem.read_obj::<u64>(GuestAddress(at)).ok();
             let writes = |at| mem.check_range(GuestAddress(at), 8, Permissions::Write);
             for n in 0..TARGETS {
@@ -287,25 +301,34 @@ impl Checked {
                 assert_eq!(reads(target(n)), ram.then_some(target(n)), "{f}: RAM");
                 assert_eq!(writes(target(n)), ram, "{f}: RAM");
             }
-            let table = match reach {
-                Reach::Table(_, table) => *table,
-                Reach::Ram | Reach::Nothing => [None; PAGES],
+            let (now, table) = match reach {
+                Reach::Table(d, table) => (self.tables[*d], table),
+                Reach::Ram | Reach::Nothing => ([None; PAGES], &mut [None; PAGES]),
             };
             // And the pages on either side.
             assert_eq!(reads(IOVA - 0x1000), None, "{f}");
             assert_eq!(reads(iova(PAGES)), None, "{f}");
             let mut want = BTreeMap::new();
-            for (p, page) in table.into_iter().enumerate() {
+            for (p, page) in table.iter_mut().enumerate() {
+                if !self.caching && !page.is_some_and(|(_, r, _)| r) {
+                    *page = now[p];
+                }
                 let read = page.filter(|&(_, r, _)| r).map(|(to, ..)| target(to));
                 assert_eq!(reads(iova(p)), read, "{f}: page {p}");
+                if !self.caching && !page.is_some_and(|(_, _, w)| w) {
+                    *page = now[p];
+                }
                 let write = page.is_some_and(|(_, _, w)| w);
                 assert_eq!(writes(iova(p)), write, "{f}: page {p}");
-                if let Some((to, r, w)) = page {
+                if let Some((to, r, w)) = *page {
                     want.insert(iova(p), (0x1000, target(to), r, w));
                 }
             }
             if matches!(reach, Reach::Ram) {
                 want.insert(0, (RAM, 0, true, true));
+            }
+            if !self.caching {
+                continue;
             }
             let told = told.0.lock().unwrap();
             let told = told.iter().map(|(&iova, m)| {
@@ -324,8 +347,11 @@ const fn context_table(sid: u16) -> u64 {
 
 proptest! {
     #[test]
-    fn functions_reach_what_their_domains_map(ops in vec(op(), 1..64)) {
-        let mut c = Checked::new();
+    fn functions_reach_what_their_domains_map(
+        caching in any::<bool>(),
+        ops in vec(op(), 1..64),
+    ) {
+        let mut c = Checked::new(caching);
         c.check();
         for op in &ops {
             c.apply(op);

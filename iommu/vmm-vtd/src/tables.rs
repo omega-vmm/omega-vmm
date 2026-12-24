@@ -5,7 +5,7 @@ use std::ops::Range;
 use vm_memory::{
     Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, Permissions,
 };
-use vmm_pci::dma::{Mapping, mappings_max};
+use vmm_pci::dma::{Mapping, Translations, Walker, mappings_max};
 
 const PRESENT: u64 = 1;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -76,6 +76,37 @@ pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
         },
         (PASS_THROUGH, _) => Context::PassThrough { domain },
         _ => Context::Blocked,
+    }
+}
+
+/// The tables as Requester ID `sid` reaches them from the root table at
+/// `root`.
+#[derive(Debug)]
+pub(crate) struct Tables {
+    pub(crate) ram: GuestMemoryMmap,
+    pub(crate) root: u64,
+    pub(crate) sid: u16,
+}
+
+impl Walker for Tables {
+    fn walk(&self, range: &Range<u64>) -> Translations {
+        match context(&self.ram, self.root, self.sid) {
+            Context::Off | Context::PassThrough { .. } => Translations::Bypass,
+            Context::Blocked => Translations::Mappings(Vec::new()),
+            Context::Translated { table, levels, .. } => {
+                Translations::Mappings(mappings(&self.ram, table, levels, range))
+            }
+        }
+    }
+
+    fn ats(&self) -> bool {
+        matches!(
+            context(&self.ram, self.root, self.sid),
+            Context::Translated {
+                device_tlb: true,
+                ..
+            }
+        )
     }
 }
 

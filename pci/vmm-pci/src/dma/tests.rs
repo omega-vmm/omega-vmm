@@ -295,3 +295,49 @@ fn taking_a_mapping_away_waits_for_every_thread() {
     drop(io);
     change.join().unwrap();
 }
+
+/// Tables that map the pages listed, each to the first of RAM.
+#[derive(Debug, Clone, Default)]
+struct Pages(Arc<Mutex<Vec<u64>>>);
+
+impl Walker for Pages {
+    fn walk(&self, range: &Range<u64>) -> Translations {
+        let pages = self.0.lock().unwrap();
+        let pages = pages.iter().map(|n| n * 0x1000);
+        let pages = pages.filter(|&at| at < range.end && range.start < at + 0x1000);
+        Translations::Mappings(
+            pages
+                .map(|at| map(at, 0x1000, 0, Permissions::ReadWrite))
+                .collect(),
+        )
+    }
+
+    fn ats(&self) -> bool {
+        true
+    }
+}
+
+/// I/O that an invalidation waits for can still look up more.
+#[test]
+fn io_in_flight_may_walk_while_an_invalidation_waits() {
+    let mem = memory(&ram(std::slice::from_ref(&(0..0x10000))).unwrap());
+    let tables = Pages(Arc::new(Mutex::new(vec![1, 2])));
+    mem.iommu().follow(Box::new(tables.clone()));
+    let reads = |n: u64| mem.read_obj::<u8>(GuestAddress(n * 0x1000)).is_ok();
+    assert!(!reads(0));
+    assert!(reads(1));
+
+    let io = mem.begin();
+    let requester = Arc::clone(mem.iommu());
+    let invalidation = std::thread::spawn(move || requester.invalidate(&(0x1000..0x2000)));
+    while mem.begin().epoch() == io.epoch() {}
+    assert!(reads(2));
+    assert!(!invalidation.is_finished());
+    drop(io);
+    invalidation.join().unwrap();
+
+    tables.0.lock().unwrap().clear();
+    assert!(reads(2), "cached");
+    mem.iommu().invalidate(&(0..u64::MAX));
+    assert!(!reads(2));
+}
