@@ -4,13 +4,20 @@ use log::warn;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{Ordering, fence};
 use virtio_bindings::virtio_ring::VRING_AVAIL_F_NO_INTERRUPT;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, Permissions};
 use vmm_pci::dma::Memory;
 use vmm_sys_util::eventfd::EventFd;
+
+/// Where the available and used rings keep their index, and their entries
+/// after it.
+const RING_INDEX: u64 = 2;
+const AVAIL_RING: u64 = 4;
+const USED_RING: u64 = 4;
+const USED_ELEMENT: u64 = 8;
 
 /// The driver broke the ring: the device needs a reset.
 #[derive(Debug)]
@@ -70,8 +77,8 @@ pub struct Virtqueue {
     pub(crate) irq: Interrupt,
     pub(crate) index: usize,
     broken: bool,
-    /// Chains used since the last interrupt.
-    used: bool,
+    /// The used index as `signal` last left it.
+    signalled: u16,
 }
 
 impl Virtqueue {
@@ -89,7 +96,7 @@ impl Virtqueue {
             irq,
             index,
             broken: false,
-            used: false,
+            signalled: 0,
         }
     }
 
@@ -120,9 +127,32 @@ impl Virtqueue {
     }
 
     pub(crate) fn add_used(&mut self, head: u16, len: u32) -> Result<(), Broken> {
-        self.used = true;
-        self.queue
-            .add_used(&self.mem, head, len)
+        self.add_used_together([(head, len)])
+    }
+
+    /// Adds each chain's head and length at once: the driver sees all of
+    /// them or none.
+    pub(crate) fn add_used_together(
+        &mut self,
+        chains: impl IntoIterator<Item = (u16, u32)>,
+    ) -> Result<(), Broken> {
+        let ring = GuestAddress(self.queue.used_ring());
+        let mut index = self.queue.next_used();
+        for (head, len) in chains {
+            let at = USED_RING + USED_ELEMENT * u64::from(index % self.queue.size());
+            let element = u64::from(head) | u64::from(len) << 32;
+            self.mem
+                .write_obj(element.to_le(), ring.unchecked_add(at))
+                .map_err(|_| Broken)?;
+            index = index.wrapping_add(1);
+        }
+        self.queue.set_next_used(index);
+        self.mem
+            .store(
+                index.to_le(),
+                ring.unchecked_add(RING_INDEX),
+                Ordering::Release,
+            )
             .map_err(|_| Broken)
     }
 
@@ -134,19 +164,24 @@ impl Virtqueue {
     /// Sends the queue's interrupt for what `add_used` added, unless the
     /// driver asked for none.
     pub(crate) fn signal(&mut self) -> Result<(), Broken> {
-        if !std::mem::take(&mut self.used) {
+        let used = self.queue.next_used();
+        let before = std::mem::replace(&mut self.signalled, used);
+        if used == before {
             return Ok(());
         }
+        // The driver sees the used index before this reads what it wants.
+        fence(Ordering::SeqCst);
+        let load = |at: u64| -> Result<u16, Broken> {
+            let at = GuestAddress(self.queue.avail_ring()).unchecked_add(at);
+            let value = self.mem.load(at, Ordering::Relaxed).map_err(|_| Broken)?;
+            Ok(u16::from_le(value))
+        };
         let wanted = if self.queue.event_idx_enabled() {
-            self.queue
-                .needs_notification(&self.mem)
-                .map_err(|_| Broken)?
+            // 2.7.10: whether the index passed `used_event`.
+            let event = load(AVAIL_RING + 2 * u64::from(self.queue.size()))?;
+            used.wrapping_sub(event).wrapping_sub(1) < used.wrapping_sub(before)
         } else {
-            let flags: u16 = self
-                .mem
-                .load(GuestAddress(self.queue.avail_ring()), Ordering::Acquire)
-                .map_err(|_| Broken)?;
-            u32::from(flags) & VRING_AVAIL_F_NO_INTERRUPT == 0
+            u32::from(load(0)?) & VRING_AVAIL_F_NO_INTERRUPT == 0
         };
         if wanted {
             self.irq.queue(self.index);
@@ -293,12 +328,12 @@ impl IoVecs {
         self.0.clear();
     }
 
-    pub(crate) fn extend(&mut self, from: &Self) {
-        self.0.extend_from_slice(&from.0);
+    pub(crate) fn remove_first(&mut self, n: usize) {
+        self.0.drain(..n);
     }
 
-    pub(crate) fn bytes(&self) -> usize {
-        self.0.iter().map(|v| v.iov_len).sum()
+    pub(crate) const fn len(&self) -> usize {
+        self.0.len()
     }
 
     pub(crate) fn readv(&self, fd: BorrowedFd<'_>) -> io::Result<usize> {

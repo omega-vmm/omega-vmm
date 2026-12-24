@@ -183,6 +183,8 @@ impl VirtioDevice for Net {
                 mergeable: features & bit(VIRTIO_NET_F_MRG_RXBUF) != 0,
                 frame_max: VNET_HDR_LEN + if gso { GSO_MAX } else { FRAME_MAX },
                 held: Vec::new(),
+                buffers: IoVecs::default(),
+                room: 0,
                 iovecs: IoVecs::default(),
             };
             workers.spawn(Thread::Net, format!("net{n}"), pair)?;
@@ -205,7 +207,9 @@ impl VirtioDevice for Net {
 #[derive(Debug)]
 struct Held {
     chain: DescriptorChain,
-    iovecs: IoVecs,
+    len: usize,
+    /// How many of `Pair::buffers` are its.
+    iovecs: usize,
 }
 
 struct Pair {
@@ -220,6 +224,10 @@ struct Pair {
     /// What a receive buffer must hold for any frame, header included.
     frame_max: usize,
     held: Vec<Held>,
+    /// The memory of the chains held, and its bytes.
+    buffers: IoVecs,
+    room: usize,
+    /// The frame `transmit` is sending.
     iovecs: IoVecs,
 }
 
@@ -251,36 +259,28 @@ impl Pair {
     /// Holds chains until they can take the largest frame: one chain
     /// without mergeable buffers. False if the driver has too few.
     fn hold(&mut self) -> Result<bool, Broken> {
-        let mut room: usize = self.held.iter().map(|h| h.iovecs.bytes()).sum();
-        while room < self.frame_max && (self.mergeable || self.held.is_empty()) {
+        while self.room < self.frame_max && (self.mergeable || self.held.is_empty()) {
             let Some(chain) = self.rx.pop()? else {
                 return Ok(false);
             };
-            let mut iovecs = IoVecs::default();
+            let before = self.buffers.len();
             let buffer = pieces(chain.writable(), 0, u64::MAX);
-            self.rx.iovecs(buffer, Permissions::Write, &mut iovecs)?;
-            room += iovecs.bytes();
-            self.held.push(Held { chain, iovecs });
+            self.rx
+                .iovecs(buffer, Permissions::Write, &mut self.buffers)?;
+            let held = Held {
+                len: chain.writable_len() as usize,
+                iovecs: self.buffers.len() - before,
+                chain,
+            };
+            self.room += held.len;
+            self.held.push(held);
         }
         Ok(true)
     }
 
     /// Reads one frame into held chains; false if the tap has none.
     fn read_frame(&mut self) -> Result<bool, Broken> {
-        self.iovecs.clear();
-        let mut chains = 0;
-        let mut room = 0;
-        for h in &self.held {
-            if room >= self.frame_max || (chains == 1 && !self.mergeable) {
-                break;
-            }
-            self.iovecs.extend(&h.iovecs);
-            room += h.iovecs.bytes();
-            chains += 1;
-        }
-        let read = self.iovecs.readv(self.tap.file.as_fd());
-        self.iovecs.clear();
-        let n = match read {
+        let mut left = match self.buffers.readv(self.tap.file.as_fd()) {
             Ok(n) => n,
             Err(e) => {
                 if e.kind() != io::ErrorKind::WouldBlock {
@@ -289,22 +289,24 @@ impl Pair {
                 return Ok(false);
             }
         };
-        let mut left = n;
-        let mut lens = Vec::new();
-        for h in &self.held[..chains] {
-            if left == 0 && !lens.is_empty() {
+        let (mut chains, mut iovecs) = (0, 0);
+        for h in &mut self.held {
+            self.room -= h.len;
+            h.len = h.len.min(left);
+            left -= h.len;
+            chains += 1;
+            iovecs += h.iovecs;
+            if left == 0 {
                 break;
             }
-            let take = h.iovecs.bytes().min(left);
-            lens.push(take);
-            left -= take;
         }
-        let num_buffers = (lens.len() as u16).to_le_bytes();
+        self.buffers.remove_first(iovecs);
+        let num_buffers = (chains as u16).to_le_bytes();
         self.rx
             .write(&self.held[0].chain, NUM_BUFFERS, &num_buffers)?;
-        for (h, len) in self.held.drain(..lens.len()).zip(&lens) {
-            self.rx.add_used(h.chain.head, *len as u32)?;
-        }
+        let used = self.held.drain(..chains);
+        self.rx
+            .add_used_together(used.map(|h| (h.chain.head, h.len as u32)))?;
         Ok(true)
     }
 
