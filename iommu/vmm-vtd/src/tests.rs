@@ -6,7 +6,7 @@ use vm_memory::Permissions;
 use vmm_pci::dma::{self, ram};
 use vmm_pci::{Msis, recording_irq};
 
-const RAM: u64 = 0x40_0000;
+const RAM: u64 = 0x60_0000;
 const ROOT: u64 = 0x1000;
 const CONTEXTS: u64 = 0x2000;
 const PML4: u64 = 0x3000;
@@ -462,6 +462,21 @@ fn without_caching_mode_new_entries_need_no_invalidation() {
     assert_eq!(vm.reads(IOVA), None);
     vm.submit([2 | 2 << 4 | DOMAIN << 16, 0]);
     assert_eq!(vm.reads(IOVA + 0x1000), None);
+}
+
+/// Whatever of the table the large page replaced is still cached.
+#[test]
+fn a_large_page_goes_with_any_page_of_it() {
+    let mut vm = Vm::with(false);
+    vm.put(PT + 8, DATA | RW);
+    vm.enable();
+    assert!(vm.reads(IOVA + 0x1000).is_some());
+    vm.put(PD, 0x20_0000 | 1 << 7 | RW);
+    assert!(vm.reads(IOVA + 0x3000).is_some());
+
+    vm.put(PD, 0);
+    vm.invalidate_page(IOVA + 0x2000);
+    assert_eq!(vm.reads(IOVA + 0x3000), None);
 }
 
 #[test]

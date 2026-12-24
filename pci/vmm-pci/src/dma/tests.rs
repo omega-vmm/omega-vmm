@@ -244,6 +244,7 @@ fn taking_a_mapping_away_waits_for_io_in_flight() {
             if io.epoch() != before.epoch() {
                 break io;
             }
+            assert!(!change.is_finished());
         };
         assert!(!change.is_finished());
         drop(before);
@@ -317,9 +318,9 @@ impl Walker for Pages {
     }
 }
 
-/// I/O that an invalidation waits for can still look up more.
+/// I/O that a change of the tables waits for can still look up more.
 #[test]
-fn io_in_flight_may_walk_while_an_invalidation_waits() {
+fn io_in_flight_may_walk_while_a_change_waits() {
     let mem = memory(&ram(std::slice::from_ref(&(0..0x10000))).unwrap());
     let tables = Pages(Arc::new(Mutex::new(vec![1, 2])));
     mem.iommu().follow(Box::new(tables.clone()));
@@ -327,14 +328,22 @@ fn io_in_flight_may_walk_while_an_invalidation_waits() {
     assert!(!reads(0));
     assert!(reads(1));
 
-    let io = mem.begin();
-    let requester = Arc::clone(mem.iommu());
-    let invalidation = std::thread::spawn(move || requester.invalidate(&(0x1000..0x2000)));
-    while mem.begin().epoch() == io.epoch() {}
-    assert!(reads(2));
-    assert!(!invalidation.is_finished());
-    drop(io);
-    invalidation.join().unwrap();
+    let changes: [fn(&Requester, Pages); 2] = [
+        |r, _| r.invalidate(&(0x1000..0x2000)),
+        |r, tables| r.follow(Box::new(tables)),
+    ];
+    for change in changes {
+        let io = mem.begin();
+        let (requester, tables) = (Arc::clone(mem.iommu()), tables.clone());
+        let change = std::thread::spawn(move || change(&requester, tables));
+        while mem.begin().epoch() == io.epoch() {
+            assert!(!change.is_finished());
+        }
+        assert!(reads(2));
+        assert!(!change.is_finished());
+        drop(io);
+        change.join().unwrap();
+    }
 
     tables.0.lock().unwrap().clear();
     assert!(reads(2), "cached");

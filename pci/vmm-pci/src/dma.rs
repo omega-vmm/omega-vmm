@@ -437,8 +437,8 @@ impl Requester {
     }
 
     /// Replaces the mappings that overlap `range` with `mappings`, which
-    /// lie within it; a mapping in both stays as it is, and those past
-    /// `mappings_max` are left out.
+    /// overlap it and not one another; a mapping in both stays as it is, and
+    /// those past `mappings_max` are left out.
     pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
@@ -447,7 +447,9 @@ impl Requester {
         });
     }
 
-    /// Whether it took any mapping away.
+    /// Whether it took any mapping away. Also takes those that overlap
+    /// `mappings` outside `range`, as a large page may, so that none ever
+    /// overlap.
     fn replace<I: IntoIterator<Item = Mapping>>(
         &self,
         s: &mut State,
@@ -455,10 +457,15 @@ impl Requester {
         mappings: I,
     ) -> bool {
         let now: BTreeMap<u64, Mapping> = mappings.into_iter().map(|m| (m.iova, m)).collect();
-        let before = (s.mappings.range(..range.start).next_back())
-            .filter(|(_, m)| m.iova + m.len > range.start);
+        let start = now
+            .values()
+            .next()
+            .map_or(range.start, |m| m.iova.min(range.start));
+        let end = (now.values().next_back()).map_or(range.end, |m| range.end.max(m.iova + m.len));
+        let before =
+            (s.mappings.range(..start).next_back()).filter(|(_, m)| m.iova + m.len > start);
         let stale: Vec<u64> = (before.into_iter())
-            .chain(s.mappings.range(range.clone()))
+            .chain(s.mappings.range(start..end))
             .filter(|&(iova, m)| now.get(iova) != Some(m))
             .map(|(&iova, _)| iova)
             .collect();

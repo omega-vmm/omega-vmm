@@ -13,13 +13,15 @@ use std::io;
 use vm_memory::GuestMemory;
 use vmm_pci::dma::Mapping;
 
-/// Pages from `IOVA`, each an entry of a table of 4 KiB pages.
+/// Pages from `IOVA`, each an entry of a table of 4 KiB pages, unless a
+/// 2 MiB page takes the table's place.
 const PAGES: usize = 4;
 const DOMAINS: usize = 2;
 const FUNCTIONS: usize = 2;
 const SIDS: [u16; FUNCTIONS] = [0x0100, 0x0200];
 /// A page of data in RAM starts with its own address.
 const TARGETS: usize = 4;
+const LARGE: u64 = 0x20_0000;
 
 const fn iova(page: usize) -> u64 {
     IOVA + 0x1000 * page as u64
@@ -27,6 +29,11 @@ const fn iova(page: usize) -> u64 {
 
 const fn target(n: usize) -> u64 {
     DATA + 0x1000 * n as u64
+}
+
+/// A 2 MiB page of RAM; the first `PAGES` pages of it are pages of data.
+const fn large_target(n: usize) -> u64 {
+    LARGE * (1 + n as u64)
 }
 
 /// Domain `d`'s tables, a page for each level from the top.
@@ -38,15 +45,69 @@ const fn domain_id(d: usize) -> u64 {
     5 + d as u64
 }
 
-/// Where a page is, and whether it may be read and written.
+/// Which target a page is at, and whether it may be read and written.
 type Page = Option<(usize, bool, bool)>;
-type Table = [Page; PAGES];
+
+/// A domain's tables: of 4 KiB pages, or a 2 MiB page in place of them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tables {
+    pages: [Page; PAGES],
+    large: Page,
+}
+
+/// A translation of a page: its address, whether it may be read and
+/// written, and whether a 2 MiB page gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    at: u64,
+    read: bool,
+    write: bool,
+    large: bool,
+}
+
+type Table = [Option<Entry>; PAGES];
+
+impl Tables {
+    fn entries(&self) -> Table {
+        array::from_fn(|p| {
+            let (page, large) = match self.large {
+                Some(_) => (self.large, true),
+                None => (self.pages[p], false),
+            };
+            page.map(|(to, read, write)| Entry {
+                at: if large {
+                    large_target(to) + 0x1000 * p as u64
+                } else {
+                    target(to)
+                },
+                read,
+                write,
+                large,
+            })
+        })
+    }
+}
+
+/// Forgets `pages` of `cached`, and all of a 2 MiB page they are in, then
+/// caches what `now` has there, all of a 2 MiB page again.
+fn replace(cached: &mut Table, pages: Range<usize>, now: &Table) {
+    let is_large = |e: &Option<Entry>| e.is_some_and(|e| e.large);
+    if cached[pages.clone()].iter().any(is_large) {
+        *cached = [None; PAGES];
+    }
+    if now[pages.clone()].iter().any(is_large) {
+        *cached = *now;
+    } else {
+        cached[pages.clone()].copy_from_slice(&now[pages]);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Context {
     Blocked,
     PassThrough,
-    Domain(usize),
+    /// And whether the function may use ATS.
+    Domain(usize, bool),
 }
 
 /// What a function reaches.
@@ -70,6 +131,8 @@ enum Scope {
 enum Op {
     /// Changes a table without telling the unit.
     Entry(usize, usize, Page),
+    /// Puts a 2 MiB page in place of a table, or the table back.
+    Large(usize, Page),
     Invalidate(usize, Scope),
     Context(usize, Context),
     Translate(bool),
@@ -96,10 +159,13 @@ fn op() -> impl Strategy<Value = Op> {
     let context = prop_oneof![
         1 => Just(Context::Blocked),
         1 => Just(Context::PassThrough),
-        4 => (0..DOMAINS).prop_map(Context::Domain),
+        4 => (0..DOMAINS, any::<bool>()).prop_map(|(d, ats)| Context::Domain(d, ats)),
     ];
     prop_oneof![
         8 => (0..DOMAINS, 0..PAGES, page()).prop_map(|(d, p, to)| Op::Entry(d, p, to)),
+        3 => (0..DOMAINS, page()).prop_map(|(d, to)| {
+            Op::Large(d, to.map(|(to, r, w)| (to % 2, r, w)))
+        }),
         6 => (0..DOMAINS, scope).prop_map(|(d, s)| Op::Invalidate(d, s)),
         3 => (0..FUNCTIONS, context).prop_map(|(f, c)| Op::Context(f, c)),
         1 => any::<bool>().prop_map(Op::Translate),
@@ -131,7 +197,7 @@ struct Checked {
     functions: [(dma::Memory, Told); FUNCTIONS],
     translating: bool,
     /// As the driver last wrote them.
-    tables: [Table; DOMAINS],
+    tables: [Tables; DOMAINS],
     contexts: [Context; FUNCTIONS],
     reach: [Reach; FUNCTIONS],
 }
@@ -155,6 +221,12 @@ impl Checked {
         for n in 0..TARGETS {
             vm.put(target(n), target(n));
         }
+        for n in 0..2 {
+            for p in 0..PAGES {
+                let at = large_target(n) + 0x1000 * p as u64;
+                vm.put(at, at);
+            }
+        }
         for sid in SIDS {
             vm.put(ROOT + u64::from(sid >> 8) * 16, context_table(sid) | 1);
         }
@@ -164,7 +236,7 @@ impl Checked {
             vm,
             functions,
             translating: false,
-            tables: [[None; PAGES]; DOMAINS],
+            tables: [Tables::default(); DOMAINS],
             contexts: [Context::Blocked; FUNCTIONS],
             reach: [Reach::Ram; FUNCTIONS],
         };
@@ -189,7 +261,7 @@ impl Checked {
         let (lo, hi) = match context {
             Context::Blocked => (0, 0),
             Context::PassThrough => (2 << 2 | 1, 9 << 8),
-            Context::Domain(d) => (tables(d) | 1, 2 | domain_id(d) << 8),
+            Context::Domain(d, ats) => (tables(d) | u64::from(ats) << 2 | 1, 2 | domain_id(d) << 8),
         };
         self.vm.put(context_table(SIDS[f]), lo);
         self.vm.put(context_table(SIDS[f]) + 8, hi);
@@ -203,8 +275,8 @@ impl Checked {
             _ if !self.translating => Reach::Ram,
             Context::Blocked => Reach::Nothing,
             Context::PassThrough => Reach::Ram,
-            Context::Domain(d) if self.caching => Reach::Table(d, self.tables[d]),
-            Context::Domain(d) => Reach::Table(d, [None; PAGES]),
+            Context::Domain(d, _) if self.caching => Reach::Table(d, self.tables[d].entries()),
+            Context::Domain(d, _) => Reach::Table(d, [None; PAGES]),
         };
     }
 
@@ -215,11 +287,17 @@ impl Checked {
     fn apply(&mut self, op: &Op) {
         match *op {
             Op::Entry(d, page, to) => {
-                let entry = to.map_or(0, |(to, read, write)| {
-                    target(to) | u64::from(read) | u64::from(write) << 1
-                });
+                let entry = to.map_or(0, |(to, r, w)| target(to) | permissions(r, w));
                 self.vm.put(tables(d) + 0x3000 + 8 * page as u64, entry);
-                self.tables[d][page] = to;
+                self.tables[d].pages[page] = to;
+            }
+            Op::Large(d, to) => {
+                let entry = match to {
+                    Some((to, r, w)) => large_target(to) | 1 << 7 | permissions(r, w),
+                    None => (tables(d) + 0x3000) | RW,
+                };
+                self.vm.put(tables(d) + 0x2000, entry);
+                self.tables[d].large = to;
             }
             Op::Invalidate(d, scope) => self.invalidate(d, scope),
             Op::Context(f, context) => {
@@ -273,9 +351,9 @@ impl Checked {
                 continue;
             };
             if !self.caching {
-                table[pages.clone()].fill(None);
+                replace(table, pages.clone(), &[None; PAGES]);
             } else if *of == d || matches!(scope, Scope::All) {
-                table[pages.clone()].copy_from_slice(&self.tables[*of][pages.clone()]);
+                replace(table, pages.clone(), &self.tables[*of].entries());
             }
         }
     }
@@ -301,43 +379,66 @@ impl Checked {
                 assert_eq!(reads(target(n)), ram.then_some(target(n)), "{f}: RAM");
                 assert_eq!(writes(target(n)), ram, "{f}: RAM");
             }
+            let ats = self.translating && matches!(self.contexts[f], Context::Domain(_, true));
+            assert_eq!(mem.iommu().ats(), ats, "{f}: ATS");
             let (now, table) = match reach {
-                Reach::Table(d, table) => (self.tables[*d], table),
+                Reach::Table(d, table) => (self.tables[*d].entries(), table),
                 Reach::Ram | Reach::Nothing => ([None; PAGES], &mut [None; PAGES]),
             };
             // And the pages on either side.
             assert_eq!(reads(IOVA - 0x1000), None, "{f}");
-            assert_eq!(reads(iova(PAGES)), None, "{f}");
-            let mut want = BTreeMap::new();
-            for (p, page) in table.iter_mut().enumerate() {
-                if !self.caching && !page.is_some_and(|(_, r, _)| r) {
-                    *page = now[p];
+            assert_eq!(reads(IOVA + LARGE), None, "{f}");
+            for p in 0..PAGES {
+                if !self.caching && !table[p].is_some_and(|e| e.read) {
+                    replace(table, p..p + 1, &now);
                 }
-                let read = page.filter(|&(_, r, _)| r).map(|(to, ..)| target(to));
+                let read = table[p].filter(|e| e.read).map(|e| e.at);
                 assert_eq!(reads(iova(p)), read, "{f}: page {p}");
-                if !self.caching && !page.is_some_and(|(_, _, w)| w) {
-                    *page = now[p];
+                if !self.caching && !table[p].is_some_and(|e| e.write) {
+                    replace(table, p..p + 1, &now);
                 }
-                let write = page.is_some_and(|(_, _, w)| w);
+                let write = table[p].is_some_and(|e| e.write);
                 assert_eq!(writes(iova(p)), write, "{f}: page {p}");
-                if let Some((to, r, w)) = *page {
-                    want.insert(iova(p), (0x1000, target(to), r, w));
+                let translation = mem.iommu().translation(iova(p));
+                let translation = translation.map(|(at, perm)| (at, access(perm)));
+                let entry = table[p].map(|e| (e.at, (e.read, e.write)));
+                assert_eq!(translation, entry, "{f}: page {p} by ATS");
+            }
+            let mut want = BTreeMap::new();
+            for (p, e) in table.iter().enumerate() {
+                match e {
+                    Some(e) if e.large => {
+                        let at = e.at - 0x1000 * p as u64;
+                        want.insert(IOVA, (LARGE, at, (e.read, e.write)));
+                    }
+                    Some(e) => {
+                        want.insert(iova(p), (0x1000, e.at, (e.read, e.write)));
+                    }
+                    None => {}
                 }
             }
             if matches!(reach, Reach::Ram) {
-                want.insert(0, (RAM, 0, true, true));
+                want.insert(0, (RAM, 0, (true, true)));
             }
             if !self.caching {
                 continue;
             }
             let told = told.0.lock().unwrap();
-            let told = told.iter().map(|(&iova, m)| {
-                let (r, w) = (Permissions::Read, Permissions::Write);
-                (iova, (m.len, m.gpa, m.perm.allow(r), m.perm.allow(w)))
-            });
+            let told = (told.iter()).map(|(&iova, m)| (iova, (m.len, m.gpa, access(m.perm))));
             assert_eq!(told.collect::<BTreeMap<_, _>>(), want, "{f}: told");
         }
     }
+}
+
+const fn permissions(read: bool, write: bool) -> u64 {
+    read as u64 | (write as u64) << 1
+}
+
+fn access(perm: Permissions) -> (bool, bool) {
+    (
+        perm.allow(Permissions::Read),
+        perm.allow(Permissions::Write),
+    )
 }
 
 /// Requester ID `sid`'s context table, of a bus of its own.
