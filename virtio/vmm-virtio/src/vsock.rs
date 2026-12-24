@@ -7,11 +7,12 @@ use super::{Broken, DescriptorChain, Handler, IoVecs, Poll, VirtioDevice, Virtqu
 use super::{pieces, read, readable};
 use log::{debug, warn};
 use pcie_link::remove_stale_socket;
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,11 @@ const BUF_ALLOC: u32 = 256 << 10;
 const LOCAL_PORTS: u32 = 1 << 30;
 /// The longest `CONNECT <port>` line.
 const COMMAND_MAX: usize = 32;
+/// The most connections there may be, which each side can open.
+const CONNECTIONS_MAX: usize = 512;
+/// The control packets that may wait for receive buffers before the device
+/// takes no more from the guest, each of whose packets may call for one.
+const CONTROL_MAX: usize = 256;
 const HDR: u64 = Header::LEN as u64;
 
 const RX: u64 = 0;
@@ -113,6 +119,7 @@ impl VirtioDevice for Vsock {
             host: Host {
                 cid: self.config.cid.into(),
                 socket: self.config.socket.clone(),
+                spare: self.listener.try_clone().ok(),
                 listener: Arc::clone(&self.listener),
                 conns: BTreeMap::new(),
                 next_token: CONNECTIONS,
@@ -249,6 +256,9 @@ struct Host {
     cid: u64,
     socket: PathBuf,
     listener: Arc<UnixListener>,
+    /// A descriptor to give up, when the process has no other left, for one
+    /// to refuse a connection with.
+    spare: Option<UnixListener>,
     conns: BTreeMap<u64, Connection>,
     next_token: u64,
     next_port: u32,
@@ -303,6 +313,9 @@ impl Host {
     fn accept(&mut self, poll: &Poll) {
         loop {
             match self.listener.accept() {
+                Ok(_) if self.conns.len() >= CONNECTIONS_MAX => {
+                    warn!("vsock: refused a host connection: there are {CONNECTIONS_MAX}");
+                }
                 Ok((stream, _)) => {
                     if let Err(e) = stream.set_nonblocking(true) {
                         warn!("vsock: {e}");
@@ -312,7 +325,15 @@ impl Host {
                     self.add(conn, poll);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) => return warn!("vsock: accepting: {e}"),
+                Err(e) => {
+                    warn!("vsock: accepting: {e}");
+                    // Left waiting, the connection would wake the worker again
+                    // at once.
+                    drop(self.spare.take());
+                    drop(self.listener.accept());
+                    self.spare = self.listener.try_clone().ok();
+                    return;
+                }
             }
         }
     }
@@ -369,10 +390,11 @@ impl Host {
     /// The guest's request: a connection to `<socket>_<port>`.
     fn connect(&mut self, ports: Ports, h: &Header, poll: &Poll) {
         let path = format!("{}_{}", self.socket.display(), ports.local);
-        let stream = UnixStream::connect(&path).and_then(|s| {
-            s.set_nonblocking(true)?;
-            Ok(s)
-        });
+        let stream = if self.conns.len() < CONNECTIONS_MAX {
+            connect(&path)
+        } else {
+            Err(io::Error::other(format!("there are {CONNECTIONS_MAX}")))
+        };
         let op = match stream {
             Ok(stream) => {
                 let mut conn = Connection::new(stream, Some(ports), State::Established);
@@ -652,6 +674,14 @@ impl Host {
     }
 }
 
+/// Connects to the Unix socket at `path`, or fails if its program has yet to
+/// accept as many connections as it lets wait.
+fn connect(path: &str) -> io::Result<UnixStream> {
+    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    socket.connect(&SockAddr::unix(path)?)?;
+    Ok(OwnedFd::from(socket).into())
+}
+
 /// `CONNECT <port>`.
 fn parse_connect(line: &[u8]) -> Option<u32> {
     std::str::from_utf8(line)
@@ -689,13 +719,35 @@ impl Queues {
         });
     }
 
+    /// Packets from the guest, and then for it, until either side has no
+    /// more or the guest gives no buffers for the control packets it is owed.
     fn transmit(&mut self, poll: &Poll) {
-        let host = &mut self.host;
-        self.tx.drain(|vq, chain| {
-            host.packet(vq, &chain, poll)?;
-            vq.add_used(chain.head, 0)
-        });
-        self.receive(poll);
+        drop(self.tx.kick.read());
+        loop {
+            let host = &mut self.host;
+            let mut held = false;
+            self.tx.guard(|vq| {
+                loop {
+                    vq.notifications(false)?;
+                    while let Some(chain) = vq.pop()? {
+                        if host.control.len() >= CONTROL_MAX {
+                            vq.unpop();
+                            held = true;
+                            return vq.signal();
+                        }
+                        host.packet(vq, &chain, poll)?;
+                        vq.add_used(chain.head, 0)?;
+                    }
+                    if !vq.notifications(true)? {
+                        return vq.signal();
+                    }
+                }
+            });
+            self.receive(poll);
+            if !held || self.host.control.len() >= CONTROL_MAX {
+                return;
+            }
+        }
     }
 }
 
@@ -712,7 +764,7 @@ impl Handler for Queues {
         match token {
             RX => {
                 drop(self.rx.kick.read());
-                self.receive(poll);
+                self.transmit(poll);
             }
             TX => self.transmit(poll),
             LISTENER => self.host.accept(poll),

@@ -158,6 +158,7 @@ const VSOCK: &[Rule] = &[
     ioctl(FIONBIO as u32),
     Any(SYS_accept4),
     Any(SYS_connect),
+    Arg(SYS_fcntl, 1, F_DUPFD_CLOEXEC as u32),
     Any(SYS_readv),
     Any(SYS_recvfrom),
     Any(SYS_sendto),

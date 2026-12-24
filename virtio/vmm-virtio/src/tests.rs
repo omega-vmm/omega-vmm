@@ -432,6 +432,7 @@ mod queue_pairs {
 
 mod vsock_device {
     use super::*;
+    use socket2::{Domain, SockAddr, Socket, Type};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -575,6 +576,53 @@ mod vsock_device {
     fn device_configuration() {
         let mut g = Guest::new(0);
         assert_eq!(g.d.device_cfg(0, 8), u64::from(CID));
+    }
+
+    /// The guest is owed a reset for each packet, and gives no buffers.
+    #[test]
+    fn the_device_waits_for_buffers_for_what_it_owes() {
+        let mut g = Guest::new(4096);
+        let h = Header {
+            src_cid: CID.into(),
+            dst_cid: HOST_CID,
+            src_port: PORT,
+            kind: TYPE_STREAM,
+            op: OP_RW,
+            ..Header::default()
+        };
+        let packet = g.d.data(&h.to_bytes(), 0);
+        let mut taken = 0;
+        for _ in 0..2 {
+            for _ in 0..200 {
+                g.d.add(TX, &[packet]);
+            }
+            g.d.kick(TX);
+            while g.d.take_used(TX).is_some() {
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, 256, "as many as may wait");
+        for _ in 0..400 {
+            assert_eq!(g.recv().0.op, OP_RST);
+        }
+        while g.d.take_used(TX).is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, 400, "the rest once there are buffers");
+    }
+
+    /// A host program that does not accept must not stop the device.
+    #[test]
+    fn a_host_program_too_busy_to_accept_is_refused() {
+        let mut g = Guest::new(4096);
+        let path = format!("{}_81", g.socket.display());
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        listener.listen(0).unwrap();
+        let waiting = UnixStream::connect(&path).unwrap();
+        g.send(81, OP_REQUEST, 0, &[]);
+        assert_eq!(g.recv().0.op, OP_RST);
+        drop(waiting);
     }
 
     #[test]

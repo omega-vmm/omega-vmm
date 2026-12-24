@@ -11,6 +11,7 @@ log.workspace = true
 pcie-link.workspace = true
 pci-irq.workspace = true
 pci-spec.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
 tap.workspace = true
 vmm-api.workspace = true
 virtio-bindings.workspace = true
