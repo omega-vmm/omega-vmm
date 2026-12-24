@@ -10,5 +10,8 @@ pcie-link.workspace = true
 vm-memory.workspace = true
 vmm-pci.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

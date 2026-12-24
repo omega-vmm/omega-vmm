@@ -1,3 +1,5 @@
+mod model;
+
 use super::*;
 use std::sync::Mutex;
 use vm_memory::Permissions;

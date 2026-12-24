@@ -32,6 +32,7 @@ iommufd-bindings = "0.2.0"
 iommufd-ioctls = "0.5.0"
 libc = "0.2.191"
 log = "0.4.35"
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 vfio-bindings = "0.7.0"

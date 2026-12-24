@@ -24,6 +24,7 @@ vmm-sys-util.workspace = true
 
 [dev-dependencies]
 pci-host.workspace = true
+proptest.workspace = true
 virtio-host.workspace = true
 
 [lints]

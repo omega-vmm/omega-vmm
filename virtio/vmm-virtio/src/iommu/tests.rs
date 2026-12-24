@@ -1,3 +1,5 @@
+mod model;
+
 use super::*;
 use virtio_spec::iommu::MAP_F_MMIO;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
