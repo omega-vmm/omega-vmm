@@ -1,7 +1,7 @@
 use crate::boot;
 use crate::layout;
 use crate::topology::Topology;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
     kvm_userspace_memory_region,
@@ -165,7 +165,7 @@ fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager, seccomp: Seccomp) -> Result<Exit> 
                 }
             }
             Ok(VcpuExit::Shutdown) => return Ok(Exit::Reset),
-            Ok(exit) => warn!("unhandled vCPU exit {exit:?}"),
+            Ok(exit) => bail!("unhandled vCPU exit {exit:?}"),
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
             Err(e) => return Err(e).context("KVM_RUN"),
         }
