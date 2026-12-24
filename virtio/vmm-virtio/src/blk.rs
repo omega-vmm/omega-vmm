@@ -1,4 +1,4 @@
-//! virtio-blk on a file. Each queue has a worker with an `io_uring` of its
+//! virtio-blk on a file or block device. Each queue has a worker with an `io_uring` of its
 //! own, which reads and writes guest memory in place, many requests at a
 //! time. No filter sees what a ring does, so each may do only what requests
 //! need, and is set up before the guest runs.
@@ -12,7 +12,7 @@ use io_uring::{IoUring, opcode, types};
 use log::warn;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_blk::{
@@ -86,17 +86,20 @@ struct Disk {
 impl Blk {
     pub fn new(config: &config::Disk) -> io::Result<Self> {
         let path = &config.path;
-        let file = OpenOptions::new()
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let mut file = OpenOptions::new()
             .read(true)
             .write(!config.readonly)
             .open(path)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            .map_err(failed)?;
+        // A block device's metadata has no length.
+        let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
         let mut serial = [0; VIRTIO_BLK_ID_BYTES as usize];
         let id = config.serial.as_deref().unwrap_or_default().as_bytes();
         let n = id.len().min(serial.len());
         serial[..n].copy_from_slice(&id[..n]);
         let disk = Disk {
-            bytes: file.metadata()?.len() / SECTOR * SECTOR,
+            bytes: len / SECTOR * SECTOR,
             file: Arc::new(file),
             readonly: config.readonly,
             serial,
