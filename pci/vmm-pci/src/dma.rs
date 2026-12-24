@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
-    FileOffset, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-    GuestMemoryResult, IommuMemory, Iotlb, Permissions,
+    Address, FileOffset, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap,
+    GuestMemoryRegion, GuestMemoryResult, IommuMemory, Iotlb, Permissions,
 };
 
 /// Guest memory at the addresses one function's DMA uses.
@@ -157,7 +157,7 @@ impl Requester {
         let page = iova & !0xfff;
         let s = self.state.lock().unwrap();
         let (_, m) = s.mappings.range(..=page).next_back()?;
-        (page + 0x1000 <= m.iova + m.len).then(|| (m.gpa + (page - m.iova), m.perm))
+        (page - m.iova < m.len).then(|| (m.gpa + (page - m.iova), m.perm))
     }
 
     /// Has the function's Address Translation Cache, if it has one, drop
@@ -302,12 +302,13 @@ impl vm_memory::Iommu for Requester {
         length: usize,
         access: Permissions,
     ) -> Result<IotlbIterator<Self::IotlbGuard<'_>>, iommu::Error> {
-        Iotlb::lookup(self.iotlb.read().unwrap(), iova, length, access).map_err(|_| {
-            iommu::Error::CannotResolve {
-                iova_range: IovaRange { base: iova, length },
-                reason: format!("not mapped for {access:?}"),
-            }
-        })
+        let failed = || iommu::Error::CannotResolve {
+            iova_range: IovaRange { base: iova, length },
+            reason: format!("not mapped for {access:?}"),
+        };
+        // `lookup` takes a range that wraps for an empty one.
+        iova.checked_add(length as u64).ok_or_else(failed)?;
+        Iotlb::lookup(self.iotlb.read().unwrap(), iova, length, access).map_err(|_| failed())
     }
 }
 

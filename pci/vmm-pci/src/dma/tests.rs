@@ -225,3 +225,14 @@ fn every_change_of_the_mappings_ends_a_bypass() {
     r.update(&(0..LOW), []);
     assert!(!reaches(0) && reaches(HIGH));
 }
+
+/// An access whose end wraps reaches nothing, mapped or not.
+#[test]
+fn an_access_past_the_last_address_fails() {
+    let (mem, _) = setup();
+    mem.iommu().set([map(0, 0x1000, 0, Permissions::ReadWrite)]);
+    let end = GuestAddress(u64::MAX - 3);
+    assert!(mem.read_obj::<u64>(end).is_err());
+    assert!(!mem.check_range(end, 8, Permissions::Read));
+    assert_eq!(mem.iommu().translation(end.0), None);
+}
