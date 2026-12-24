@@ -50,7 +50,9 @@ pub(crate) struct Vm {
 }
 
 impl Vm {
-    pub(crate) fn new(size: u64) -> Result<Self> {
+    /// With `size` bytes of RAM, `shared` if a device's `dma::Mapper` is to
+    /// map it.
+    pub(crate) fn new(size: u64, shared: bool) -> Result<Self> {
         let kvm = Kvm::new().map_err(|e| match e.errno() {
             libc::ENOENT => anyhow!("no /dev/kvm: is KVM enabled?"),
             libc::EACCES => anyhow!("no access to /dev/kvm: add yourself to the kvm group"),
@@ -67,7 +69,11 @@ impl Vm {
             "the VM's memory does not fit below its devices', at {} GiB",
             mmio64.start >> 30
         );
-        let mem = dma::ram(&ram)?;
+        let mem = if shared {
+            dma::ram(&ram)?
+        } else {
+            dma::private_ram(&ram)?
+        };
         let fd = create(&kvm, &mem)?;
         Ok(Self {
             kvm,

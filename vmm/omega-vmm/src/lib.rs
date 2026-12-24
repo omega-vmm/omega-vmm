@@ -35,7 +35,7 @@ use topology::Topology;
 use vm_device::device_manager::IoManager;
 use vm_device::resources::Resource;
 use vm_device::{DeviceMmio, DevicePio};
-use vmm_api::config::{ConsoleOutput, Vm};
+use vmm_api::config::{ConsoleOutput, Device, Vm};
 use vmm_seccomp::Seccomp;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use vmm_virtio::Console;
@@ -75,7 +75,9 @@ pub fn run(
     signals::interrupt_vcpus()?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
-    let mut vm = vm::Vm::new(config.memory.0)?;
+    // omega-remote may plug in a device that maps it.
+    let shared = api_socket.is_some() || config.pci.iter().any(Device::maps_memory);
+    let mut vm = vm::Vm::new(config.memory.0, shared)?;
     let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp);
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;

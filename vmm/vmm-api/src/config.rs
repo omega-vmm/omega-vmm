@@ -133,6 +133,13 @@ impl Device {
             | Self::Vsock(_) => Vec::new(),
         }
     }
+
+    /// Whether this or a device below it does its own DMA, for which it
+    /// maps the guest's memory.
+    pub fn maps_memory(&self) -> bool {
+        matches!(self, Self::VfioUser(_) | Self::Vfio(_))
+            || (self.ports().iter()).any(|(_, d)| d.is_some_and(Self::maps_memory))
+    }
 }
 
 /// The ID of downstream port `n` of switch `switch`.

@@ -6,7 +6,7 @@
 //! addresses.
 
 use anyhow::{Context, Result};
-use log::warn;
+use log::{debug, warn};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
@@ -348,7 +348,32 @@ pub fn ram(ranges: &[Range<u64>]) -> Result<GuestMemoryMmap> {
         offset += len;
     }
     file.set_len(offset)?;
-    Ok(GuestMemoryMmap::from_ranges_with_files(&regions)?)
+    let ram = GuestMemoryMmap::from_ranges_with_files(&regions)?;
+    advise_huge_pages(&ram);
+    Ok(ram)
+}
+
+/// Guest RAM at `ranges` that no other process can map, nor a `Mapper`: the
+/// kernel gives it huge pages by default, as it does not to a memfd.
+pub fn private_ram(ranges: &[Range<u64>]) -> Result<GuestMemoryMmap> {
+    let regions: Vec<_> = (ranges.iter())
+        .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
+        .collect();
+    let ram = GuestMemoryMmap::from_ranges(&regions)?;
+    advise_huge_pages(&ram);
+    Ok(ram)
+}
+
+fn advise_huge_pages(ram: &GuestMemoryMmap) {
+    for r in ram.iter() {
+        // SAFETY: the advice is for a region's own mapping, and changes none
+        // of its contents.
+        let failed =
+            unsafe { libc::madvise(r.as_ptr().cast(), r.len() as usize, libc::MADV_HUGEPAGE) != 0 };
+        if failed {
+            debug!("no huge pages: {}", io::Error::last_os_error());
+        }
+    }
 }
 
 #[cfg(test)]
