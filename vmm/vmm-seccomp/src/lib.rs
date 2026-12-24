@@ -50,6 +50,7 @@ const KVM_SET_FPU: u32 = 0x41a0_ae8d;
 const KVM_SET_CPUID2: u32 = 0x4008_ae90;
 const KVM_IOEVENTFD: u32 = 0x4040_ae79;
 const KVM_SIGNAL_MSI: u32 = 0x4020_aea5;
+const KVM_GET_STATS_FD: u32 = 0xaece;
 const VFIO_DEVICE_GET_INFO: u32 = 0x3b6b;
 const VFIO_DEVICE_GET_REGION_INFO: u32 = 0x3b6c;
 const VFIO_DEVICE_GET_IRQ_INFO: u32 = 0x3b6d;
@@ -222,6 +223,7 @@ const VMM: &[Rule] = &[
     ioctl(KVM_SET_SREGS),
     ioctl(KVM_SET_FPU),
     ioctl(KVM_SET_CPUID2),
+    ioctl(KVM_GET_STATS_FD),
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
     ioctl(TCSETS as u32),

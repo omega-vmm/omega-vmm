@@ -40,7 +40,8 @@ enum Test {
     /// guest uses 2, and only their tap queues may be attached; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
-    /// `omega-remote shutdown`, which presses the power button.
+    /// The metrics of a guest of 2 vCPUs, then `omega-remote shutdown`, which
+    /// presses the power button.
     Power,
     /// 4 vCPUs whose guest reboots, having marked its disk, which it finds
     /// marked: behind each IOMMU.
@@ -217,12 +218,49 @@ fn virtio() -> Result<u8> {
 fn power() -> Result<u8> {
     let run = run("power")?;
     let api = run.socket("api")?;
-    let mut vm = run.boot("e2e-guest power-button", &["--api-socket", &api])?;
+    let mut vm = run.boot(
+        "e2e-guest power-button",
+        &["--cpus", "2", "--api-socket", &api],
+    )?;
+    let mut missing = Vec::new();
     if vm.step(Some(POWER)) {
+        missing = missing_metrics(&api)?;
         let remote = std::env::current_exe()?.with_file_name("omega-remote");
         run_ok(Command::new(remote).args(["--api-socket", &api, "shutdown"]))?;
     }
-    vm.wait()
+    let status = vm.wait()?;
+    if missing.is_empty() {
+        println!("{}", Line::Ok("metrics of the VM and each vCPU"));
+        Ok(status)
+    } else {
+        println!("{}", Line::Fail(format!("no metrics {missing:?}")));
+        Ok(1)
+    }
+}
+
+/// Which metrics the API at `socket` lacks, or gives as 0.
+fn missing_metrics(socket: &str) -> Result<Vec<&'static str>> {
+    let mut stream = UnixStream::connect(socket).context(socket.to_owned())?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(b"GET /v1/metrics HTTP/1.1\r\nHost: vmm\r\nConnection: close\r\n\r\n")?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    ensure!(reply.starts_with("HTTP/1.1 200"), "metrics: {reply}");
+    let counted = |sample: &&str| {
+        (reply.lines())
+            .filter(|line| line.contains(*sample))
+            .any(|line| !line.ends_with(" 0"))
+    };
+    let mut samples = vec![
+        "kvm_vm_pages_4k ",
+        r#"kvm_vcpu_exits_total{vcpu="0"}"#,
+        r#"kvm_vcpu_exits_total{vcpu="1"}"#,
+        r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
+        r#"{reason="io",device="serial",access="write"}"#,
+        r#"{reason="mmio",device="pci_config",access="read"}"#,
+    ];
+    samples.retain(|s| !counted(s));
+    Ok(samples)
 }
 
 fn reboot() -> Result<u8> {
@@ -238,6 +276,8 @@ fn reboot() -> Result<u8> {
             iommu,
             "--root-port",
             "id=rp0,iommu=on",
+            "--api-socket",
+            &run.socket(iommu)?,
         ])
         .arg(format!("--disk=path={},bus=rp0", disk.display()));
         let status = run.start_as(Some(iommu), vmm)?.wait()?;

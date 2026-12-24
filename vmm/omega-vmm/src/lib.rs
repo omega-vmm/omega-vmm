@@ -7,11 +7,14 @@ mod api;
 mod boot;
 mod device_manager;
 mod devices;
+mod kvm_stats;
 mod layout;
+mod metrics;
 mod numa;
 mod signals;
 mod terminal;
 mod topology;
+mod vcpu_exits;
 mod vm;
 
 use anyhow::{Context, Result, ensure};
@@ -21,6 +24,7 @@ use devices::serial::{SerialDevice, SerialInput};
 use devices::vtd::Registers;
 use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, PCI_CONFIG_IO, POWER_BUTTON_IRQ, VTD};
 use log::{info, warn};
+use metrics::Metrics;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
@@ -97,13 +101,15 @@ pub fn run(
         }
     }
     device_manager.boot(&config.pci, config.iommu)?;
-    if let Some(path) = api_socket {
+    let metrics = api_socket.map(|_| Arc::<Metrics>::default());
+    if let (Some(path), Some(metrics)) = (api_socket, &metrics) {
         let power_button = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&power_button, POWER_BUTTON_IRQ)?;
         let vmm = api::Vmm {
             device_manager: Arc::clone(&device_manager),
             vm: config.clone(),
             power_button,
+            metrics: Arc::clone(metrics),
         };
         api::serve(path, vmm)?;
     }
@@ -130,7 +136,7 @@ pub fn run(
         };
         let rsdp = acpi::write(&vm.mem, platform)?;
         let entry = boot::load(&vm.mem, config, rsdp)?;
-        vm.run(&topology, entry, &io, &exit, seccomp)
+        vm.run(&topology, entry, &io, &exit, seccomp, metrics.as_deref())
     };
     let stdin = input
         .map(|input| Stdin::start(input, exit.0.clone()))

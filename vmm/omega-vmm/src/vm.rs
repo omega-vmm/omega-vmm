@@ -1,6 +1,9 @@
 use crate::boot;
+use crate::kvm_stats::KvmStats;
 use crate::layout;
+use crate::metrics::{Metrics, Running};
 use crate::topology::Topology;
+use crate::vcpu_exits::{Access, Device, ExitDurations};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
     CpuId, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
@@ -13,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vm_device::bus::{MmioAddress, PioAddress};
 use vm_device::device_manager::{IoManager, MmioManager, PioManager};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
@@ -135,9 +138,8 @@ impl Vm {
     }
 
     /// Runs the vCPUs until one fails or a device sends on `exit`, and stops
-    /// them. Each
-    /// one's KVM ID is its APIC ID; vCPU 0, the boot CPU, starts at
-    /// `entry`.
+    /// them. Each one's KVM ID is its APIC ID; vCPU 0, the boot CPU, starts
+    /// at `entry`.
     pub(crate) fn run(
         &self,
         topology: &Topology,
@@ -145,6 +147,7 @@ impl Vm {
         io: &Arc<IoManager>,
         (tx, rx): &(Sender<Result<Exit>>, Receiver<Result<Exit>>),
         seccomp: Seccomp,
+        metrics: Option<&Metrics>,
     ) -> Result<Exit> {
         let mut vcpus = Vec::new();
         let fd = self.fd.read().unwrap();
@@ -158,13 +161,23 @@ impl Vm {
             }
             vcpus.push(vcpu);
         }
+        let mut exits = Vec::new();
+        if let Some(metrics) = metrics {
+            exits.resize_with(vcpus.len(), Arc::<ExitDurations>::default);
+            metrics.set(Some(Running {
+                exits: exits.clone(),
+                kvm: kvm_stats(&fd, &vcpus),
+            }));
+        }
         drop(fd);
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         for (n, vcpu) in vcpus.into_iter().enumerate() {
             let (tx, io, stop) = (tx.clone(), Arc::clone(io), Arc::clone(&stop));
+            let exits = exits.get(n).map(Arc::clone);
             let run = move || {
-                if let Some(exit) = run_vcpu(vcpu, &io, &stop, seccomp).transpose() {
+                let exit = run_vcpu(vcpu, &io, &stop, seccomp, exits.as_deref());
+                if let Some(exit) = exit.transpose() {
                     drop(tx.send(exit));
                 }
             };
@@ -179,6 +192,10 @@ impl Vm {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        if let Some(metrics) = metrics {
+            // KVM keeps a VM whose statistics are open.
+            metrics.set(None);
+        }
         // Others may have reset too, but a failure or the user goes first.
         while matches!(exit, Ok(Exit::Reset))
             && let Ok(other) = rx.try_recv()
@@ -187,6 +204,14 @@ impl Vm {
         }
         exit
     }
+}
+
+/// Those of the VM and its vCPUs, or none before Linux 5.14.
+fn kvm_stats(vm: &VmFd, vcpus: &[VcpuFd]) -> Vec<KvmStats> {
+    [KvmStats::vm(vm), KvmStats::vcpus(vcpus)]
+        .into_iter()
+        .filter_map(|stats| stats.inspect_err(|e| warn!("KVM's statistics: {e}")).ok())
+        .collect()
 }
 
 fn create(kvm: &Kvm, mem: &GuestMemoryMmap) -> Result<VmFd> {
@@ -211,40 +236,55 @@ fn create(kvm: &Kvm, mem: &GuestMemoryMmap) -> Result<VmFd> {
     Ok(vm)
 }
 
-/// Runs `vcpu` until it stops the VM; None if told to `stop`.
+/// Runs `vcpu` until it stops the VM; None if told to `stop`. Times each
+/// access it exits for, given `exits`.
 fn run_vcpu(
     mut vcpu: VcpuFd,
     io: &IoManager,
     stop: &AtomicBool,
     seccomp: Seccomp,
+    exits: Option<&ExitDurations>,
 ) -> Result<Option<Exit>> {
     seccomp.confine(Thread::Vcpu)?;
     while !stop.load(Ordering::Relaxed) {
-        match vcpu.run() {
+        let exit = vcpu.run();
+        let started = exits.map(|exits| (exits, Instant::now()));
+        let (device, access) = match exit {
             Ok(VcpuExit::IoIn(port, data)) => {
-                if io.pio_read(PioAddress(port), data).is_err() {
+                let claimed = io.pio_read(PioAddress(port), data).is_ok();
+                if !claimed {
                     data.fill(0xff);
                 }
+                (Device::at_port(port, claimed), Access::Read)
             }
             Ok(VcpuExit::IoOut(port, data)) => {
-                if io.pio_write(PioAddress(port), data).is_err() {
+                let claimed = io.pio_write(PioAddress(port), data).is_ok();
+                if !claimed {
                     debug!("unhandled out {port:#x} {data:x?}");
                 }
+                (Device::at_port(port, claimed), Access::Write)
             }
             Ok(VcpuExit::MmioRead(addr, data)) => {
-                if io.mmio_read(MmioAddress(addr), data).is_err() {
+                let claimed = io.mmio_read(MmioAddress(addr), data).is_ok();
+                if !claimed {
                     data.fill(0xff);
                 }
+                (Device::at_address(addr, claimed), Access::Read)
             }
             Ok(VcpuExit::MmioWrite(addr, data)) => {
-                if io.mmio_write(MmioAddress(addr), data).is_err() {
+                let claimed = io.mmio_write(MmioAddress(addr), data).is_ok();
+                if !claimed {
                     debug!("unhandled write {addr:#x} {data:x?}");
                 }
+                (Device::at_address(addr, claimed), Access::Write)
             }
             Ok(VcpuExit::Shutdown) => return Ok(Some(Exit::Reset)),
             Ok(exit) => bail!("unhandled vCPU exit {exit:?}"),
-            Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
+            Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => continue,
             Err(e) => return Err(e).context("KVM_RUN"),
+        };
+        if let Some((exits, started)) = started {
+            exits.record(device, access, started.elapsed());
         }
     }
     Ok(None)

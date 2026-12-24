@@ -24,6 +24,8 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
 - **Control**: a REST API on a Unix socket, and `omega-remote` to use it.
   `omega-remote shutdown` presses the power button. A guest that resets
   boots again, unless `--no-reboot`.
+  `GET /v1/metrics` is KVM's statistics, and how long the VMM took over
+  vCPU exits, for Prometheus.
   A VM is JSON that `--config` takes and `omega-remote info` prints.
 - **Isolation**: a seccomp filter for each thread, by its work.
 

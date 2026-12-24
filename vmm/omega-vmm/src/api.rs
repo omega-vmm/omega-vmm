@@ -1,8 +1,10 @@
 //! The REST API on `--api-socket`: the VM's configuration, its power button,
-//! and its hot-plug ports, each of which takes a device by PUT and gives it up by DELETE.
+//! its metrics, and its hot-plug ports, each of which takes a device by PUT
+//! and gives it up by DELETE.
 //!
 //!   GET    /v1/vm                  the VM, as `omega-vmm --config` takes it
 //!   POST   /v1/vm/power-button     press it, for the guest to shut down
+//!   GET    /v1/metrics             what it counts, for Prometheus
 //!   GET    /v1/ports               every port, in tree order
 //!   GET    /v1/ports/{id}          one port
 //!   GET    /v1/ports/{id}/device   what is in it
@@ -18,15 +20,16 @@
 //! Errors are `{"error": "<why>"}`.
 
 use crate::device_manager::{DeviceManager, Error};
+use crate::metrics::Metrics;
 use anyhow::{Result, anyhow};
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tiny_http::{Header, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -41,20 +44,31 @@ pub(crate) struct Vmm {
     pub vm: Vm,
     /// Presses the button when written.
     pub power_button: EventFd,
+    pub metrics: Arc<Metrics>,
 }
 
 pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
     pcie_link::remove_stale_socket(path)?;
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
-    let json = Header::from_bytes("Content-Type", "application/json").unwrap();
+    let content = |of: &str| Header::from_bytes("Content-Type", of).unwrap();
+    let json = content("application/json");
+    let prometheus = content("text/plain; version=0.0.4");
+    let metrics = Arc::clone(&vmm.metrics);
     // Each request on a thread of its own, for a client may never finish
     // sending one; those that have arrived are handled one at a time.
     let handling = Arc::new(Mutex::new(vmm));
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
-            let (handling, json) = (Arc::clone(&handling), json.clone());
+            let handling = Arc::clone(&handling);
+            let (metrics, json, prometheus) =
+                (Arc::clone(&metrics), json.clone(), prometheus.clone());
             let answer = move || {
+                // Even while a request to change the VM is handled.
+                if *request.method() == Method::Get && request.url() == "/v1/metrics" {
+                    let response = Response::from_string(metrics.text()).with_header(prometheus);
+                    return respond(request, response);
+                }
                 let (status, reply) = match read_body(&mut request) {
                     Ok(body) => {
                         let vmm = handling.lock().unwrap();
@@ -66,9 +80,7 @@ pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
                 let response = Response::from_string(reply.to_string())
                     .with_status_code(status)
                     .with_header(json);
-                if let Err(e) = request.respond(response) {
-                    warn!("API: {e}");
-                }
+                respond(request, response);
             };
             if let Err(e) = thread::Builder::new().name("api".into()).spawn(answer) {
                 warn!("API: {e}");
@@ -76,6 +88,12 @@ pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
         }
     });
     Ok(())
+}
+
+fn respond(request: Request, response: Response<Cursor<Vec<u8>>>) {
+    if let Err(e) = request.respond(response) {
+        warn!("API: {e}");
+    }
 }
 
 fn read_body(request: &mut Request) -> Result<String, (u16, Value)> {
@@ -126,7 +144,7 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
             .map(|p| (200, json(p))),
         (
             _,
-            ["v1", "vm" | "ports"]
+            ["v1", "vm" | "metrics" | "ports"]
             | ["v1", "vm", "power-button"]
             | ["v1", "ports", _]
             | ["v1", "ports", _, "device" | "errors"],
@@ -193,6 +211,7 @@ mod tests {
             device_manager,
             vm,
             power_button: EventFd::new(EFD_NONBLOCK).unwrap(),
+            metrics: Arc::default(),
         }
     }
 
@@ -254,6 +273,7 @@ mod tests {
         assert_eq!(status("POST", "/v1/ports/rp9/errors", r#""bad-tlp""#), 404);
         assert_eq!(status("GET", "/v1/ports/rp0/errors", ""), 405);
         assert_eq!(status("POST", "/v1/vm", ""), 405);
+        assert_eq!(status("POST", "/v1/metrics", ""), 405);
         assert_eq!(status("GET", "/v2/vm", ""), 404);
     }
 

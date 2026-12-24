@@ -30,7 +30,7 @@ fetch-ubuntu:
 guest: fetch ## The guest image build/guest.cpio, with the e2e tests
 	tools/mkinitramfs.sh build/guest.cpio
 
-e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, shutdown, reboot and SIGTERM
+e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, metrics, shutdown, reboot and SIGTERM
 	target/release/e2e topology
 	target/release/e2e virtio
 	target/release/e2e power
