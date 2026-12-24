@@ -111,3 +111,38 @@ mod tests {
         assert_eq!(Translation::NONE.entry(), [0, 0]);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A naturally aligned range of any size that has an encoding.
+    fn any_range() -> (u64, u64) {
+        let size = 1_u64 << kani::any_where::<u32, _>(|s| (12..64).contains(s));
+        (kani::any::<u64>() & !(size - 1), size)
+    }
+
+    #[kani::proof]
+    fn translations_round_trip() {
+        let (addr, size) = any_range();
+        let t = Translation {
+            addr,
+            size,
+            read: kani::any(),
+            write: kani::any(),
+            untranslated_only: kani::any(),
+        };
+        assert_eq!(Translation::from_entry(t.entry()), t);
+    }
+
+    #[kani::proof]
+    fn whatever_a_peer_sends_is_a_naturally_aligned_range() {
+        let (addr, size) = decode_range(kani::any());
+        if size == 0 {
+            assert_eq!(addr, 0);
+        } else {
+            assert!(size.is_power_of_two() && size >= 4096);
+            assert_eq!(addr & (size - 1), 0);
+        }
+    }
+}

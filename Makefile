@@ -18,6 +18,9 @@ fuzz: ## Fuzz what a guest or a linked device controls, FUZZ_SECONDS (60) a targ
 			-max_len=8192 -timeout=10 -malloc_limit_mb=600 || exit 1; \
 	done
 
+prove: ## Prove the TLP, ATS and configuration space code with Kani; needs cargo-kani
+	cargo kani -p pcie-link -p vmm-pci
+
 vmm: ## Build omega-vmm, omega-remote and the e2e runner
 	cargo build --release -p omega-vmm -p vmm-api -p e2e-runner
 
@@ -59,4 +62,4 @@ clean: ## Remove build outputs (keeps downloads)
 distclean: clean ## Also remove build/; keeps the download cache
 	rm -rf build
 
-.PHONY: help lint test fuzz vmm fetch fetch-ubuntu guest e2e ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean
+.PHONY: help lint test fuzz prove vmm fetch fetch-ubuntu guest e2e ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean

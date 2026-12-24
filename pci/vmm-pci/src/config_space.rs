@@ -391,3 +391,65 @@ mod tests {
         assert_eq!(c.decode(BAR0, 0x4000, 0xc000_3ffe, 4), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use pci_spec::BAR0;
+
+    const ID: PciId = PciId {
+        vendor: 0,
+        device: 0,
+        class: 0,
+        revision: 0,
+    };
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_write_reaches_only_the_bytes_and_bits_it_may() {
+        let mut c = ConfigSpace::endpoint(ID, 0, 0);
+        let (before, rw, w1c) = (kani::any(), kani::any(), kani::any());
+        c.reg(BAR0, before, rw);
+        c.w1c(BAR0, w1c);
+
+        let bytes: [u8; 4] = kani::any();
+        let at: usize = kani::any_where(|n| *n < 4);
+        let len = kani::any_where(|n| *n <= 4 - at);
+        c.write(BAR0 + at as u16, &bytes[..len]);
+
+        let after = c.u32(BAR0);
+        let bit: usize = kani::any_where(|b| *b < 32);
+        let of = |v: u32| v >> bit & 1 != 0;
+        let written = (at..at + len)
+            .contains(&(bit / 8))
+            .then(|| bytes[bit / 8 - at] >> (bit % 8) & 1 != 0);
+        let expected = match written {
+            Some(true) if of(w1c) => false,
+            Some(b) if of(rw) => b,
+            _ => of(before),
+        };
+        assert_eq!(of(after), expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_bar_is_aligned_and_decodes_only_its_own_bytes() {
+        let wide: bool = kani::any();
+        let shift: u32 = kani::any_where(|s| (12..if wide { 64 } else { 32 }).contains(s));
+        let size = 1_u64 << shift;
+        let mut c = ConfigSpace::endpoint(ID, 0, 0);
+        c.bar(BAR0, size, if wide { BAR_64 } else { 0 });
+        c.write(BAR0, &kani::any::<[u8; 4]>());
+        c.write(BAR0 + 4, &kani::any::<[u8; 4]>());
+        c.write(COMMAND, &kani::any::<[u8; 2]>());
+
+        let base = c.bar_address(BAR0);
+        assert_eq!(base & (size - 1), 0);
+        let addr: u64 = kani::any();
+        let len: usize = kani::any_where(|n| (1..=4096).contains(n));
+        let within =
+            addr >= base && u128::from(addr) + len as u128 <= u128::from(base) + u128::from(size);
+        let expected = (c.mem_enabled() && base != 0 && within).then(|| addr - base);
+        assert_eq!(c.decode(BAR0, size, addr, len), expected);
+    }
+}
