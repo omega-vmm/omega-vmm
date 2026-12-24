@@ -80,11 +80,15 @@ impl Vm {
     /// be set back, so the RAM goes to a new one. The guest's doorbells must
     /// be unregistered, as resetting its devices does.
     pub(crate) fn reset(&self) -> Result<()> {
-        let fd = create(&self.kvm, &self.mem)?;
+        let new = create(&self.kvm, &self.mem)?;
+        let mut fd = self.fd.write().unwrap();
         for (irqfd, gsi) in &self.irqfds {
-            fd.register_irqfd(irqfd, *gsi)?;
+            // Linux 6.17 lets an eventfd be the irqfd of one VM only.
+            fd.unregister_irqfd(irqfd, *gsi)?;
+            new.register_irqfd(irqfd, *gsi)?;
         }
-        *self.fd.write().unwrap() = fd;
+        *fd = new;
+        drop(fd);
         Ok(())
     }
 
