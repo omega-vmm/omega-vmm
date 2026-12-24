@@ -374,3 +374,64 @@ fn reset_turns_translation_off() {
     assert_eq!((vm.read(RTADDR), vm.read(IQA), vm.read(GCMD)), (0, 0, 0));
     assert_eq!(vm.reads(DATA), Some(0x1234_5678), "untranslated");
 }
+
+/// A table that is its own child maps 2^36 pages.
+#[test]
+fn tables_that_loop_end() {
+    let vm = Vm::new();
+    for i in 0..512 {
+        vm.put(PML4 + i * 8, PML4 | RW);
+    }
+    vm.enable();
+    assert_eq!(
+        vm.dma.read_obj::<u64>(GuestAddress(0)).ok(),
+        Some(PML4 | RW)
+    );
+}
+
+/// Tables that loop and map nothing are walked no longer.
+#[test]
+fn empty_tables_that_loop_end() {
+    let vm = Vm::new();
+    for i in 0..512 {
+        vm.put(PML4 + i * 8, PDPT | RW);
+        vm.put(PDPT + i * 8, PD | RW);
+        vm.put(PD + i * 8, PT | RW);
+    }
+    vm.put(PT, 0);
+    vm.enable();
+    assert!(vm.dma.read_obj::<u64>(GuestAddress(0)).is_err());
+}
+
+/// The IOTLB register takes any address and mask.
+#[test]
+fn a_register_invalidation_past_the_last_address() {
+    let vm = Vm::new();
+    vm.enable();
+    for address in [!0, !0xfff, 0x3f] {
+        vm.write(IVA, address);
+        vm.write(IOTLB, IVT | 3 << 60 | DOMAIN << 32);
+        assert_eq!(vm.read(IOTLB) & IVT, 0);
+    }
+}
+
+#[test]
+fn a_queue_past_the_last_address_stops() {
+    let vm = Vm::new();
+    vm.enable();
+    vm.write(IQA, !0xfff | 7);
+    vm.write(IQT, 0x7_0000);
+    assert_eq!(vm.read32(FSTS + 4), IQE);
+}
+
+#[test]
+fn a_tail_outside_the_queue_stops_it() {
+    let vm = Vm::new();
+    // Interrupt entry cache invalidations, which do nothing.
+    for at in (QUEUE..QUEUE + 0x1000).step_by(16) {
+        vm.put(at, 4);
+    }
+    vm.enable();
+    vm.write(IQT, 0x1000);
+    assert_eq!(vm.read32(FSTS + 4), IQE);
+}

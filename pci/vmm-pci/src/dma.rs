@@ -75,6 +75,14 @@ pub fn memory(ram: &GuestMemoryMmap) -> Memory {
     Memory::new(ram, Requester::new(ram.clone(), None))
 }
 
+/// The most mappings an IOMMU gives a function of a guest with `ram`:
+/// enough for each 4 KiB page twice. The driver's tables, which the VMM
+/// keeps a copy of, may ask for 2^36.
+pub fn mappings_max(ram: &GuestMemoryMmap) -> usize {
+    let bytes: u64 = ram.iter().map(GuestMemoryRegion::len).sum();
+    (bytes / 4096 * 2).max(1 << 16) as usize
+}
+
 /// Device addresses `iova..iova + len` at guest physical `gpa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
@@ -108,6 +116,7 @@ pub struct Requester {
     bypass: AtomicBool,
     ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
+    mappings_max: usize,
 }
 
 #[derive(Debug)]
@@ -119,6 +128,7 @@ struct State {
 impl Requester {
     pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> Self {
         let r = Self {
+            mappings_max: mappings_max(&ram),
             ram,
             iotlb: RwLock::default(),
             state: Mutex::new(State {
@@ -192,7 +202,8 @@ impl Requester {
     }
 
     /// Replaces the mappings that overlap `range` with `mappings`, which
-    /// lie within it; a mapping in both stays as it is.
+    /// lie within it; a mapping in both stays as it is, and those past
+    /// `mappings_max` are left out.
     pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
         let mut s = self.translate_from_now();
         self.replace(&mut s, range, mappings);
@@ -225,9 +236,14 @@ impl Requester {
             }
         }
         for m in now.into_values() {
-            if !s.mappings.contains_key(&m.iova) {
-                self.add(s, m);
+            if s.mappings.contains_key(&m.iova) {
+                continue;
             }
+            if s.mappings.len() >= self.mappings_max {
+                warn!("DMA: more than {} mappings", self.mappings_max);
+                break;
+            }
+            self.add(s, m);
         }
     }
 

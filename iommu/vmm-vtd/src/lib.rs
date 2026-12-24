@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tables::Context;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_pci::dma::Requester;
 use vmm_pci::{Bdf, Irq};
 
@@ -467,11 +467,12 @@ impl State {
             return;
         }
         let len = 4096 << (self.queue_address & 7);
-        let base = self.queue_address & !0xfff;
+        let base = GuestAddress(self.queue_address & !0xfff);
         while self.queue_head != self.queue_tail {
-            let at = GuestAddress(base + self.queue_head);
-            let read = self.ram.read_obj::<[u64; 2]>(at);
-            let done = read.is_ok_and(|d| self.execute(d));
+            let at = base.checked_add(self.queue_head);
+            let read = at.and_then(|at| self.ram.read_obj::<[u64; 2]>(at).ok());
+            // The head never comes to a tail outside the queue.
+            let done = self.queue_tail < len && read.is_some_and(|d| self.execute(d));
             if !done {
                 self.fault_status |= IQE;
                 self.fault_event.raise(&self.irq);
@@ -545,13 +546,18 @@ const fn functions(bits: u64) -> Contexts {
 }
 
 /// The pages a page-selective invalidation of `domain` reaches: `bits`
-/// has the address in 63:12, and the address mask in 5:0.
+/// has the address in 63:12, and the address mask in 5:0. All of them for
+/// a mask past `MAMV`.
 const fn pages(domain: u16, bits: u64) -> Translations {
-    let len = 4096 << (bits & 0x3f);
-    let start = bits & !0xfff & !(len - 1);
+    let mask = bits & 0x3f;
+    if mask > MAMV {
+        return Translations::Domain(domain);
+    }
+    let len = 4096 << mask;
+    let start = bits & !(len - 1);
     Translations::Pages {
         domain,
-        range: start..start + len,
+        range: start..start.saturating_add(len),
     }
 }
 

@@ -1,8 +1,11 @@
 //! The root, context and second-level page tables in guest memory.
 
+use log::warn;
 use std::ops::Range;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
-use vmm_pci::dma::Mapping;
+use vm_memory::{
+    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, Permissions,
+};
+use vmm_pci::dma::{Mapping, mappings_max};
 
 const PRESENT: u64 = 1;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -79,66 +82,83 @@ pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
 /// What the tables at `table`, of `levels` levels, map in `range`: a
 /// mapping for each page that overlaps it, with the permissions of every
 /// entry on the way, in IOVA order.
+///
+/// Tables may point to one another in a loop, so the walk ends at
+/// `mappings_max` mappings, or once it has read more tables than RAM has
+/// pages to hold.
 pub(crate) fn mappings(
     ram: &GuestMemoryMmap,
     table: u64,
     levels: u32,
     range: &Range<u64>,
 ) -> Vec<Mapping> {
-    let mut out = Vec::new();
-    walk(
+    let mut walk = Walk {
         ram,
-        table,
-        levels,
-        0,
         range,
-        Permissions::ReadWrite,
-        &mut out,
-    );
-    out
+        tables_left: ram.iter().map(|r| r.len() / 4096).sum(),
+        mappings_max: mappings_max(ram),
+        out: Vec::new(),
+    };
+    if walk
+        .table(table, levels, 0, Permissions::ReadWrite)
+        .is_none()
+    {
+        warn!("VT-d: the tables at {table:#x} map too much");
+    }
+    walk.out
 }
 
-fn walk(
-    ram: &GuestMemoryMmap,
-    table: u64,
-    level: u32,
-    base: u64,
-    range: &Range<u64>,
-    perm: Permissions,
-    out: &mut Vec<Mapping>,
-) {
-    let shift = 12 + 9 * (level - 1);
-    let end = base + (512 << shift);
-    if range.end <= base || range.start >= end {
-        return;
-    }
-    let first = (range.start.max(base) - base) >> shift;
-    let last = (range.end.min(end) - 1 - base) >> shift;
-    for i in first..=last {
-        let Some(e) = read(ram, table + i * 8) else {
-            continue;
-        };
-        let perm = perm
-            & match e & (READ | WRITE) {
-                0 => continue,
-                READ => Permissions::Read,
-                WRITE => Permissions::Write,
-                _ => Permissions::ReadWrite,
-            };
-        let iova = base + (i << shift);
-        match (level, e & PAGE_SIZE != 0) {
-            (1, _) | (2 | 3, true) => {
-                let len = 1 << shift;
-                let gpa = e & ADDR & !(len - 1);
-                out.push(Mapping {
-                    iova,
-                    len,
-                    gpa,
-                    perm,
-                });
-            }
-            (_, true) => {}
-            (_, false) => walk(ram, e & ADDR, level - 1, iova, range, perm, out),
+struct Walk<'a> {
+    ram: &'a GuestMemoryMmap,
+    range: &'a Range<u64>,
+    tables_left: u64,
+    mappings_max: usize,
+    out: Vec<Mapping>,
+}
+
+impl Walk<'_> {
+    /// Adds what the table at `table` maps from `base` on; None once the
+    /// walk is at a limit.
+    fn table(&mut self, table: u64, level: u32, base: u64, perm: Permissions) -> Option<()> {
+        let range = self.range;
+        let shift = 12 + 9 * (level - 1);
+        let end = base + (512 << shift);
+        if range.end <= base || range.start >= end {
+            return Some(());
         }
+        self.tables_left = self.tables_left.checked_sub(1)?;
+        let first = (range.start.max(base) - base) >> shift;
+        let last = (range.end.min(end) - 1 - base) >> shift;
+        for i in first..=last {
+            let Some(e) = read(self.ram, table + i * 8) else {
+                continue;
+            };
+            let perm = perm
+                & match e & (READ | WRITE) {
+                    0 => continue,
+                    READ => Permissions::Read,
+                    WRITE => Permissions::Write,
+                    _ => Permissions::ReadWrite,
+                };
+            let iova = base + (i << shift);
+            match (level, e & PAGE_SIZE != 0) {
+                (1, _) | (2 | 3, true) => {
+                    if self.out.len() == self.mappings_max {
+                        return None;
+                    }
+                    let len = 1 << shift;
+                    let gpa = e & ADDR & !(len - 1);
+                    self.out.push(Mapping {
+                        iova,
+                        len,
+                        gpa,
+                        perm,
+                    });
+                }
+                (_, true) => {}
+                (_, false) => self.table(e & ADDR, level - 1, iova, perm)?,
+            }
+        }
+        Some(())
     }
 }
