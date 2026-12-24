@@ -19,33 +19,18 @@ const PASS_THROUGH: u64 = 2;
 
 /// How the unit translates a function's requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Context {
-    /// Translation is off: requests reach guest RAM at their own addresses.
-    Off,
+enum Context {
     /// The function has no context entry; nothing reaches memory.
     Blocked,
-    /// As if translation were off, in `domain`.
-    PassThrough { domain: u16 },
+    /// Requests reach guest RAM at their own addresses.
+    PassThrough,
     /// Through the second-level tables at `table`, of `levels` levels; with
     /// `device_tlb`, the function may also cache their translations.
     Translated {
-        domain: u16,
         table: u64,
         levels: u32,
         device_tlb: bool,
     },
-}
-
-impl Context {
-    /// The domain whose invalidations reach the function: caching mode
-    /// keeps entries that are not present in domain 0.
-    pub(crate) const fn domain(self) -> Option<u16> {
-        match self {
-            Self::Off => None,
-            Self::Blocked => Some(0),
-            Self::PassThrough { domain } | Self::Translated { domain, .. } => Some(domain),
-        }
-    }
 }
 
 fn read(ram: &GuestMemoryMmap, at: u64) -> Option<u64> {
@@ -53,7 +38,7 @@ fn read(ram: &GuestMemoryMmap, at: u64) -> Option<u64> {
 }
 
 /// The context of Requester ID `sid` in the root table at `root`.
-pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
+fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
     let [bus, devfn] = sid.to_be_bytes();
     let entry = |table: u64, n: u8| {
         let at = table + u64::from(n) * 16;
@@ -65,16 +50,14 @@ pub(crate) fn context(ram: &GuestMemoryMmap, root: u64, sid: u16) -> Context {
     let Some((lo, hi)) = entry(root_entry & ADDR, devfn).filter(|(lo, _)| lo & PRESENT != 0) else {
         return Context::Blocked;
     };
-    let domain = (hi >> 8) as u16;
     let translation = (lo >> 2) & 3;
     match (translation, hi & 7) {
         (UNTRANSLATED | DEVICE_TLB, width @ (1 | 2)) => Context::Translated {
-            domain,
             table: lo & ADDR,
             levels: 2 + width as u32,
             device_tlb: translation == DEVICE_TLB,
         },
-        (PASS_THROUGH, _) => Context::PassThrough { domain },
+        (PASS_THROUGH, _) => Context::PassThrough,
         _ => Context::Blocked,
     }
 }
@@ -91,7 +74,7 @@ pub(crate) struct Tables {
 impl Walker for Tables {
     fn walk(&self, range: &Range<u64>) -> Translations {
         match context(&self.ram, self.root, self.sid) {
-            Context::Off | Context::PassThrough { .. } => Translations::Bypass,
+            Context::PassThrough => Translations::Bypass,
             Context::Blocked => Translations::Mappings(Vec::new()),
             Context::Translated { table, levels, .. } => {
                 Translations::Mappings(mappings(&self.ram, table, levels, range))
@@ -117,12 +100,7 @@ impl Walker for Tables {
 /// Tables may point to one another in a loop, so the walk ends at
 /// `mappings_max` mappings, or once it has read more tables than RAM has
 /// pages to hold.
-pub(crate) fn mappings(
-    ram: &GuestMemoryMmap,
-    table: u64,
-    levels: u32,
-    range: &Range<u64>,
-) -> Vec<Mapping> {
+fn mappings(ram: &GuestMemoryMmap, table: u64, levels: u32, range: &Range<u64>) -> Vec<Mapping> {
     let mut walk = Walk {
         ram,
         range,

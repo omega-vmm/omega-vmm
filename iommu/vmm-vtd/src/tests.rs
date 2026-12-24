@@ -170,24 +170,16 @@ fn changes_take_effect_when_invalidated() {
     let mut vm = Vm::new();
     vm.enable();
     vm.put(PT + 8, DATA | RW);
-    assert_eq!(vm.reads(IOVA + 0x1000), None, "caching mode");
-    vm.invalidate_page(IOVA + 0x1000);
-    assert_eq!(vm.reads(IOVA + 0x1000), Some(0x1234_5678));
+    let mapped = |vm: &Vm| [0, 0x1000].map(|page| vm.reads(IOVA + page).is_some());
+    assert_eq!(mapped(&vm), [true, true]);
 
     vm.put(PT, 0);
-    assert!(vm.reads(IOVA).is_some());
-    vm.invalidate_page(IOVA);
-    assert_eq!(vm.reads(IOVA), None);
-    assert!(
-        vm.reads(IOVA + 0x1000).is_some(),
-        "only the page invalidated"
-    );
-
     vm.put(PT + 8, 0);
-    vm.submit([2 | 2 << 4 | 7 << 16, 0]);
-    assert!(vm.reads(IOVA + 0x1000).is_some(), "another domain");
+    assert_eq!(mapped(&vm), [true, true], "cached");
+    vm.invalidate_page(IOVA);
+    assert_eq!(mapped(&vm), [false, true], "only the page invalidated");
     vm.submit([2 | 2 << 4 | DOMAIN << 16, 0]);
-    assert_eq!(vm.reads(IOVA + 0x1000), None);
+    assert_eq!(mapped(&vm), [false, false]);
 }
 
 #[test]
@@ -195,10 +187,12 @@ fn a_page_selective_invalidation_covers_its_mask() {
     let mut vm = Vm::new();
     vm.enable();
     vm.put(PT + 3 * 8, DATA | RW);
-    vm.invalidate_page(IOVA + 2 * 0x1000);
-    assert_eq!(vm.reads(IOVA + 3 * 0x1000), None);
-    vm.invalidate_page(IOVA | 2);
     assert!(vm.reads(IOVA + 3 * 0x1000).is_some());
+    vm.put(PT + 3 * 8, 0);
+    vm.invalidate_page(IOVA + 2 * 0x1000);
+    assert!(vm.reads(IOVA + 3 * 0x1000).is_some());
+    vm.invalidate_page(IOVA | 2);
+    assert_eq!(vm.reads(IOVA + 3 * 0x1000), None);
 }
 
 #[test]
@@ -232,14 +226,13 @@ fn large_pages() {
 fn contexts_take_effect_when_invalidated() {
     let mut vm = Vm::new();
     vm.enable();
-    vm.set_context(2 << 2 | 1, DOMAIN << 8);
     assert_eq!(vm.reads(DATA), None);
+    vm.set_context(2 << 2 | 1, DOMAIN << 8);
     vm.submit([1 | 3 << 4 | u64::from(SID) << 32, 0]);
     assert_eq!(vm.reads(DATA), Some(0x1234_5678), "pass-through");
 
     vm.set_context(0, 0);
-    vm.submit([1 | 2 << 4 | 9 << 16, 0]);
-    assert!(vm.reads(DATA).is_some(), "another domain");
+    assert!(vm.reads(DATA).is_some());
     vm.submit([1 | 2 << 4 | DOMAIN << 16, 0]);
     assert_eq!(vm.reads(DATA), None, "blocked");
 
@@ -248,17 +241,6 @@ fn contexts_take_effect_when_invalidated() {
     vm.write(CCMD, ICC | 1 << 61);
     assert_eq!(vm.read(CCMD) >> 59 & 3, 1, "done globally");
     assert_eq!(vm.reads(0x4000_0000), Some(0x1234_5678), "3 levels");
-}
-
-#[test]
-fn a_function_mask_reaches_its_device() {
-    let mut vm = Vm::new();
-    vm.enable();
-    vm.set_context(2 << 2 | 1, DOMAIN << 8);
-    vm.submit([1 | 3 << 4 | 0x0107 << 32, 0]);
-    assert_eq!(vm.reads(DATA), None);
-    vm.submit([1 | 3 << 4 | 0x0107 << 32 | 3 << 48, 0]);
-    assert!(vm.reads(DATA).is_some());
 }
 
 #[test]

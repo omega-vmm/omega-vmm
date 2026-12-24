@@ -1,10 +1,11 @@
 //! An Intel VT-d DMA remapping hardware unit: legacy root and context
 //! tables, second-level page tables of 3 or 4 levels, pass-through, and
 //! queued invalidation. A function's requests have it walk the tables for
-//! what its IOTLB lacks, unless it has Caching Mode: the driver then
-//! invalidates every entry it changes, present or not, and each function's
-//! mappings follow its tables as it does. A function whose
-//! context allows Device-TLBs may use Address Translation Services, and
+//! what its IOTLB lacks. A function with a `dma::Mapper` makes none that it
+//! sees, so with Caching Mode the driver invalidates every entry it changes,
+//! present or not, and the unit walks the tables again as it does. Every
+//! invalidation reaches every function, whatever its domain: domains need
+//! not then be kept as the driver last had them. A function whose context allows Device-TLBs may use Address Translation Services, and
 //! Device-TLB invalidations reach its cache. It has no interrupt
 //! remapping, fault recording or scalable mode.
 
@@ -15,7 +16,7 @@ use pcie_link::ats;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use tables::{Context, Tables};
+use tables::Tables;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_pci::dma::Requester;
 use vmm_pci::{Bdf, Irq};
@@ -128,33 +129,6 @@ impl Event {
     }
 }
 
-/// The contexts an invalidation reaches.
-#[derive(Clone, Copy, Debug)]
-enum Contexts {
-    All,
-    Domain(u16),
-    /// The functions whose Requester IDs match `sid` outside `mask`.
-    Functions {
-        sid: u16,
-        mask: u16,
-    },
-}
-
-/// The translations an IOTLB invalidation reaches.
-#[derive(Clone, Debug)]
-enum Translations {
-    All,
-    Domain(u16),
-    Pages { domain: u16, range: Range<u64> },
-}
-
-/// A function the unit translates, and its context when last read.
-#[derive(Debug)]
-struct Function {
-    requester: Arc<Requester>,
-    context: Context,
-}
-
 /// A DMA remapping hardware unit; the registers are `SIZE` bytes.
 #[derive(Debug)]
 pub struct RemappingUnit(Mutex<State>);
@@ -178,7 +152,8 @@ struct State {
     queue_address: u64,
     completion_status: u32,
     completion_event: Event,
-    functions: BTreeMap<u16, Function>,
+    /// The functions it translates, by Requester ID.
+    functions: BTreeMap<u16, Arc<Requester>>,
 }
 
 impl RemappingUnit {
@@ -196,22 +171,18 @@ impl RemappingUnit {
         let functions = std::mem::take(&mut s.functions);
         *s = State::new(s.ram.clone(), s.irq.clone(), s.caching);
         s.functions = functions;
-        s.invalidate_contexts(Contexts::All);
+        s.invalidate_contexts();
     }
 
     /// Makes the functions it translates `now`. A function that comes to a
     /// Requester ID takes that ID's context.
     pub fn sync(&self, now: Vec<(Bdf, Arc<Requester>)>) {
         let mut s = self.0.lock().unwrap();
-        let now: BTreeMap<u16, Arc<Requester>> =
-            now.into_iter().map(|(at, r)| (at.id(), r)).collect();
-        s.functions
-            .retain(|sid, f| now.get(sid).is_some_and(|r| Arc::ptr_eq(r, &f.requester)));
-        for (sid, requester) in now {
-            if !s.functions.contains_key(&sid) {
-                let context = s.context(sid);
-                s.functions.insert(sid, Function { requester, context });
-                s.follow(sid);
+        let now = now.into_iter().map(|(at, r)| (at.id(), r)).collect();
+        let was = std::mem::replace(&mut s.functions, now);
+        for (&sid, r) in &s.functions {
+            if was.get(&sid).is_none_or(|w| !Arc::ptr_eq(w, r)) {
+                s.translate(sid, r);
             }
         }
     }
@@ -364,110 +335,40 @@ impl State {
         }
         self.status = self.status & !(TE | QIE | CFI) | command & (TE | QIE | CFI);
         if (was ^ self.status) & TE != 0 {
-            self.invalidate_contexts(Contexts::All);
+            self.invalidate_contexts();
         }
     }
 
-    /// The context of `sid` as the tables now have it.
-    fn context(&self, sid: u16) -> Context {
+    /// Has `requester`, at `sid`, reach what the tables say.
+    fn translate(&self, sid: u16, requester: &Requester) {
         if self.status & TE == 0 {
-            Context::Off
+            requester.bypass();
         } else if self.status & SRTP == 0 {
-            Context::Blocked
+            requester.set([]);
         } else {
-            tables::context(&self.ram, self.root, sid)
-        }
-    }
-
-    /// Has `sid` reach what its cached context does.
-    fn follow(&self, sid: u16) {
-        let f = &self.functions[&sid];
-        if !self.caching && self.status & (TE | SRTP) == TE | SRTP {
-            return f.requester.follow(Box::new(Tables {
+            requester.follow(Box::new(Tables {
                 ram: self.ram.clone(),
                 root: self.root,
                 sid,
             }));
         }
-        let mut device_tlb = false;
-        match f.context {
-            Context::Off | Context::PassThrough { .. } => f.requester.bypass(),
-            Context::Blocked => f.requester.set([]),
-            Context::Translated {
-                table,
-                levels,
-                device_tlb: d,
-                ..
-            } => {
-                f.requester
-                    .set(tables::mappings(&self.ram, table, levels, &ALL));
-                device_tlb = d;
-            }
-        }
-        f.requester.set_ats(device_tlb);
     }
 
-    /// Reads the contexts `scope` reaches again, and their tables.
-    fn invalidate_contexts(&mut self, scope: Contexts) {
-        let sids: Vec<u16> = self.functions.keys().copied().collect();
-        for sid in sids {
-            let now = self.context(sid);
-            let f = self.functions.get_mut(&sid).expect("listed");
-            let reached = match scope {
-                // The driver need not tell of a context's becoming present,
-                // so the one last read may not be the one in use.
-                _ if !self.caching => true,
-                Contexts::All => true,
-                Contexts::Domain(d) => [f.context, now].iter().any(|c| c.domain() == Some(d)),
-                Contexts::Functions { sid: s, mask } => sid & !mask == s & !mask,
-            };
-            if reached {
-                f.context = now;
-                self.follow(sid);
-            }
+    fn invalidate_contexts(&self) {
+        for (&sid, requester) in &self.functions {
+            self.translate(sid, requester);
         }
     }
 
-    /// Reads the tables again where `scope` reaches.
-    fn invalidate_iotlb(&self, scope: &Translations) {
-        for f in self.functions.values() {
-            if !self.caching {
-                // In whatever domain: as with contexts.
-                f.requester.invalidate(match scope {
-                    Translations::Pages { range, .. } => range,
-                    Translations::All | Translations::Domain(_) => &ALL,
-                });
-                continue;
-            }
-            let Context::Translated {
-                domain,
-                table,
-                levels,
-                ..
-            } = f.context
-            else {
-                continue;
-            };
-            let range = match scope {
-                Translations::All => ALL,
-                Translations::Domain(d) if *d == domain => ALL,
-                Translations::Pages { domain: d, range } if *d == domain => range.clone(),
-                Translations::Domain(_) | Translations::Pages { .. } => continue,
-            };
-            let mappings = tables::mappings(&self.ram, table, levels, &range);
-            f.requester.update(&range, mappings);
-        }
+    fn invalidate_iotlb(&self, range: &Range<u64>) {
+        self.functions.values().for_each(|r| r.invalidate(range));
     }
 
     /// Carries out the context-cache invalidation CCMD asks for.
     fn context_command_done(&mut self) {
         let command = self.context_command;
         let granularity = (command >> 61) & 3;
-        self.invalidate_contexts(match granularity {
-            2 => Contexts::Domain(command as u16),
-            3 => functions(command >> 16),
-            _ => Contexts::All,
-        });
+        self.invalidate_contexts();
         self.context_command = command & !(ICC | 3 << 59) | granularity.max(1) << 59;
     }
 
@@ -475,11 +376,9 @@ impl State {
     fn iotlb_command_done(&mut self) {
         let command = self.iotlb_command;
         let granularity = (command >> 60) & 3;
-        let domain = (command >> 32) as u16;
         self.invalidate_iotlb(&match granularity {
-            2 => Translations::Domain(domain),
-            3 => pages(domain, self.invalidate_address),
-            _ => Translations::All,
+            3 => pages(self.invalidate_address),
+            _ => ALL,
         });
         self.iotlb_command = command & !(IVT | 3 << 57) | granularity.max(1) << 57;
     }
@@ -510,16 +409,12 @@ impl State {
     /// not one.
     fn execute(&mut self, [lo, hi]: [u64; 2]) -> bool {
         let granularity = (lo >> 4) & 3;
-        let domain = (lo >> 16) as u16;
         match (lo & 0xf, granularity) {
             // Context-cache.
-            (1, 1) => self.invalidate_contexts(Contexts::All),
-            (1, 2) => self.invalidate_contexts(Contexts::Domain(domain)),
-            (1, 3) => self.invalidate_contexts(functions(lo >> 32)),
+            (1, 1..=3) => self.invalidate_contexts(),
             // IOTLB.
-            (2, 1) => self.invalidate_iotlb(&Translations::All),
-            (2, 2) => self.invalidate_iotlb(&Translations::Domain(domain)),
-            (2, 3) if hi & 0x3f <= MAMV => self.invalidate_iotlb(&pages(domain, hi)),
+            (2, 1 | 2) => self.invalidate_iotlb(&ALL),
+            (2, 3) if hi & 0x3f <= MAMV => self.invalidate_iotlb(&pages(hi)),
             (3, _) => self.invalidate_device_tlb((lo >> 32) as u16, hi),
             // Interrupt entry cache: there is none.
             (4, _) => {}
@@ -546,7 +441,7 @@ impl State {
 
     /// `bits` is an Invalidate Request's address field, but with S in bit 0.
     fn invalidate_device_tlb(&self, sid: u16, bits: u64) {
-        let Some(f) = self.functions.get(&sid) else {
+        let Some(requester) = self.functions.get(&sid) else {
             return;
         };
         let (addr, size) = match ats::decode_range(bits & !0xfff | (bits & 1) << 11) {
@@ -554,35 +449,23 @@ impl State {
             range => range,
         };
         let function = Bdf::from_id(sid);
-        if let Err(e) = f.requester.invalidate_device_tlb(function, addr, size) {
+        if let Err(e) = requester.invalidate_device_tlb(function, addr, size) {
             warn!("VT-d: Device-TLB invalidation of {function}: {e}");
         }
     }
 }
 
-/// The functions a Source ID and Function Mask, as a context-cache
-/// invalidation gives them in bits 15:0 and 17:16, reach.
-const fn functions(bits: u64) -> Contexts {
-    Contexts::Functions {
-        sid: bits as u16,
-        mask: [0, 0b100, 0b110, 0b111][(bits >> 16) as usize & 3],
-    }
-}
-
-/// The pages a page-selective invalidation of `domain` reaches: `bits`
-/// has the address in 63:12, and the address mask in 5:0. All of them for
-/// a mask past `MAMV`.
-const fn pages(domain: u16, bits: u64) -> Translations {
+/// The pages a page-selective invalidation reaches: `bits` has the address
+/// in 63:12, and the address mask in 5:0. All of them for a mask past
+/// `MAMV`.
+const fn pages(bits: u64) -> Range<u64> {
     let mask = bits & 0x3f;
     if mask > MAMV {
-        return Translations::Domain(domain);
+        return ALL;
     }
     let len = 4096 << mask;
     let start = bits & !(len - 1);
-    Translations::Pages {
-        domain,
-        range: start..start.saturating_add(len),
-    }
+    start..start.saturating_add(len)
 }
 
 #[cfg(test)]

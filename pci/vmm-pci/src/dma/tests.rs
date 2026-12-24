@@ -163,45 +163,31 @@ fn only_ram_reaches_the_device() {
     assert!(mem.read_obj::<u8>(GuestAddress(0x2000)).is_err());
 }
 
+/// The device goes on using what an invalidation finds as it was.
 #[test]
-fn an_update_changes_only_what_differs_in_its_range() {
+fn an_invalidation_tells_a_mapper_only_what_changed() {
     let (mem, rec) = setup();
-    let r = mem.iommu();
-    let rw = Permissions::ReadWrite;
-    r.set([
-        map(0, 0x1000, 0, rw),
-        map(0x1000, 0x2000, 0x1000, rw),
-        map(0x4000, 0x1000, 0x4000, rw),
-    ]);
     rec.take();
-    r.update(
-        &(0x2000..0x5000),
-        [
-            map(0x2000, 0x1000, 0x2000, rw),
-            map(0x4000, 0x1000, 0x4000, rw),
-        ],
-    );
-    assert_eq!(
-        rec.take(),
-        [
-            Op::Unmap {
-                iova: 0x1000,
-                len: 0x2000
-            },
-            Op::Map {
-                iova: 0x2000,
-                len: 0x1000,
-                offset: 0x2000,
-                perm: rw
-            },
-        ],
-        "the mapping that overlaps the range's start is replaced, the same one kept"
-    );
-    assert!(
-        mem.read_obj::<u8>(GuestAddress(0)).is_ok(),
-        "outside the range"
-    );
-    assert!(mem.read_obj::<u8>(GuestAddress(0x1000)).is_err());
+    let tables = Pages(Arc::new(Mutex::new(vec![0, 1, 3])));
+    mem.iommu().follow(Box::new(tables.clone()));
+    let page = |n: u64| n * 0x1000;
+    let (len, perm) = (0x1000, Permissions::ReadWrite);
+    let mapped = |n| Op::Map {
+        iova: page(n),
+        len,
+        offset: 0,
+        perm,
+    };
+    let ram = [0, HIGH].map(|iova| Op::Unmap { iova, len: LOW });
+    assert_eq!(rec.take(), [&ram[..], &[0, 1, 3].map(mapped)].concat());
+
+    *tables.0.lock().unwrap() = vec![2, 3];
+    mem.iommu().invalidate(&(page(1)..page(4)));
+    let unmapped = Op::Unmap { iova: page(1), len };
+    assert_eq!(rec.take(), [unmapped, mapped(2)]);
+    let reads = |n| mem.read_obj::<u8>(GuestAddress(page(n))).is_ok();
+    assert!(reads(0), "outside the range");
+    assert!(!reads(1));
 }
 
 #[test]
@@ -223,8 +209,8 @@ fn every_change_of_the_mappings_ends_a_bypass() {
     assert!(reaches(page.iova));
     r.bypass();
     assert!(reaches(0) && !reaches(page.iova));
-    r.update(&(0..LOW), []);
-    assert!(!reaches(0) && reaches(HIGH));
+    r.follow(Box::new(Pages::default()));
+    assert!(!reaches(0));
 }
 
 /// A change waits for the I/O begun before it, and for no other.

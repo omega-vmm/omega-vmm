@@ -264,8 +264,8 @@ pub trait Mapper: Send + fmt::Debug {
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
 }
 
-/// An IOMMU's tables, for a function whose translations it looks up as the
-/// function needs them.
+/// An IOMMU's tables, in which it looks up a function's translations as the
+/// function needs them, or for a `Mapper`, before.
 pub trait Walker: Send + fmt::Debug {
     /// What the tables map in `range`, to be cached until invalidated.
     fn walk(&self, range: &Range<u64>) -> Translations;
@@ -297,7 +297,6 @@ pub struct Requester {
     state: Mutex<State>,
     /// The mappings are those of `bypass`; changes with `state` locked.
     bypass: AtomicBool,
-    ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
     mappings_max: usize,
     /// Held for a whole change, `state` only while it changes mappings: I/O
@@ -328,7 +327,6 @@ impl Requester {
                 walker: None,
             }),
             bypass: AtomicBool::new(false),
-            ats: AtomicBool::new(false),
             device_tlb: None,
             changing: Mutex::default(),
             readers: Mutex::default(),
@@ -352,15 +350,11 @@ impl Requester {
         self.refused.load(Ordering::Relaxed)
     }
 
-    /// Lets the function, or stops it, asking for each `translation` and
-    /// reaching guest RAM by what it gets.
-    pub fn set_ats(&self, on: bool) {
-        self.ats.store(on, Ordering::Release);
-    }
-
+    /// Whether the function may ask for each `translation`, and reach guest
+    /// RAM by what it gets.
     pub fn ats(&self) -> bool {
         let s = self.state.lock().unwrap();
-        (s.walker.as_ref()).map_or_else(|| self.ats.load(Ordering::Acquire), |w| w.ats())
+        s.walker.as_ref().is_some_and(|w| w.ats())
     }
 
     /// The guest physical page that the page at `iova` maps to, and its
@@ -378,14 +372,13 @@ impl Requester {
         })
     }
 
-    /// Has the function reach what `walker` finds, and forget what it did
-    /// before. For a function without a `Mapper`, which is told of mappings
-    /// before it uses them.
+    /// Has the function reach what `walker` finds, and nothing it did
+    /// before.
     pub fn follow(&self, walker: Box<dyn Walker>) {
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
             s.walker = Some(walker);
-            self.forget(s, &(0..u64::MAX));
+            self.refresh(s, &(0..u64::MAX));
             true
         });
     }
@@ -395,7 +388,7 @@ impl Requester {
         self.change(|s| {
             let translates = !self.bypass.load(Ordering::Acquire);
             if translates {
-                self.forget(s, range);
+                self.refresh(s, range);
             }
             // Even if it forgot nothing: `walk` may have, and does not wait.
             translates
@@ -409,6 +402,16 @@ impl Requester {
         let removed = f(&mut self.state.lock().unwrap());
         if removed {
             self.synchronize(&changing);
+        }
+    }
+
+    /// Forgets what the walker found in `range`, or for a `Mapper`, finds it
+    /// again: its device uses mappings without asking.
+    fn refresh(&self, s: &mut State, range: &Range<u64>) {
+        if s.mapper.is_some() {
+            self.walk(s, range);
+        } else {
+            self.forget(s, range);
         }
     }
 
@@ -435,7 +438,7 @@ impl Requester {
                 self.bypass.store(true, Ordering::Release);
             }
             Translations::Mappings(m) => {
-                if s.mappings.len() + m.len() > self.mappings_max {
+                if s.mapper.is_none() && s.mappings.len() + m.len() > self.mappings_max {
                     self.forget(s, &(0..u64::MAX));
                 }
                 self.replace(s, range, m);
@@ -475,22 +478,18 @@ impl Requester {
         });
     }
 
-    /// Replaces every mapping with `mappings`.
+    /// Replaces every mapping with `mappings`, of which none overlap; those
+    /// past `mappings_max` are left out.
     pub fn set<I: IntoIterator<Item = Mapping>>(&self, mappings: I) {
-        self.update(&(0..u64::MAX), mappings);
-    }
-
-    /// Replaces the mappings that overlap `range` with `mappings`, which
-    /// overlap it and not one another; a mapping in both stays as it is, and
-    /// those past `mappings_max` are left out.
-    pub fn update<I: IntoIterator<Item = Mapping>>(&self, range: &Range<u64>, mappings: I) {
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
             s.walker = None;
-            self.replace(s, range, mappings)
+            self.replace(s, &(0..u64::MAX), mappings)
         });
     }
 
+    /// Replaces the mappings that overlap `range` with `mappings`, which
+    /// overlap it and not one another; a mapping in both stays as it is.
     /// Whether it took any mapping away. Also takes those that overlap
     /// `mappings` outside `range`, as a large page may, so that none ever
     /// overlap.

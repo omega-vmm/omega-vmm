@@ -1,10 +1,11 @@
 use super::*;
 use pci_spec::acs;
 use pcie_link::{Addr, Message, ROOT};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
-use vmm_pci::dma::Mapping;
+use vmm_pci::dma::{Mapping, Translations, Walker};
 use vmm_pci::recording_irq;
 use vmm_pci::routing::{AcsViolation, Bridge, Node};
 
@@ -329,18 +330,35 @@ fn device_tlb_invalidations_wait_for_the_device() {
     assert_eq!(received(&sent, 2), [invalidate.clone(), invalidate]);
 }
 
+/// Tables with one mapping, for a function that may use ATS.
+#[derive(Debug)]
+struct Ats(Mapping);
+
+impl Walker for Ats {
+    fn walk(&self, range: &Range<u64>) -> Translations {
+        let Self(m) = self;
+        let found = m.iova < range.end && range.start < m.iova + m.len;
+        Translations::Mappings(found.then_some(*m).into_iter().collect())
+    }
+
+    fn ats(&self) -> bool {
+        true
+    }
+}
+
 #[test]
 fn translations_come_from_the_functions_mappings() {
     let ram = ram();
     ram.write_obj(DATA, GuestAddress(0x5000)).unwrap();
     let mem = dma::memory(&ram);
     let requester = Arc::clone(mem.iommu());
-    requester.set([Mapping {
+    let mapping = Mapping {
         iova: 0x10_0000,
         len: 0x2000,
         gpa: 0x4000,
         perm: Permissions::Read,
-    }]);
+    };
+    requester.set([mapping]);
     let (irq, _) = recording_irq();
     let mut up = Upstream {
         link: Arc::default(),
@@ -355,7 +373,7 @@ fn translations_come_from_the_functions_mappings() {
     assert_eq!(up.translate(EP, 0x10_1000, true), None, "no ATS");
     assert!(!up.read_translated(EP, 0x5000, &mut b));
 
-    requester.set_ats(true);
+    requester.follow(Box::new(Ats(mapping)));
     let page = Translation {
         addr: 0x5000,
         size: 0x1000,
@@ -535,12 +553,13 @@ fn redirected_requests_reach_peers_through_the_root_complex() {
     p.route(acs::P2P_REQUEST_REDIRECT, true);
     let mut requesters = Vec::new();
     p.a.requesters(A, &mut requesters);
-    requesters[0].1.set([Mapping {
+    let mapping = Mapping {
         iova: 0x10_0000,
         len: 0x1000,
         gpa: B_BAR,
         perm: Permissions::ReadWrite,
-    }]);
+    };
+    requesters[0].1.set([mapping]);
     p.send(&write(0x10_0020, 5, false));
     assert_eq!(
         p.at_b(),
@@ -552,7 +571,7 @@ fn redirected_requests_reach_peers_through_the_root_complex() {
     p.send(&write(B_BAR + 0x30, 6, true));
     let none = p.b_got.recv_timeout(Duration::from_millis(200));
     assert!(none.is_err(), "a translated request without ATS");
-    requesters[0].1.set_ats(true);
+    requesters[0].1.follow(Box::new(Ats(mapping)));
     p.send(&write(B_BAR + 0x30, 6, true));
     assert_eq!(p.at_b(), write(B_BAR + 0x30, 6, false));
 

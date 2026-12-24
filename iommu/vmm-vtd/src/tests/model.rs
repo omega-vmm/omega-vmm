@@ -1,8 +1,7 @@
 //! What each function reaches, against a model, after any sequence of what
-//! a driver and the hierarchy may do: each page its domain's table mapped
-//! when last invalidated, at its address and with its permissions, and
-//! nothing else. Without Caching Mode, a page is as the table had it when
-//! a function first needed it since.
+//! a driver and the hierarchy may do: each page as its domain's table had
+//! it when the function first needed it since an invalidation, or with a
+//! `Mapper`, at the invalidation if the table had it then; and nothing else.
 
 use super::*;
 use proptest::collection::vec;
@@ -268,8 +267,8 @@ impl Checked {
         self.contexts[f] = context;
     }
 
-    /// Has the model read function `f`'s context and its table again, or
-    /// forget the table.
+    /// Has the model read function `f`'s context again, and with Caching
+    /// Mode its table.
     fn follow(&mut self, f: usize) {
         self.reach[f] = match self.contexts[f] {
             _ if !self.translating => Reach::Ram,
@@ -303,11 +302,7 @@ impl Checked {
             Op::Context(f, context) => {
                 self.write_context(f, context);
                 self.submit([1 | 3 << 4 | u64::from(SIDS[f]) << 32, 0]);
-                if self.caching {
-                    self.follow(f);
-                } else {
-                    self.follow_all();
-                }
+                self.follow_all();
             }
             Op::Translate(on) => {
                 self.vm.write32(GCMD, QIE | if on { TE } else { 0 });
@@ -350,11 +345,12 @@ impl Checked {
             let Reach::Table(of, table) = reach else {
                 continue;
             };
-            if !self.caching {
-                replace(table, pages.clone(), &[None; PAGES]);
-            } else if *of == d || matches!(scope, Scope::All) {
-                replace(table, pages.clone(), &self.tables[*of].entries());
-            }
+            let now = if self.caching {
+                self.tables[*of].entries()
+            } else {
+                [None; PAGES]
+            };
+            replace(table, pages.clone(), &now);
         }
     }
 
@@ -389,12 +385,12 @@ impl Checked {
             assert_eq!(reads(IOVA - 0x1000), None, "{f}");
             assert_eq!(reads(IOVA + LARGE), None, "{f}");
             for p in 0..PAGES {
-                if !self.caching && !table[p].is_some_and(|e| e.read) {
+                if !table[p].is_some_and(|e| e.read) {
                     replace(table, p..p + 1, &now);
                 }
                 let read = table[p].filter(|e| e.read).map(|e| e.at);
                 assert_eq!(reads(iova(p)), read, "{f}: page {p}");
-                if !self.caching && !table[p].is_some_and(|e| e.write) {
+                if !table[p].is_some_and(|e| e.write) {
                     replace(table, p..p + 1, &now);
                 }
                 let write = table[p].is_some_and(|e| e.write);
