@@ -28,7 +28,7 @@ use virtio_spec::features::bit;
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
 use vmm_pci::dma::InFlight;
-use vmm_pci::{Count, Counter};
+use vmm_pci::{Count, Counter, Value};
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -263,7 +263,7 @@ impl VirtioDevice for Net {
                     ("tap", self.config.tap.clone()),
                     ("queue", queue.to_string()),
                 ],
-                value: counter.get(),
+                value: Value::Total(counter.get()),
             }));
         }
     }
@@ -492,10 +492,10 @@ impl Handler for Pair {
     fn event(&mut self, token: u64, events: EventSet, poll: &Poll) {
         match token {
             RX => {
-                drop(self.rx.kick.read());
+                self.rx.take_notifications();
                 self.receive(poll);
             }
-            TX => drop(self.tx.kick.read()),
+            TX => self.tx.take_notifications(),
             PAIRS => {
                 drop(self.changed.read());
                 self.tap.used = self.index < self.pairs.load(Ordering::Acquire);

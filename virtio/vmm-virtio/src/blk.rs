@@ -26,6 +26,7 @@ use virtio_spec::features::bit;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_api::config;
 use vmm_pci::dma::InFlight;
+use vmm_pci::{Count, Counter, Durations, Histogram, Value};
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
@@ -46,6 +47,43 @@ pub struct Blk {
     /// Each queue's.
     rings: Vec<Arc<Mutex<Ring>>>,
     queue_max_sizes: Vec<u16>,
+    /// Each queue's, kept as the device resets.
+    counts: Vec<Arc<RequestCounts>>,
+}
+
+/// What a queue's worker counts. On a cache line of its own, as others
+/// write other queues'.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct RequestCounts {
+    /// From when the worker takes a request to when the disk is done; not
+    /// what it waits in the queue before, nor for its interrupt after.
+    reads: Histogram,
+    writes: Histogram,
+    flushes: Histogram,
+    read_bytes: Counter,
+    written_bytes: Counter,
+    /// Requests the disk failed.
+    failed: Counter,
+    /// Requests the device refused, being invalid.
+    refused: Counter,
+}
+
+impl RequestCounts {
+    /// The disk is done with `slot`, having taken `duration`.
+    fn done(&self, slot: &Slot, ok: bool, duration: Duration) {
+        let (durations, bytes) = match slot.op {
+            Op::Read(_) => (&self.reads, Some(&self.read_bytes)),
+            Op::Write(_) => (&self.writes, Some(&self.written_bytes)),
+            Op::Flush => (&self.flushes, None),
+        };
+        durations.record(duration);
+        if !ok {
+            self.failed.add(1);
+        } else if let Some(bytes) = bytes {
+            bytes.add(slot.len as u64);
+        }
+    }
 }
 
 struct Ring(IoUring);
@@ -107,11 +145,12 @@ impl Blk {
             readonly: config.readonly,
             serial,
         };
-        let rings = (0..config.queues.get())
+        let rings: Vec<_> = (0..config.queues.get())
             .map(|_| Ring::new().map(Mutex::new).map(Arc::new))
             .collect::<io::Result<_>>()?;
         Ok(Self {
             disk,
+            counts: rings.iter().map(|_| Arc::default()).collect(),
             rings,
             queue_max_sizes: vec![QUEUE_SIZE; usize::from(config.queues.get())],
             config: config.clone(),
@@ -165,7 +204,8 @@ impl VirtioDevice for Blk {
         } else {
             0
         };
-        for (vq, ring) in queues.into_iter().zip(&self.rings) {
+        let queues = queues.into_iter().zip(&self.rings).zip(&self.counts);
+        for ((vq, ring), counts) in queues {
             let name = format!("blk{}", vq.index);
             let requests = Requests {
                 vq,
@@ -175,6 +215,7 @@ impl VirtioDevice for Blk {
                 slots: Vec::new(),
                 free: Vec::new(),
                 moderation: Moderation::new(),
+                counts: Arc::clone(counts),
             };
             workers.spawn(Thread::Blk, name, requests)?;
         }
@@ -183,6 +224,34 @@ impl VirtioDevice for Blk {
 
     fn device_config(&self) -> Option<config::Device> {
         Some(config::Device::Disk(self.config.clone()))
+    }
+
+    fn counts(&self, out: &mut Vec<Count>) {
+        let mut push = |name, key, label: &str, value| {
+            let disk = self.config.path.display().to_string();
+            out.push(Count {
+                name,
+                labels: vec![("disk", disk), (key, label.to_owned())],
+                value,
+            });
+        };
+        let durations = |get: fn(&RequestCounts) -> &Histogram| {
+            let all: Durations = self.counts.iter().map(|c| get(c).get()).sum();
+            Value::Durations(Box::new(all))
+        };
+        let total = |get: fn(&RequestCounts) -> &Counter| {
+            Value::Total(self.counts.iter().map(|c| get(c).get()).sum())
+        };
+        let name = "virtio_blk_request_duration_seconds";
+        push(name, "op", "read", durations(|c| &c.reads));
+        push(name, "op", "write", durations(|c| &c.writes));
+        push(name, "op", "flush", durations(|c| &c.flushes));
+        let name = "virtio_blk_bytes_total";
+        push(name, "op", "read", total(|c| &c.read_bytes));
+        push(name, "op", "write", total(|c| &c.written_bytes));
+        let name = "virtio_blk_errors_total";
+        push(name, "error", "disk", total(|c| &c.failed));
+        push(name, "error", "request", total(|c| &c.refused));
     }
 }
 
@@ -206,6 +275,7 @@ struct Slot {
     iovecs: IoVecs,
     /// For as long as the ring uses `iovecs`.
     _io: InFlight,
+    started: Instant,
 }
 
 struct Requests {
@@ -217,6 +287,7 @@ struct Requests {
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     moderation: Moderation,
+    counts: Arc<RequestCounts>,
 }
 
 /// When to interrupt the driver. One that keeps many requests going is still
@@ -292,12 +363,15 @@ impl Requests {
             ring,
             slots,
             free,
+            counts,
             ..
         } = self;
+        let mut now = None;
         let ring = &mut ring.lock().unwrap().0;
         let any = vq.serve(BATCH, |vq, chain| {
             started += 1;
-            let Some(slot) = disk.start(vq, &chain)? else {
+            let now = *now.get_or_insert_with(Instant::now);
+            let Some(slot) = disk.start(vq, &chain, now, counts)? else {
                 done += 1;
                 return Ok(());
             };
@@ -338,6 +412,7 @@ impl Requests {
     /// Completes the requests the ring has done; how many.
     fn complete(&mut self) -> usize {
         let mut done = 0;
+        let mut now = None;
         for cqe in self.ring.lock().unwrap().0.completion() {
             let at = cqe.user_data() as usize;
             let Some(slot) = self.slots.get_mut(at).and_then(Option::take) else {
@@ -345,7 +420,10 @@ impl Requests {
             };
             self.free.push(at);
             done += 1;
-            let (status, used) = if usize::try_from(cqe.result()) == Ok(slot.len) {
+            let ok = usize::try_from(cqe.result()) == Ok(slot.len);
+            let now = *now.get_or_insert_with(Instant::now);
+            self.counts.done(&slot, ok, now - slot.started);
+            let (status, used) = if ok {
                 (VIRTIO_BLK_S_OK, slot.used)
             } else {
                 (VIRTIO_BLK_S_IOERR, 1)
@@ -395,13 +473,21 @@ fn finish(
 
 impl Disk {
     /// Completes the request in `chain`, or gives the slot for the ring to.
-    fn start(&self, vq: &mut Virtqueue, chain: &DescriptorChain) -> Result<Option<Slot>, Broken> {
+    fn start(
+        &self,
+        vq: &mut Virtqueue,
+        chain: &DescriptorChain,
+        started: Instant,
+        counts: &RequestCounts,
+    ) -> Result<Option<Slot>, Broken> {
         let Some(last) = chain.writable().last().filter(|d| d.len() > 0) else {
+            counts.refused.add(1);
             vq.add_used(chain.head, 0)?;
             return Ok(None);
         };
         let status = last.addr().unchecked_add(u64::from(last.len()) - 1);
         let done = |vq: &mut Virtqueue, s: u32, used: u32| {
+            counts.refused.add((s != VIRTIO_BLK_S_OK).into());
             finish(vq, chain.head, status, s, used).map(|()| None)
         };
         let mut h = [0; HEADER as usize];
@@ -424,6 +510,7 @@ impl Disk {
                     len: 0,
                     iovecs: IoVecs::default(),
                     _io: vq.mem.begin(),
+                    started,
                 };
                 return Ok(Some(slot));
             }
@@ -472,6 +559,7 @@ impl Disk {
             len: len as usize,
             iovecs,
             _io: io,
+            started,
         }))
     }
 }
@@ -484,7 +572,7 @@ impl Handler for Requests {
 
     fn event(&mut self, token: u64, _events: EventSet, _poll: &Poll) {
         if token == KICK {
-            drop(self.vq.kick.read());
+            self.vq.take_notifications();
         }
     }
 

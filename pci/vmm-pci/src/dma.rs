@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
@@ -171,6 +171,7 @@ pub struct Requester {
     in_flight: Mutex<Epochs>,
     /// No I/O of some epoch is left.
     drained: Condvar,
+    refused: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -194,6 +195,7 @@ impl Requester {
             device_tlb: None,
             in_flight: Mutex::default(),
             drained: Condvar::new(),
+            refused: AtomicU64::new(0),
         };
         r.bypass();
         r
@@ -205,6 +207,12 @@ impl Requester {
     pub fn with_device_tlb(mut self, tlb: Box<dyn DeviceTlb>) -> Self {
         self.device_tlb = Some(tlb);
         self
+    }
+
+    /// How many of the function's accesses through the VMM had no mapping
+    /// that allowed them.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
     }
 
     /// Lets the function, or stops it, asking for each `translation` and
@@ -387,9 +395,12 @@ impl vm_memory::Iommu for Requester {
         length: usize,
         access: Permissions,
     ) -> Result<IotlbIterator<Self::IotlbGuard<'_>>, iommu::Error> {
-        let failed = || iommu::Error::CannotResolve {
-            iova_range: IovaRange { base: iova, length },
-            reason: format!("not mapped for {access:?}"),
+        let failed = || {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            iommu::Error::CannotResolve {
+                iova_range: IovaRange { base: iova, length },
+                reason: format!("not mapped for {access:?}"),
+            }
         };
         // `lookup` takes a range that wraps for an empty one.
         iova.checked_add(length as u64).ok_or_else(failed)?;

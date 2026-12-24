@@ -1,7 +1,8 @@
 use super::bridge::Bridge;
 use super::config_space::{PciId, PortType};
 use super::{
-    Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, routing,
+    Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, Value,
+    routing,
 };
 use crate::dma::Requester;
 use log::info;
@@ -401,7 +402,7 @@ impl PciDevice for Port {
         out.extend(PortError::ALL.iter().map(|&error| Count {
             name: "pcie_port_errors_total",
             labels: vec![("port", self.id.clone()), ("error", error.to_string())],
-            value: self.errors[error as usize],
+            value: Value::Total(self.errors[error as usize]),
         }));
         if let Some(dev) = &self.link {
             dev.counts(out);

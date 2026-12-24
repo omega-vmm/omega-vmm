@@ -1,7 +1,8 @@
 use crate::layout::{ACPI_SHUTDOWN, COM1, ECAM, PCI_CONFIG_IO, VTD};
-use crate::metrics::{Histogram, Text};
+use crate::metrics::Text;
 use std::sync::Arc;
 use std::time::Duration;
+use vmm_pci::{Durations, Histogram};
 
 const NAME: &str = "vmm_vcpu_exit_duration_seconds";
 
@@ -91,8 +92,11 @@ pub(crate) fn write(vcpus: &[Arc<ExitDurations>], out: &mut Text) {
         let (reason, name) = device.names();
         for (access, label) in [(Access::Read, "read"), (Access::Write, "write")] {
             let labels = format!(r#"reason="{reason}",device="{name}",access="{label}""#);
-            let parts = (vcpus.iter()).map(|v| &v.0[device as usize][access as usize]);
-            Histogram::write(parts, NAME, &labels, out);
+            let parts = vcpus.iter().map(|v| &v.0[device as usize][access as usize]);
+            let all: Durations = parts.map(Histogram::get).sum();
+            if !all.is_empty() {
+                out.durations(NAME, &labels, &all);
+            }
         }
     }
 }

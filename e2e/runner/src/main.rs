@@ -197,6 +197,12 @@ fn virtio() -> Result<u8> {
                 "virtio_net_receive_bytes_total{",
                 "virtio_net_transmit_packets_total{",
                 "virtio_net_transmit_bytes_total{",
+                r#"op="read"} "#,
+                r#"op="write"} "#,
+                "virtio_blk_request_duration_seconds_count{",
+                r#"virtio_queue_notifications_total{device="disk "#,
+                r#"virtio_queue_used_total{device="disk "#,
+                r#"virtio_queue_interrupts_total{device="disk "#,
             ],
         )?;
         let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;

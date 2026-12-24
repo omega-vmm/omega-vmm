@@ -3,7 +3,8 @@ use super::port::Port;
 use super::root::RootComplex;
 use super::switch::Switch;
 use super::{
-    Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, recording_irq,
+    Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, Value,
+    recording_irq,
 };
 use pci_spec::{self as spec, aer, pcie};
 use std::ops::Range;
@@ -514,10 +515,13 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
 
 /// The ports that detected `error`, and how often.
 fn detected(rc: &RootComplex, error: &str) -> Vec<(String, u64)> {
-    let counts = rc.counts().into_iter().filter(|c| c.value > 0);
+    let counts = rc.counts().into_iter();
     counts
         .filter(|c| c.labels[1].1 == error)
-        .map(|c| (c.labels[0].1.clone(), c.value))
+        .filter_map(|c| match c.value {
+            Value::Total(n) if n > 0 => Some((c.labels[0].1.clone(), n)),
+            Value::Total(_) | Value::Durations(_) => None,
+        })
         .collect()
 }
 

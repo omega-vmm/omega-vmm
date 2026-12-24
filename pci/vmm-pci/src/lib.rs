@@ -16,7 +16,7 @@ pub mod switch;
 
 pub use aer::{ErrorMessage, Severity};
 pub use bus::Bus;
-pub use count::{Count, Counter};
+pub use count::{Count, Counter, Durations, Histogram, Value};
 pub use pci_irq::{Access, Irq, Msis, recording_irq};
 
 use crate::dma::Requester;

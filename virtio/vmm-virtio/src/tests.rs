@@ -13,7 +13,9 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tap::VNET_HDR_LEN;
-use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_T_IN};
+use virtio_bindings::virtio_blk::{
+    VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
+};
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
     VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
@@ -35,7 +37,7 @@ use vmm_api::config;
 use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::{Mapping, Requester};
-use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, recording_irq};
+use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, Value, recording_irq};
 use vmm_seccomp::Seccomp;
 
 /// A device alone with RAM at `HOST`, which it reaches at `IOVA`.
@@ -258,6 +260,18 @@ fn two_queue_disk_bench() -> Bench {
     disk(false, 2)
 }
 
+/// The totals the device has counted whose names start with `name`.
+fn totals(d: &Driver<Bench>, name: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    PciDevice::counts(&d.dev.dev, &mut out);
+    (out.iter().filter(|c| c.name.starts_with(name)))
+        .filter_map(|c| match c.value {
+            Value::Total(n) => Some(n),
+            Value::Durations(_) => None,
+        })
+        .collect()
+}
+
 /// Throws away the frames a nop sent.
 fn drain_wire(bench: &mut Bench) {
     drop(bench.sent());
@@ -320,11 +334,7 @@ mod net_device {
     #[test]
     fn frames_are_counted() {
         let mut d = Driver::ready(net_bench(), REQUIRED);
-        let counts = |d: &Driver<Bench>| {
-            let mut out = Vec::new();
-            PciDevice::counts(&d.dev.dev, &mut out);
-            out.iter().map(|c| c.value).collect::<Vec<_>>()
-        };
+        let counts = |d: &Driver<Bench>| totals(d, "virtio_net_");
         d.dev.arrive(&[0; 100]);
         assert_eq!(counts(&d), [0, 0, 1, 0, 0, 0], "no buffers");
         let buf = d.buffer(2048, true);
@@ -337,6 +347,10 @@ mod net_device {
         d.kick(TXQ);
         let bytes = u64::from(len) - VNET_HDR_LEN as u64;
         assert_eq!(counts(&d), [1, 100, 1, 1, bytes, 0]);
+        let used = totals(&d, "virtio_queue_used_total");
+        assert_eq!(used, [1, 1], "of each queue");
+        assert_eq!(totals(&d, "virtio_queue_notifications_total"), [1, 1]);
+        assert_eq!(totals(&d, "virtio_queue_interrupts_total"), [1, 1]);
     }
 
     /// The device holds the chains it has not used, which are never more
@@ -457,6 +471,26 @@ mod blk_device {
         disk.write_all(&[7; SECTOR]).unwrap();
         unmapped.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(d.mem(buf.addr, SECTOR), [7; SECTOR]);
+    }
+
+    #[test]
+    fn requests_are_counted() {
+        let mut d = Driver::ready(disk_bench(), REQUIRED);
+        assert_eq!(d.write(0, &[1; 2 * SECTOR]), VIRTIO_BLK_S_OK);
+        assert_eq!(d.read(0, SECTOR).0, VIRTIO_BLK_S_OK);
+        assert_eq!(d.read(u64::MAX, SECTOR).0, VIRTIO_BLK_S_IOERR);
+        let sector = SECTOR as u64;
+        assert_eq!(totals(&d, "virtio_blk_bytes_total"), [sector, 2 * sector]);
+        assert_eq!(totals(&d, "virtio_blk_errors_total"), [0, 1]);
+        let mut counts = Vec::new();
+        PciDevice::counts(&d.dev.dev, &mut counts);
+        let requests: Vec<u64> = (counts.iter())
+            .filter_map(|c| match &c.value {
+                Value::Durations(d) => Some(d.counts.iter().sum()),
+                Value::Total(_) => None,
+            })
+            .collect();
+        assert_eq!(requests, [1, 1, 0], "reads, writes and flushes");
     }
 }
 

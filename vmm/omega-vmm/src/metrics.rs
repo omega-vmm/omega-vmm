@@ -5,14 +5,7 @@ use crate::kvm_stats::KvmStats;
 use crate::vcpu_exits::{self, ExitDurations};
 use std::fmt::{Display, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use vmm_pci::{Count, Counter};
-
-/// A histogram's buckets are up to 2^FIRST ns, or 64 ns, and up to twice
-/// that and so on, to 2^LAST ns, or 1 s; one more is for what is longer.
-const FIRST: u32 = 6;
-const LAST: u32 = 30;
-const BUCKETS: usize = (LAST - FIRST + 2) as usize;
+use vmm_pci::{Count, Counter, Durations, Value};
 
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
@@ -40,12 +33,33 @@ impl Metrics {
         let mut out = Text::default();
         out.metric(REBOOTS, "counter");
         out.sample(REBOOTS, "", self.reboots.get());
-        // A metric's samples go together.
-        devices.sort_by_key(|c| c.name);
+        // A metric's samples go together, each with its own labels: a disk
+        // that two devices share is one.
+        devices.sort_by(|a, b| (a.name, &a.labels).cmp(&(b.name, &b.labels)));
+        devices.dedup_by(|b, a| {
+            let same = a.name == b.name && a.labels == b.labels;
+            if same {
+                a.value.add(&b.value);
+            }
+            same
+        });
         for metric in devices.chunk_by(|a, b| a.name == b.name) {
-            out.metric(metric[0].name, "counter");
-            for count in metric {
-                out.sample(count.name, &labels(&count.labels), count.value);
+            let kind = match metric[0].value {
+                Value::Total(_) => "counter",
+                Value::Durations(_) => "histogram",
+            };
+            out.metric(metric[0].name, kind);
+            for Count {
+                name,
+                labels,
+                value,
+            } in metric
+            {
+                let labels = text(labels);
+                match value {
+                    Value::Total(n) => out.sample(name, &labels, n),
+                    Value::Durations(d) => out.durations(name, &labels, d),
+                }
             }
         }
         if let Some(running) = &*self.running.lock().unwrap() {
@@ -56,54 +70,12 @@ impl Metrics {
     }
 }
 
-fn labels(labels: &[(&str, String)]) -> String {
+fn text(labels: &[(&str, String)]) -> String {
     let label = |(key, value): &(&str, String)| {
         let value = value.replace('\\', r"\\").replace('"', "\\\"");
         format!("{key}=\"{}\"", value.replace('\n', r"\n"))
     };
     labels.iter().map(label).collect::<Vec<_>>().join(",")
-}
-
-/// Durations. One thread at a time may record, as with a `Counter`.
-#[derive(Debug, Default)]
-pub(crate) struct Histogram {
-    buckets: [Counter; BUCKETS],
-    sum_ns: Counter,
-}
-
-impl Histogram {
-    pub(crate) fn record(&self, duration: Duration) {
-        let ns = duration.as_nanos() as u64;
-        let power = ns.next_power_of_two().trailing_zeros();
-        let bucket = power.clamp(FIRST, LAST + 1) - FIRST;
-        self.buckets[bucket as usize].add(1);
-        self.sum_ns.add(ns);
-    }
-
-    /// Writes `parts` as one histogram, `name`, unless all are empty.
-    pub(crate) fn write<'a>(
-        parts: impl Iterator<Item = &'a Self>,
-        name: &str,
-        labels: &str,
-        out: &mut Text,
-    ) {
-        let mut counts = [0; BUCKETS];
-        let mut sum_ns = 0;
-        for part in parts {
-            for (count, bucket) in counts.iter_mut().zip(&part.buckets) {
-                *count += bucket.get();
-            }
-            sum_ns += part.sum_ns.get();
-        }
-        if counts.iter().any(|&n| n > 0) {
-            let bounds = (FIRST..=LAST).map(|power| seconds(1 << power));
-            out.histogram(name, labels, bounds, &counts, seconds(sum_ns));
-        }
-    }
-}
-
-const fn seconds(ns: u64) -> f64 {
-    Duration::from_nanos(ns).as_secs_f64()
 }
 
 /// Prometheus's text format, version 0.0.4.
@@ -148,6 +120,11 @@ impl Text {
         self.sample(&format!("{name}_count"), labels, total);
     }
 
+    pub(crate) fn durations(&mut self, name: &str, labels: &str, d: &Durations) {
+        let bounds = Durations::bounds().map(|b| b.as_secs_f64());
+        self.histogram(name, labels, bounds, &d.counts, d.sum.as_secs_f64());
+    }
+
     fn line(&mut self, line: std::fmt::Arguments<'_>) {
         writeln!(self.0, "{line}").expect("a String takes any text");
     }
@@ -163,24 +140,26 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn a_histogram() {
-        let h = Histogram::default();
+    fn durations() {
         let mut out = Text::default();
-        Histogram::write([&h].into_iter(), "d", "", &mut out);
-        assert_eq!(out.lines(), [""; 0]);
-        for ns in [0, 64, 65, 1 << 30, (1 << 30) + 1, u64::MAX >> 1] {
-            h.record(Duration::from_nanos(ns));
-        }
-        Histogram::write([&h].into_iter(), "d", "a=\"b\"", &mut out);
+        let mut d = Durations::default();
+        d.counts[0] = 2;
+        d.counts[1] = 1;
+        d.sum = Duration::from_nanos(200);
+        out.durations("d", "a=\"b\"", &d);
         let lines = out.lines();
-        assert_eq!(lines.len(), BUCKETS + 2);
         assert_eq!(lines[0], r#"d_bucket{a="b",le="0.000000064"} 2"#);
         assert_eq!(lines[1], r#"d_bucket{a="b",le="0.000000128"} 3"#);
-        assert_eq!(lines[BUCKETS - 2], r#"d_bucket{a="b",le="1.073741824"} 4"#);
-        assert_eq!(lines[BUCKETS - 1], r#"d_bucket{a="b",le="+Inf"} 6"#);
-        assert_eq!(lines[BUCKETS + 1], r#"d_count{a="b"} 6"#);
+        let end = [
+            r#"d_bucket{a="b",le="1.073741824"} 3"#,
+            r#"d_bucket{a="b",le="+Inf"} 3"#,
+            r#"d_sum{a="b"} 0.0000002"#,
+            r#"d_count{a="b"} 3"#,
+        ];
+        assert_eq!(lines[lines.len() - 4..], end);
     }
 
     #[test]
@@ -188,11 +167,16 @@ mod tests {
         let count = |name, port: &str| Count {
             name,
             labels: vec![("port", port.to_owned())],
-            value: 1,
+            value: Value::Total(1),
         };
         let metrics = Metrics::default();
         metrics.reboots.add(2);
-        let devices = vec![count("b", "x"), count("a", "\"\\\n"), count("b", "y")];
+        let devices = vec![
+            count("b", "y"),
+            count("a", "\"\\\n"),
+            count("b", "x"),
+            count("b", "y"),
+        ];
         let expected = r#"
 # TYPE vmm_guest_reboots_total counter
 vmm_guest_reboots_total 2
@@ -200,7 +184,7 @@ vmm_guest_reboots_total 2
 a{port="\"\\\n"} 1
 # TYPE b counter
 b{port="x"} 1
-b{port="y"} 1
+b{port="y"} 2
 "#;
         assert_eq!(metrics.text(devices), expected.trim_start());
     }

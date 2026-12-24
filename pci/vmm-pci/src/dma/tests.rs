@@ -121,6 +121,7 @@ fn mappings_replace_the_identity() {
         mem.read_obj::<u64>(GuestAddress(0x4000_0ffc)).is_err(),
         "runs past the mapping"
     );
+    assert_eq!(r.refused(), 3);
 
     r.unmap(0x4000_0000);
     assert_eq!(

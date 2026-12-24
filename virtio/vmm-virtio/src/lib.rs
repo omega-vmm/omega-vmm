@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_DRIVER_OK, VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET,
 };
+use virtio_bindings::virtio_ids::{VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU};
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::{Queue, QueueT};
 use virtio_spec::features::bit;
@@ -45,7 +46,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
-use vmm_pci::{Access, Bdf, ConfigRequest, Count, Doorbell, Irq, PciDevice};
+use vmm_pci::{Access, Bdf, ConfigRequest, Count, Counter, Doorbell, Irq, PciDevice, Value};
 use vmm_seccomp::Seccomp;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -113,6 +114,23 @@ struct Signals {
     needs_reset: AtomicU8,
     config_vector: AtomicU16,
     queue_vectors: Box<[AtomicU16]>,
+    /// How often the device needed a reset, kept as it resets.
+    resets_needed: Counter,
+    queue_counts: Box<[QueueCounts]>,
+}
+
+/// What a virtqueue's worker counts, kept as the device resets. On a cache
+/// line of its own, as others write other queues'.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub(crate) struct QueueCounts {
+    /// Notifications from the driver, each an exit from the guest.
+    pub(crate) notifications: Counter,
+    /// Chains given back to the driver.
+    pub(crate) used: Counter,
+    pub(crate) interrupts: Counter,
+    /// Interrupts that the driver had asked not to have.
+    pub(crate) suppressed: Counter,
 }
 
 impl Interrupt {
@@ -121,10 +139,15 @@ impl Interrupt {
         self.send(self.0.queue_vectors[q].load(Ordering::Acquire));
     }
 
+    pub(crate) fn counts(&self, q: usize) -> &QueueCounts {
+        &self.0.queue_counts[q]
+    }
+
     /// Sets `DEVICE_NEEDS_RESET` and says the configuration changed.
     pub(crate) fn needs_reset(&self) {
         let bit = VIRTIO_CONFIG_S_NEEDS_RESET as u8;
         if self.0.needs_reset.swap(bit, Ordering::AcqRel) == 0 {
+            self.0.resets_needed.add(1);
             self.0.isr.fetch_or(ISR_CONFIG as u8, Ordering::AcqRel);
             self.send(self.0.config_vector.load(Ordering::Acquire));
         }
@@ -242,6 +265,8 @@ impl VirtioPci {
             needs_reset: AtomicU8::new(0),
             config_vector: AtomicU16::new(NO_VECTOR),
             queue_vectors: (0..n).map(|_| AtomicU16::new(NO_VECTOR)).collect(),
+            resets_needed: Counter::default(),
+            queue_counts: (0..n).map(|_| QueueCounts::default()).collect(),
         }));
         let kicks = (0..n)
             .map(|_| EventFd::new(EFD_NONBLOCK).map(Arc::new))
@@ -268,12 +293,16 @@ impl VirtioPci {
         self.workers.settle();
     }
 
-    /// For the log. `Debug` would have a device's files read their paths,
+    /// For the log and metrics. `Debug` would have a device's files read their paths,
     /// which the seccomp filter of a vCPU does not allow.
     fn name(&self) -> String {
         let config = self.dev.device_config();
         config.map_or_else(
-            || format!("virtio device type {}", self.dev.device_type()),
+            || match self.dev.device_type() {
+                VIRTIO_ID_CONSOLE => "virtio-console".to_owned(),
+                VIRTIO_ID_IOMMU => "virtio-iommu".to_owned(),
+                id => format!("virtio device type {id}"),
+            },
             |c| c.to_string(),
         )
     }
@@ -568,6 +597,25 @@ impl PciDevice for VirtioPci {
     }
 
     fn counts(&self, out: &mut Vec<Count>) {
+        let device = ("device", self.name());
+        out.push(Count {
+            name: "virtio_device_needs_reset_total",
+            labels: vec![device.clone()],
+            value: Value::Total(self.irq.0.resets_needed.get()),
+        });
+        for (n, c) in self.irq.0.queue_counts.iter().enumerate() {
+            let counts = [
+                ("virtio_queue_notifications_total", &c.notifications),
+                ("virtio_queue_used_total", &c.used),
+                ("virtio_queue_interrupts_total", &c.interrupts),
+                ("virtio_queue_interrupts_suppressed_total", &c.suppressed),
+            ];
+            out.extend(counts.map(|(name, counter)| Count {
+                name,
+                labels: vec![device.clone(), ("virtqueue", n.to_string())],
+                value: Value::Total(counter.get()),
+            }));
+        }
         self.dev.counts(out);
     }
 

@@ -1,7 +1,7 @@
 use super::config_space::ConfigSpace;
 use super::port::Port;
 use super::routing::Routing;
-use super::{Access, Bdf, Bus, ConfigRequest, Count, Doorbell, HOST_BRIDGE, PciDevice};
+use super::{Access, Bdf, Bus, ConfigRequest, Count, Doorbell, HOST_BRIDGE, PciDevice, Value};
 use crate::dma::Requester;
 use anyhow::{Context, Result, ensure};
 use std::ops::{Range, RangeInclusive};
@@ -218,6 +218,11 @@ impl RootComplex {
     pub fn counts(&self) -> Vec<Count> {
         let mut out = Vec::new();
         self.roots.iter().for_each(|r| r.bus.counts(&mut out));
+        out.extend(self.translated().iter().map(|(at, requester)| Count {
+            name: "iommu_dma_refused_total",
+            labels: vec![("function", format!("0000:{at}"))],
+            value: Value::Total(requester.refused()),
+        }));
         out
     }
 

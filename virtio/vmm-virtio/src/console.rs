@@ -161,7 +161,7 @@ impl Handler for Port {
     fn event(&mut self, token: u64, _events: EventSet, poll: &Poll) {
         match token {
             RX => {
-                drop(self.rx.kick.read());
+                self.rx.take_notifications();
                 self.receive(poll);
             }
             TX => self.transmit(),

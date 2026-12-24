@@ -134,7 +134,7 @@ impl Handler for Requests {
     }
 
     fn event(&mut self, _token: u64, _events: EventSet, _poll: &Poll) {
-        drop(self.vq.kick.read());
+        self.vq.take_notifications();
     }
 
     /// The driver waits for each answer without sleeping.

@@ -1,4 +1,4 @@
-use super::{Interrupt, readable};
+use super::{Interrupt, QueueCounts, readable};
 use libc::c_int;
 use log::warn;
 use std::io;
@@ -207,7 +207,8 @@ impl Virtqueue {
         chains: impl IntoIterator<Item = (u16, u32)>,
     ) -> Result<(), Broken> {
         let ring = GuestAddress(self.queue.used_ring());
-        let mut index = self.queue.next_used();
+        let first = self.queue.next_used();
+        let mut index = first;
         for (head, len) in chains {
             let at = USED_RING + USED_ELEMENT * u64::from(index % self.queue.size());
             let element = u64::from(head) | u64::from(len) << 32;
@@ -217,6 +218,8 @@ impl Virtqueue {
             index = index.wrapping_add(1);
         }
         self.queue.set_next_used(index);
+        let used = index.wrapping_sub(first);
+        self.counts().used.add(used.into());
         self.mem
             .store(
                 index.to_le(),
@@ -260,6 +263,18 @@ impl Virtqueue {
         !available
     }
 
+    fn counts(&self) -> &QueueCounts {
+        self.irq.counts(self.index)
+    }
+
+    /// Has `kick` wait for the driver's next notification.
+    pub(crate) fn take_notifications(&self) {
+        // An error is that there were none.
+        self.counts()
+            .notifications
+            .add(self.kick.read().unwrap_or(0));
+    }
+
     /// Whether the driver has notified since the queue was last drained.
     pub(crate) fn kicked(&self) -> bool {
         !self.broken && readable(&*self.kick)
@@ -289,6 +304,9 @@ impl Virtqueue {
         };
         if wanted {
             self.irq.queue(self.index);
+            self.counts().interrupts.add(1);
+        } else {
+            self.counts().suppressed.add(1);
         }
         Ok(())
     }
@@ -319,7 +337,7 @@ impl Virtqueue {
         &mut self,
         mut work: impl FnMut(&mut Self, DescriptorChain) -> Result<(), Broken>,
     ) {
-        drop(self.kick.read());
+        self.take_notifications();
         self.guard(|vq| {
             loop {
                 vq.notifications(false)?;

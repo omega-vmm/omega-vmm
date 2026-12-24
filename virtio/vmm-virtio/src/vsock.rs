@@ -752,10 +752,10 @@ impl Handler for Queues {
     fn event(&mut self, token: u64, events: EventSet, poll: &Poll) {
         match token {
             RX => {
-                drop(self.rx.kick.read());
+                self.rx.take_notifications();
                 self.receive(poll);
             }
-            TX => drop(self.tx.kick.read()),
+            TX => self.tx.take_notifications(),
             LISTENER => self.host.accept(poll),
             _ => {
                 let command = self
