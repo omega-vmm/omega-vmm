@@ -30,9 +30,11 @@ pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
         }
     });
     let mut results: Vec<Vec<Measured>> = vec![Vec::new(); vmms.len()];
-    for _ in 0..runs {
-        for (vmm, results) in vmms.iter().zip(&mut results) {
-            results.extend(guest(vmm)?);
+    for run in 0..runs {
+        // Each goes first in turn, in case that matters.
+        for n in 0..vmms.len() {
+            let n = (n + run) % vmms.len();
+            results[n].extend(guest(&vmms[n])?);
         }
     }
     let mut names: Vec<&str> = Vec::new();
