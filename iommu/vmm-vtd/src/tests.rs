@@ -363,3 +363,14 @@ fn a_device_tlb_context_lets_the_function_use_ats() {
     vm.submit([1 | 1 << 4, 0]);
     assert!(!requester.ats());
 }
+
+#[test]
+fn reset_turns_translation_off() {
+    let vm = Vm::new();
+    vm.enable();
+    assert_eq!(vm.reads(IOVA), Some(0x1234_5678));
+    assert_eq!(vm.reads(DATA), None);
+    vm.unit.reset();
+    assert_eq!((vm.read(RTADDR), vm.read(IQA), vm.read(GCMD)), (0, 0, 0));
+    assert_eq!(vm.reads(DATA), Some(0x1234_5678), "untranslated");
+}

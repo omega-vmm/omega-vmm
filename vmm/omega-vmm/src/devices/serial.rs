@@ -6,6 +6,13 @@ use vm_superio::serial::SerialEvents;
 use vm_superio::{Serial, Trigger};
 use vmm_sys_util::eventfd::EventFd;
 
+const IER: u8 = 1;
+const LCR: u8 = 3;
+const LCR_8N1: u8 = 0x03;
+const MCR: u8 = 4;
+const MCR_OUT2: u8 = 0x08;
+const SCR: u8 = 7;
+
 /// A 16550A UART, its interrupt an irqfd.
 pub(crate) struct SerialDevice(Serial<EventFdTrigger, InputEvents, Box<dyn Write + Send>>);
 
@@ -17,6 +24,15 @@ impl SerialDevice {
             events,
             out,
         )))
+    }
+
+    /// Sets the registers back, as at power on; input waits for the guest.
+    pub(crate) fn reset(&mut self) {
+        const REGISTERS: [(u8, u8); 4] = [(LCR, LCR_8N1), (IER, 0), (MCR, MCR_OUT2), (SCR, 0)];
+        for (register, value) in REGISTERS {
+            // Only sending a byte can fail.
+            drop(self.0.write(register, value));
+        }
     }
 }
 

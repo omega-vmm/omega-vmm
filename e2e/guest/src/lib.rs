@@ -10,6 +10,7 @@ pub mod nvidia;
 pub mod nvme;
 pub mod pci;
 pub mod power_button;
+pub mod reboot;
 pub mod sys;
 pub mod topology;
 pub mod virtio_blk;

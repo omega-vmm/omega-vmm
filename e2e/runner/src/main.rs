@@ -42,6 +42,9 @@ enum Test {
     Virtio,
     /// `omega-remote shutdown`, which presses the power button.
     Power,
+    /// 4 vCPUs whose guest reboots, having marked its disk, which it finds
+    /// marked: behind each IOMMU.
+    Reboot,
     /// SIGTERM to a running VMM, which must exit and leave no socket behind.
     Stop,
     /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
@@ -56,6 +59,7 @@ fn main() -> ExitCode {
         Test::Topology => topology(),
         Test::Virtio => virtio(),
         Test::Power => power(),
+        Test::Reboot => reboot(),
         Test::Stop => stop(),
         Test::Ubuntu => ubuntu(),
     };
@@ -219,6 +223,29 @@ fn power() -> Result<u8> {
         run_ok(Command::new(remote).args(["--api-socket", &api, "shutdown"]))?;
     }
     vm.wait()
+}
+
+fn reboot() -> Result<u8> {
+    let run = run("reboot")?;
+    for iommu in ["virtio", "intel"] {
+        let disk = run.tmp.join(format!("{iommu}.img"));
+        File::create(&disk)?.set_len(1 << 20)?;
+        let mut vmm = run.vmm("e2e-guest reboot");
+        vmm.args([
+            "--cpus",
+            "4",
+            "--iommu",
+            iommu,
+            "--root-port",
+            "id=rp0,iommu=on",
+        ])
+        .arg(format!("--disk=path={},bus=rp0", disk.display()));
+        let status = run.start_as(Some(iommu), vmm)?.wait()?;
+        if status != 0 {
+            return Ok(status);
+        }
+    }
+    Ok(0)
 }
 
 fn stop() -> Result<u8> {

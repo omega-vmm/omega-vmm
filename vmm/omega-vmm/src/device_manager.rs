@@ -239,6 +239,20 @@ impl DeviceManager {
         Ok(())
     }
 
+    /// Resets every device in place, and numbers the buses again.
+    pub(crate) fn reset(&self) -> anyhow::Result<()> {
+        let mut root = self.root.lock().unwrap();
+        root.reset();
+        // The devices' doorbells and DMA end before the IOMMU lets go.
+        self.sync(&root);
+        if let Some(unit) = self.remapping_unit() {
+            unit.reset();
+        }
+        root.number_buses()?;
+        self.sync(&root);
+        Ok(())
+    }
+
     /// A configuration write can change what the bridges forward.
     fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
         let mut root = self.root.lock().unwrap();

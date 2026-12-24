@@ -182,24 +182,16 @@ impl RemappingUnit {
     /// With translation off; its tables are in `ram`, and its events go to
     /// `irq`.
     pub fn new(ram: GuestMemoryMmap, irq: Irq) -> Self {
-        Self(Mutex::new(State {
-            ram,
-            irq,
-            status: 0,
-            root_table: 0,
-            root: 0,
-            context_command: 0,
-            invalidate_address: 0,
-            iotlb_command: 0,
-            fault_status: 0,
-            fault_event: Event::default(),
-            queue_head: 0,
-            queue_tail: 0,
-            queue_address: 0,
-            completion_status: 0,
-            completion_event: Event::default(),
-            functions: BTreeMap::new(),
-        }))
+        Self(Mutex::new(State::new(ram, irq)))
+    }
+
+    /// As at power on: translation off, of the same functions.
+    pub fn reset(&self) {
+        let mut s = self.0.lock().unwrap();
+        let functions = std::mem::take(&mut s.functions);
+        *s = State::new(s.ram.clone(), s.irq.clone());
+        s.functions = functions;
+        s.invalidate_contexts(Contexts::All);
     }
 
     /// Makes the functions it translates `now`. A function that comes to a
@@ -248,6 +240,27 @@ impl RemappingUnit {
 }
 
 impl State {
+    fn new(ram: GuestMemoryMmap, irq: Irq) -> Self {
+        Self {
+            ram,
+            irq,
+            status: 0,
+            root_table: 0,
+            root: 0,
+            context_command: 0,
+            invalidate_address: 0,
+            iotlb_command: 0,
+            fault_status: 0,
+            fault_event: Event::default(),
+            queue_head: 0,
+            queue_tail: 0,
+            queue_address: 0,
+            completion_status: 0,
+            completion_event: Event::default(),
+            functions: BTreeMap::new(),
+        }
+    }
+
     /// The 8 bytes of registers at `at`.
     fn register(&self, at: u64) -> u64 {
         let pair = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);

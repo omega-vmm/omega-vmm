@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use omega_vmm::OnReset;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vmm_api::config::{
@@ -28,8 +29,7 @@ use vmm_seccomp::Seccomp;
 ///   omega-remote --api-socket vmm.sock plug rp1 --pcie-link addr=tcp:host:5000
 ///
 /// In a terminal, Ctrl-A x quits, as SIGTERM and SIGINT do anywhere: the guest
-/// loses power. omega-vmm then exits 0, as when the guest powers off, and 1
-/// when it resets.
+/// loses power. omega-vmm then exits 0, as when the guest powers off.
 #[derive(Parser, Debug)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -87,6 +87,10 @@ struct Args {
     /// Serve the REST API here, for omega-remote.
     #[arg(long, value_name = "PATH")]
     api_socket: Option<PathBuf>,
+    /// Exit with status 1 when the guest resets, instead of booting it again
+    /// with the devices it then has.
+    #[arg(long)]
+    no_reboot: bool,
     /// Hold each thread to the system calls it needs once the guest runs,
     /// or only log others to the kernel's log.
     #[arg(long, value_name = "on|log|off", default_value = "on")]
@@ -134,6 +138,12 @@ fn run() -> Result<u8> {
         console: args.console.clone(),
     };
     let api_socket = args.api_socket.clone();
+    let on_reset = if args.no_reboot {
+        OnReset::Exit
+    } else {
+        OnReset::Reboot
+    };
     let seccomp = args.seccomp;
-    omega_vmm::run(&args.vm()?, &consoles, api_socket.as_deref(), seccomp)
+    let vm = args.vm()?;
+    omega_vmm::run(&vm, &consoles, api_socket.as_deref(), on_reset, seccomp)
 }

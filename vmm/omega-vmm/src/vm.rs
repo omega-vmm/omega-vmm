@@ -9,15 +9,18 @@ use kvm_bindings::{
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::Duration;
 use vm_device::bus::{MmioAddress, PioAddress};
 use vm_device::device_manager::{IoManager, MmioManager, PioManager};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_pci::{IoEvents, Irq, dma};
 use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::eventfd::EventFd;
+use vmm_sys_util::signal::{Killable, SIGRTMIN};
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
 
@@ -32,7 +35,11 @@ pub(crate) enum Exit {
 
 #[derive(Debug)]
 pub(crate) struct Vm {
-    fd: Arc<VmFd>,
+    kvm: Kvm,
+    /// Replaced when the guest resets.
+    fd: Arc<RwLock<VmFd>>,
+    /// Those registered, each with its GSI.
+    irqfds: Vec<(EventFd, u32)>,
     /// What KVM can offer a vCPU.
     cpuid: CpuId,
     pub mem: GuestMemoryMmap,
@@ -57,32 +64,28 @@ impl Vm {
             "the VM's memory does not fit below its devices', at {} GiB",
             mmio64.start >> 30
         );
-        let vm = kvm.create_vm()?;
-        vm.set_tss_address(TSS_ADDRESS)?;
-        vm.create_irq_chip()?;
-        vm.create_pit2(kvm_pit_config {
-            flags: KVM_PIT_SPEAKER_DUMMY,
-            ..Default::default()
-        })?;
-
         let mem = dma::ram(&ram)?;
-        for (slot, r) in mem.iter().enumerate() {
-            let region = kvm_userspace_memory_region {
-                slot: slot as u32,
-                flags: 0,
-                guest_phys_addr: r.start_addr().0,
-                memory_size: r.len(),
-                userspace_addr: r.as_ptr() as u64,
-            };
-            // SAFETY: the mapping lives in `mem`, which outlives the VM.
-            unsafe { vm.set_user_memory_region(region)? };
-        }
+        let fd = create(&kvm, &mem)?;
         Ok(Self {
-            fd: Arc::new(vm),
+            kvm,
+            fd: Arc::new(RwLock::new(fd)),
+            irqfds: Vec::new(),
             cpuid,
             mem,
             mmio64,
         })
+    }
+
+    /// Resets all but the RAM: what KVM keeps for a VM is more than it lets
+    /// be set back, so the RAM goes to a new one. The guest's doorbells must
+    /// be unregistered, as resetting its devices does.
+    pub(crate) fn reset(&self) -> Result<()> {
+        let fd = create(&self.kvm, &self.mem)?;
+        for (irqfd, gsi) in &self.irqfds {
+            fd.register_irqfd(irqfd, *gsi)?;
+        }
+        *self.fd.write().unwrap() = fd;
+        Ok(())
     }
 
     pub(crate) fn irq(&self) -> Irq {
@@ -94,7 +97,8 @@ impl Vm {
                 data,
                 ..Default::default()
             };
-            if let Err(e) = vm.signal_msi(msi) {
+            let result = vm.read().unwrap().signal_msi(msi);
+            if let Err(e) = result {
                 warn!("MSI {addr:#x} {data:#x}: {e}");
             }
         })
@@ -106,11 +110,13 @@ impl Vm {
         let vm = Arc::clone(&self.fd);
         IoEvents::new(move |d, on| {
             let addr = IoEventAddress::Mmio(d.addr);
+            let vm = vm.read().unwrap();
             let result = if on {
                 vm.register_ioevent(&d.fd, &addr, NoDatamatch)
             } else {
                 vm.unregister_ioevent(&d.fd, &addr, NoDatamatch)
             };
+            drop(vm);
             if let Err(e) = result {
                 warn!("doorbell at {:#x}: {e}", d.addr);
             }
@@ -118,11 +124,14 @@ impl Vm {
     }
 
     /// Signals GSI `gsi` whenever `fd` is written.
-    pub(crate) fn register_irqfd(&self, fd: &EventFd, gsi: u32) -> Result<()> {
-        Ok(self.fd.register_irqfd(fd, gsi)?)
+    pub(crate) fn register_irqfd(&mut self, irqfd: &EventFd, gsi: u32) -> Result<()> {
+        self.fd.read().unwrap().register_irqfd(irqfd, gsi)?;
+        self.irqfds.push((irqfd.try_clone()?, gsi));
+        Ok(())
     }
 
-    /// Runs the vCPUs until one fails or a device sends on `exit`. Each
+    /// Runs the vCPUs until one fails or a device sends on `exit`, and stops
+    /// them. Each
     /// one's KVM ID is its APIC ID; vCPU 0, the boot CPU, starts at
     /// `entry`.
     pub(crate) fn run(
@@ -130,13 +139,13 @@ impl Vm {
         topology: &Topology,
         entry: u64,
         io: &Arc<IoManager>,
-        exit: (Sender<Result<Exit>>, Receiver<Result<Exit>>),
+        (tx, rx): &(Sender<Result<Exit>>, Receiver<Result<Exit>>),
         seccomp: Seccomp,
     ) -> Result<Exit> {
-        let (tx, rx) = exit;
         let mut vcpus = Vec::new();
+        let fd = self.fd.read().unwrap();
         for n in 0..topology.count() {
-            let vcpu = self.fd.create_vcpu(topology.apic_id(n).into())?;
+            let vcpu = fd.create_vcpu(topology.apic_id(n).into())?;
             let mut cpuid = self.cpuid.clone();
             topology.set_cpuid(&mut cpuid, n)?;
             vcpu.set_cpuid2(&cpuid)?;
@@ -145,20 +154,68 @@ impl Vm {
             }
             vcpus.push(vcpu);
         }
-        seccomp.confine_process()?;
+        drop(fd);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
         for (n, vcpu) in vcpus.into_iter().enumerate() {
-            let (tx, io) = (tx.clone(), Arc::clone(io));
-            thread::Builder::new()
-                .name(format!("vcpu{n}"))
-                .spawn(move || drop(tx.send(run_vcpu(vcpu, &io, seccomp))))?;
+            let (tx, io, stop) = (tx.clone(), Arc::clone(io), Arc::clone(&stop));
+            let run = move || {
+                if let Some(exit) = run_vcpu(vcpu, &io, &stop, seccomp).transpose() {
+                    drop(tx.send(exit));
+                }
+            };
+            threads.push(thread::Builder::new().name(format!("vcpu{n}")).spawn(run)?);
         }
-        rx.recv()?
+        let mut exit = rx.recv()?;
+        stop.store(true, Ordering::Relaxed);
+        for thread in &threads {
+            // A signal is lost on a vCPU that is about to enter the guest.
+            while !thread.is_finished() {
+                thread.kill(SIGRTMIN())?;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Others may have reset too, but a failure or the user goes first.
+        while matches!(exit, Ok(Exit::Reset))
+            && let Ok(other) = rx.try_recv()
+        {
+            exit = other;
+        }
+        exit
     }
 }
 
-fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager, seccomp: Seccomp) -> Result<Exit> {
+fn create(kvm: &Kvm, mem: &GuestMemoryMmap) -> Result<VmFd> {
+    let vm = kvm.create_vm()?;
+    vm.set_tss_address(TSS_ADDRESS)?;
+    vm.create_irq_chip()?;
+    vm.create_pit2(kvm_pit_config {
+        flags: KVM_PIT_SPEAKER_DUMMY,
+        ..Default::default()
+    })?;
+    for (slot, r) in mem.iter().enumerate() {
+        let region = kvm_userspace_memory_region {
+            slot: slot as u32,
+            flags: 0,
+            guest_phys_addr: r.start_addr().0,
+            memory_size: r.len(),
+            userspace_addr: r.as_ptr() as u64,
+        };
+        // SAFETY: the mapping lives in the `Vm`'s `mem`, which outlives this.
+        unsafe { vm.set_user_memory_region(region)? };
+    }
+    Ok(vm)
+}
+
+/// Runs `vcpu` until it stops the VM; None if told to `stop`.
+fn run_vcpu(
+    mut vcpu: VcpuFd,
+    io: &IoManager,
+    stop: &AtomicBool,
+    seccomp: Seccomp,
+) -> Result<Option<Exit>> {
     seccomp.confine(Thread::Vcpu)?;
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         match vcpu.run() {
             Ok(VcpuExit::IoIn(port, data)) => {
                 if io.pio_read(PioAddress(port), data).is_err() {
@@ -180,10 +237,11 @@ fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager, seccomp: Seccomp) -> Result<Exit> 
                     debug!("unhandled write {addr:#x} {data:x?}");
                 }
             }
-            Ok(VcpuExit::Shutdown) => return Ok(Exit::Reset),
+            Ok(VcpuExit::Shutdown) => return Ok(Some(Exit::Reset)),
             Ok(exit) => bail!("unhandled vCPU exit {exit:?}"),
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
             Err(e) => return Err(e).context("KVM_RUN"),
         }
     }
+    Ok(None)
 }

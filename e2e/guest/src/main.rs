@@ -5,7 +5,9 @@
 
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
-use e2e_guest::{check, nvidia, nvme, power_button, topology, virtio_blk, virtio_net, vsock};
+use e2e_guest::{
+    check, nvidia, nvme, power_button, reboot, topology, virtio_blk, virtio_net, vsock,
+};
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -53,6 +55,8 @@ enum Test {
         #[arg(long)]
         distance: u8,
     },
+    /// Marks /dev/vda and reboots, or checks that it is marked.
+    Reboot,
     /// Step `power`, then the power button's key.
     PowerButton,
     /// The VMM's virtio-blk, virtio-net and virtio-vsock, then step
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Topology { shape, distance } => topology::run(&shape, distance),
+        Test::Reboot => reboot::run(),
         Test::PowerButton => power_button::run(),
         Test::Virtio { disk } => virtio(&disk),
     };

@@ -33,7 +33,21 @@ use seccompiler::{
 use std::collections::BTreeMap;
 use std::io;
 
+const KVM_CREATE_VM: u32 = 0xae01;
+const KVM_CHECK_EXTENSION: u32 = 0xae03;
+const KVM_GET_VCPU_MMAP_SIZE: u32 = 0xae04;
+const KVM_CREATE_VCPU: u32 = 0xae41;
+const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
+const KVM_SET_TSS_ADDR: u32 = 0xae47;
+const KVM_CREATE_IRQCHIP: u32 = 0xae60;
+const KVM_IRQFD: u32 = 0x4020_ae76;
+const KVM_CREATE_PIT2: u32 = 0x4040_ae77;
 const KVM_RUN: u32 = 0xae80;
+const KVM_SET_REGS: u32 = 0x4090_ae82;
+const KVM_GET_SREGS: u32 = 0x8138_ae83;
+const KVM_SET_SREGS: u32 = 0x4138_ae84;
+const KVM_SET_FPU: u32 = 0x41a0_ae8d;
+const KVM_SET_CPUID2: u32 = 0x4008_ae90;
 const KVM_IOEVENTFD: u32 = 0x4040_ae79;
 const KVM_SIGNAL_MSI: u32 = 0x4020_aea5;
 const VFIO_DEVICE_GET_INFO: u32 = 0x3b6b;
@@ -191,9 +205,23 @@ const VCPU: &[Rule] = &[
     Any(SYS_unlink),
 ];
 
-/// Hot-plug, the REST API and the terminal; and the names of hosts
-/// that links are to.
+/// Hot-plug, the REST API and the terminal; the names of hosts that links
+/// are to; and the VM and vCPUs of each boot.
 const VMM: &[Rule] = &[
+    ioctl(KVM_CREATE_VM),
+    ioctl(KVM_CHECK_EXTENSION),
+    ioctl(KVM_GET_VCPU_MMAP_SIZE),
+    ioctl(KVM_CREATE_VCPU),
+    ioctl(KVM_SET_USER_MEMORY_REGION),
+    ioctl(KVM_SET_TSS_ADDR),
+    ioctl(KVM_CREATE_IRQCHIP),
+    ioctl(KVM_IRQFD),
+    ioctl(KVM_CREATE_PIT2),
+    ioctl(KVM_SET_REGS),
+    ioctl(KVM_GET_SREGS),
+    ioctl(KVM_SET_SREGS),
+    ioctl(KVM_SET_FPU),
+    ioctl(KVM_SET_CPUID2),
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
     ioctl(TCSETS as u32),

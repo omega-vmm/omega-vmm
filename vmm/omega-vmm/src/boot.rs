@@ -1,7 +1,9 @@
 //! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+).
 
+use crate::devices::acpi::RESET_VALUE;
 use crate::layout::{
-    BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4, ZERO_PAGE,
+    ACPI_SHUTDOWN, BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4,
+    RESET_VECTOR, ZERO_PAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
 use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment};
@@ -83,6 +85,7 @@ pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
         mem,
     )?;
 
+    mem.write_slice(&reset_code(), GuestAddress(RESET_VECTOR))?;
     write_page_tables(mem)?;
     mem.write_slice(&gdt().map(u64::to_le_bytes).concat(), GuestAddress(GDT))?;
     Ok(loaded.kernel_load.raw_value() + STARTUP_64)
@@ -98,6 +101,23 @@ fn initramfs(paths: &[PathBuf]) -> Result<Vec<u8>> {
         data.extend(file);
     }
     Ok(data)
+}
+
+/// Writes ACPI's reset register. Linux without EFI reboots through the BIOS
+/// on hardware-reduced ACPI, and never uses the register itself.
+const fn reset_code() -> [u8; 9] {
+    let [lo, hi] = (ACPI_SHUTDOWN.start + 2).to_le_bytes();
+    [
+        0xba,
+        lo,
+        hi, // mov dx, port
+        0xb0,
+        RESET_VALUE, // mov al, RESET_VALUE
+        0xee,        // out dx, al
+        0xf4,        // hlt
+        0xeb,
+        0xfd, // jmp to the hlt
+    ]
 }
 
 /// Identity-maps the first 4 GiB with 2 MiB pages.

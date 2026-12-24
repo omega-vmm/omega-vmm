@@ -22,7 +22,8 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
 - **Passthrough**: host PCI functions bound to vfio-pci, through VFIO and
   iommufd; devices served over vfio-user.
 - **Control**: a REST API on a Unix socket, and `omega-remote` to use it.
-  `omega-remote shutdown` presses the power button.
+  `omega-remote shutdown` presses the power button. A guest that resets
+  boots again, unless `--no-reboot`.
   A VM is JSON that `--config` takes and `omega-remote info` prints.
 - **Isolation**: a seccomp filter for each thread, by its work.
 

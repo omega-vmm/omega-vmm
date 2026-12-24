@@ -12,7 +12,9 @@ pub(crate) const PD: u64 = 0xb000;
 pub(crate) const CMDLINE: u64 = 0x20000;
 pub(crate) const CMDLINE_MAX: usize = 4096;
 pub(crate) const EBDA: u64 = 0x9fc00;
-pub(crate) const ACPI: Range<u64> = 0xe0000..0x0010_0000;
+pub(crate) const ACPI: Range<u64> = 0xe0000..RESET_VECTOR;
+/// Where a guest jumps in real mode, at ffff:0000, for a BIOS to reboot it.
+pub(crate) const RESET_VECTOR: u64 = 0xffff0;
 pub(crate) const HIMEM: u64 = 0x0010_0000;
 
 pub(crate) const MMIO32: Range<u64> = 0xc000_0000..0xe000_0000;

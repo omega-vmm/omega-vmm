@@ -43,12 +43,23 @@ pub struct Consoles {
     pub console: ConsoleOutput,
 }
 
+/// What a reset of the guest does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnReset {
+    /// Boots it again, from the kernel and initramfs as they then are.
+    Reboot,
+    /// Stops the VM.
+    Exit,
+}
+
 /// Boots `config` and runs it until the guest or the user stops it; returns
-/// the exit status for omega-vmm: 1 if the guest reset, else 0.
+/// the exit status for omega-vmm: 1 if the guest reset and `on_reset` is to
+/// exit, else 0.
 pub fn run(
     config: &Vm,
     consoles: &Consoles,
     api_socket: Option<&Path>,
+    on_reset: OnReset,
     seccomp: Seccomp,
 ) -> Result<u8> {
     ensure!(
@@ -57,12 +68,14 @@ pub fn run(
     );
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
+    signals::interrupt_vcpus()?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
-    let vm = vm::Vm::new(config.memory.0)?;
+    let mut vm = vm::Vm::new(config.memory.0)?;
     let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp);
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
+    let mut uart = None;
 
     if let Some((out, tty)) = output(&consoles.serial)? {
         let irqfd = EventFd::new(EFD_NONBLOCK)?;
@@ -70,6 +83,7 @@ pub fn run(
         let serial = Arc::new(Mutex::new(SerialDevice::new(irqfd, out)?));
         let pio_device: Arc<dyn DevicePio + Send + Sync> =
             Arc::<Mutex<SerialDevice>>::clone(&serial);
+        uart = Some(Arc::clone(&serial));
         io.register_pio_resources(pio_device, &[pio(&COM1)])?;
         if tty {
             input = Some(Box::new(SerialInput(serial)));
@@ -105,36 +119,57 @@ pub fn run(
         io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
     }
 
-    let platform = acpi::Platform {
-        topology,
-        numa: &nodes,
-        host_bridges: device_manager.host_bridges(),
-        mmio64: vm.mmio64.clone(),
-        iommu: device_manager.iommu(),
+    let io = Arc::new(io);
+    let boot = || {
+        let platform = acpi::Platform {
+            topology,
+            numa: &nodes,
+            host_bridges: device_manager.host_bridges(),
+            mmio64: vm.mmio64.clone(),
+            iommu: device_manager.iommu(),
+        };
+        let rsdp = acpi::write(&vm.mem, platform)?;
+        let entry = boot::load(&vm.mem, config, rsdp)?;
+        vm.run(&topology, entry, &io, &exit, seccomp)
     };
-    let rsdp = acpi::write(&vm.mem, platform)?;
-    let entry = boot::load(&vm.mem, config, rsdp)?;
     let stdin = input
         .map(|input| Stdin::start(input, exit.0.clone()))
         .transpose()?;
-    let exit = vm.run(&topology, entry, &Arc::new(io), exit, seccomp);
+    let reboot = || {
+        info!("the guest reset");
+        device_manager.reset()?;
+        if let Some(uart) = &uart {
+            uart.lock().unwrap().reset();
+        }
+        vm.reset()?;
+        boot()
+    };
+    seccomp.confine_process()?;
+    let mut stopped = boot();
+    while on_reset == OnReset::Reboot && matches!(stopped, Ok(vm::Exit::Reset)) {
+        stopped = reboot();
+    }
     drop(stdin);
     device_manager.remove_devices();
     if let Some(path) = api_socket {
         drop(std::fs::remove_file(path));
     }
-    match exit? {
+    Ok(exit_status(stopped?))
+}
+
+fn exit_status(exit: vm::Exit) -> u8 {
+    match exit {
         vm::Exit::Shutdown => {
             info!("the guest powered off");
-            Ok(0)
+            0
         }
         vm::Exit::Stopped => {
             info!("stopped");
-            Ok(0)
+            0
         }
         vm::Exit::Reset => {
-            warn!("the guest reset; omega-vmm does not reboot");
-            Ok(1)
+            warn!("the guest reset");
+            1
         }
     }
 }

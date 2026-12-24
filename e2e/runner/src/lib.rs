@@ -148,7 +148,13 @@ impl Run {
             .arg("--initramfs")
             .arg(image.join("initrd"))
             .args(["--cmdline", UBUNTU_CMDLINE, "--cpus", "2", "--memory", "2G"])
-            .args(["--root-port", "id=rp1", "--root-port", "id=rp2"])
+            .args([
+                "--no-reboot",
+                "--root-port",
+                "id=rp1",
+                "--root-port",
+                "id=rp2",
+            ])
             .arg("--disk")
             .arg(format!("path={},bus=rp1", disk.display()))
             .arg("--disk")
@@ -156,22 +162,29 @@ impl Run {
         Ok(vmm)
     }
 
-    /// Boots the guest image, running `command`, with `args` for vmm.
+    /// Boots the guest image, running `command`, with `args` for vmm, which
+    /// exits if the guest resets.
     pub fn boot(&self, command: &str, args: &[&str]) -> Result<Vm> {
         self.boot_as(None, command, args)
     }
 
     /// `boot`, its console that of `start`.
     pub fn boot_as(&self, console: Option<&str>, command: &str, args: &[&str]) -> Result<Vm> {
+        let mut vmm = self.vmm(command);
+        vmm.arg("--no-reboot").args(args);
+        self.start_as(console, vmm)
+    }
+
+    /// omega-vmm booting the guest image, running `command` at each boot.
+    pub fn vmm(&self, command: &str) -> Command {
         let mut vmm = Command::new(&self.image.vmm);
         vmm.arg("--kernel").arg(&self.image.kernel);
         for initramfs in &self.image.initramfs {
             vmm.arg("--initramfs").arg(initramfs);
         }
         vmm.arg("--cmdline")
-            .arg(format!("{CMDLINE} run=\"{command}\""))
-            .args(args);
-        self.start_as(console, vmm)
+            .arg(format!("{CMDLINE} run=\"{command}\""));
+        vmm
     }
 
     /// Starts `vmm`, its console echoed and kept in console.log.

@@ -68,6 +68,12 @@ impl RootComplex {
         Ok(n as u8)
     }
 
+    /// Resets every device; the buses are to be numbered again.
+    pub fn reset(&mut self) {
+        self.cf8 = 0;
+        self.roots.iter_mut().for_each(|r| r.bus.reset());
+    }
+
     /// Numbers every bus, as firmware does before the OS boots.
     pub fn number_buses(&mut self) -> Result<()> {
         let mut next = 0;
@@ -231,5 +237,9 @@ impl PciDevice for HostBridge {
 
     fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
         false
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
     }
 }

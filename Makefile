@@ -22,10 +22,11 @@ fetch-ubuntu:
 guest: fetch ## The guest image build/guest.cpio, with the e2e tests
 	tools/mkinitramfs.sh build/guest.cpio
 
-e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, shutdown, and SIGTERM
+e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, shutdown, reboot and SIGTERM
 	target/release/e2e topology
 	target/release/e2e virtio
 	target/release/e2e power
+	target/release/e2e reboot
 	target/release/e2e stop
 
 ubuntu: vmm fetch-ubuntu ## Boot Ubuntu's cloud image from virtio-blk and give its console (examples/ubuntu.sh)
