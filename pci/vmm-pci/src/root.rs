@@ -1,13 +1,11 @@
 use super::config_space::ConfigSpace;
-use super::port::Port;
+use super::port::{Port, Status};
 use super::routing::Routing;
 use super::{Access, Bdf, Bus, ConfigRequest, Count, Doorbell, HOST_BRIDGE, PciDevice, Value};
 use crate::dma::Requester;
-use anyhow::{Context, Result, ensure};
+use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
-use vmm_api::config;
-use vmm_api::config::Status;
 
 /// The host bridges, one for each NUMA node with a root port, each with
 /// its root bus; the configuration mechanisms that reach every bus; and
@@ -21,6 +19,26 @@ pub struct RootComplex {
     cf8: u32,
     ecam: Range<u64>,
 }
+
+/// Why the hierarchy cannot be as asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyError {
+    /// A root bus has 32 devices already.
+    RootBusFull { node: u8 },
+    /// The hierarchy needs more than 256 buses.
+    NoBusNumbers,
+}
+
+impl fmt::Display for HierarchyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootBusFull { node } => write!(f, "node {node}'s root bus is full"),
+            Self::NoBusNumbers => f.write_str("out of bus numbers"),
+        }
+    }
+}
+
+impl std::error::Error for HierarchyError {}
 
 #[derive(Debug)]
 struct RootBus {
@@ -49,7 +67,7 @@ impl RootComplex {
     /// Puts `dev` in the next device number on NUMA node `node`'s root bus,
     /// adding a host bridge for the node if it has none; returns the device
     /// number.
-    pub fn add(&mut self, node: u8, dev: Box<dyn PciDevice>) -> Result<u8> {
+    pub fn add(&mut self, node: u8, dev: Box<dyn PciDevice>) -> Result<u8, HierarchyError> {
         let i = self.roots.binary_search_by_key(&node, |r| r.node);
         let i = i.unwrap_or_else(|i| {
             let bus = Bus(Vec::new());
@@ -63,7 +81,9 @@ impl RootComplex {
         });
         let root = &mut self.roots[i];
         let n = root.bus.0.len();
-        ensure!(n < 32, "node {node}'s root bus is full");
+        if n == 32 {
+            return Err(HierarchyError::RootBusFull { node });
+        }
         root.bus.0.push(dev);
         Ok(n as u8)
     }
@@ -75,10 +95,10 @@ impl RootComplex {
     }
 
     /// Numbers every bus, as firmware does before the OS boots.
-    pub fn number_buses(&mut self) -> Result<()> {
+    pub fn number_buses(&mut self) -> Result<(), HierarchyError> {
         let mut next = 0;
         for root in &mut self.roots {
-            let number = u8::try_from(next).ok().context("out of bus numbers")?;
+            let number = u8::try_from(next).map_err(|_| HierarchyError::NoBusNumbers)?;
             root.number = Some(number);
             next = root.bus.number_buses(number, number.into()) + 1;
         }
@@ -165,13 +185,6 @@ impl RootComplex {
 
     fn devices(&self) -> impl Iterator<Item = &dyn PciDevice> {
         self.roots.iter().flat_map(|r| r.bus.0.iter().map(|d| &**d))
-    }
-
-    /// The root buses' devices, but for those the VMM adds itself.
-    pub fn config(&self) -> Vec<config::Device> {
-        self.devices()
-            .filter_map(PciDevice::device_config)
-            .collect()
     }
 
     pub fn doorbells(&self) -> Vec<Doorbell> {

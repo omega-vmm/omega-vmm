@@ -53,6 +53,10 @@ impl Console {
 }
 
 impl VirtioDevice for Console {
+    fn name(&self) -> String {
+        "virtio-console".to_owned()
+    }
+
     fn device_type(&self) -> u32 {
         VIRTIO_ID_CONSOLE
     }

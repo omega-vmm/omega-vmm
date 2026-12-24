@@ -890,6 +890,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "pci-spec",
  "pcie-link",
  "serde",
  "serde_json",
@@ -899,14 +900,12 @@ dependencies = [
 name = "vmm-pci"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "libc",
  "log",
  "pci-irq",
  "pci-spec",
  "pcie-link",
  "vm-memory",
- "vmm-api",
  "vmm-sys-util",
 ]
 
@@ -914,12 +913,10 @@ dependencies = [
 name = "vmm-pcie-link"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "log",
  "pci-spec",
  "pcie-link",
  "vm-memory",
- "vmm-api",
  "vmm-pci",
 ]
 
@@ -946,7 +943,6 @@ dependencies = [
 name = "vmm-vfio"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "log",
  "pci-irq",
  "pci-spec",
@@ -954,7 +950,6 @@ dependencies = [
  "vfio-function",
  "vfio_user",
  "vm-memory",
- "vmm-api",
  "vmm-pci",
  "vmm-sys-util",
 ]
@@ -978,7 +973,6 @@ dependencies = [
  "virtio-queue",
  "virtio-spec",
  "vm-memory",
- "vmm-api",
  "vmm-pci",
  "vmm-seccomp",
  "vmm-sys-util",

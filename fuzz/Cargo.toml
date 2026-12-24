@@ -17,7 +17,6 @@ pci-spec = { path = "../pci/pci-spec" }
 pcie-link = { path = "../pci/pcie-link" }
 virtio-spec = { path = "../virtio/virtio-spec" }
 vm-memory = "0.18.0"
-vmm-api = { path = "../vmm/vmm-api" }
 vmm-pci = { path = "../pci/vmm-pci" }
 vmm-seccomp = { path = "../vmm/vmm-seccomp" }
 vmm-virtio = { path = "../virtio/vmm-virtio" }

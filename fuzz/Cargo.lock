@@ -53,12 +53,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -195,12 +189,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "itoa"
-version = "1.0.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
 name = "jobserver"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -233,12 +221,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "memchr"
-version = "2.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
 name = "omega-vmm-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -248,7 +230,6 @@ dependencies = [
  "pcie-link",
  "virtio-spec",
  "vm-memory",
- "vmm-api",
  "vmm-pci",
  "vmm-seccomp",
  "vmm-virtio",
@@ -350,19 +331,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "serde_json"
-version = "1.0.157"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
-dependencies = [
- "itoa",
- "memchr",
- "serde",
- "serde_core",
- "zmij",
 ]
 
 [[package]]
@@ -477,28 +445,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "vmm-api"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "pcie-link",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "vmm-pci"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "libc",
  "log",
  "pci-irq",
  "pci-spec",
  "pcie-link",
  "vm-memory",
- "vmm-api",
  "vmm-sys-util",
 ]
 
@@ -537,7 +492,6 @@ dependencies = [
  "virtio-queue",
  "virtio-spec",
  "vm-memory",
- "vmm-api",
  "vmm-pci",
  "vmm-seccomp",
  "vmm-sys-util",
@@ -604,9 +558,3 @@ checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
 ]
-
-[[package]]
-name = "zmij"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

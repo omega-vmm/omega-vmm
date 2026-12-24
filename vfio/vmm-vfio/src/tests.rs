@@ -123,7 +123,7 @@ impl Mapper for FakeDma {
 
 fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
     let ram = vmm_pci::dma::ram(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    VfioDevice::new(vfio_user(), pf, vfs, irq, &ram)
+    VfioDevice::new("test".into(), pf, vfs, irq, &ram)
 }
 
 const fn function(n: u8) -> ConfigRequest {
@@ -135,13 +135,6 @@ const fn function(n: u8) -> ConfigRequest {
 
 const PF: ConfigRequest = function(0);
 const VF1: ConfigRequest = function(2);
-
-fn vfio_user() -> config::Device {
-    config::Device::VfioUser(config::VfioUser {
-        socket: "pf.sock".into(),
-        vfs: Vec::new(),
-    })
-}
 
 /// A DW, or None for an Unsupported Request.
 fn read(d: &mut VfioDevice, to: ConfigRequest, off: u16) -> Option<u32> {

@@ -1,8 +1,7 @@
-use super::port::Port;
+use super::port::{Port, Status};
 use super::{Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, PciDevice};
 use crate::dma::Requester;
 use std::sync::Arc;
-use vmm_api::config::Status;
 
 /// The devices on one bus, device n at index n.
 #[derive(Debug)]

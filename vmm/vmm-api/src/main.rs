@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -52,7 +53,12 @@ enum Command {
     },
     /// Have PORT detect ERROR, which it reports by Advanced Error
     /// Reporting as the guest has it configured.
-    InjectError { port: String, error: PortError },
+    InjectError {
+        port: String,
+        #[arg(value_parser = PossibleValuesParser::new(PortError::ALL.map(PortError::name))
+            .try_map(|name| name.parse::<PortError>()))]
+        error: PortError,
+    },
 }
 
 fn main() -> ExitCode {
@@ -124,7 +130,7 @@ fn run() -> Result<()> {
             }
         }
         Command::InjectError { port, error } => {
-            let error = serde_json::to_value(error)?;
+            let error = error.name().into();
             request(
                 socket,
                 "POST",

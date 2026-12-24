@@ -6,10 +6,10 @@ use super::{
 };
 use crate::dma::Requester;
 use log::info;
+use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use vmm_api::config::{self, PortError, State, Status};
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
 /// switch it finds there.
@@ -27,11 +27,33 @@ pub struct Port {
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
     iommu: bool,
-    /// A root port's NUMA node.
-    numa: u8,
     acs: u16,
-    /// How often it detected each error, by `PortError`; kept as it resets.
-    errors: [u64; PortError::ALL.len()],
+    /// How often it detected each error, by `Error`; kept as it resets.
+    errors: [u64; Error::ALL.len()],
+}
+
+/// A port as it is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub id: String,
+    /// None until its bus is numbered.
+    pub address: Option<Bdf>,
+    pub slot: u16,
+    /// The buses below, once numbered.
+    pub buses: Option<RangeInclusive<u8>>,
+    pub state: State,
+}
+
+/// The state of a port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Empty,
+    /// Powered, link up.
+    On,
+    /// Occupied, powered off.
+    Off,
+    /// Attention button pressed; the guest has yet to power the slot off.
+    Ejecting,
 }
 
 /// What a slot waits for the guest to power it off for.
@@ -59,9 +81,8 @@ impl Port {
             pending: Pending::Nothing,
             asserted: false,
             iommu: false,
-            numa: 0,
             acs: cap,
-            errors: [0; PortError::ALL.len()],
+            errors: [0; Error::ALL.len()],
         }
     }
 
@@ -69,13 +90,6 @@ impl Port {
         let mut port = Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq);
         port.iommu = iommu;
         port
-    }
-
-    /// A root port on NUMA node `numa`'s host bridge.
-    #[must_use]
-    pub const fn on_node(mut self, numa: u8) -> Self {
-        self.numa = numa;
-        self
     }
 
     fn powered(&self) -> bool {
@@ -180,15 +194,15 @@ impl Port {
             info!("{}: surprise removal", self.id);
             self.remove();
             self.sync_link();
-            self.count(PortError::SurpriseDownError);
-            self.bridge.detect(PortError::SurpriseDownError);
+            self.count(Error::SurpriseDownError);
+            self.bridge.detect(Error::SurpriseDownError);
             self.update_irq();
         }
     }
 
     /// As if the port detected `error`; false if it cannot. The Root
     /// Complex's `route_errors` delivers the message it sends.
-    pub fn detect(&mut self, error: PortError) -> bool {
+    pub fn detect(&mut self, error: Error) -> bool {
         info!("{}: {error}", self.id);
         let detected = self.bridge.detect(error);
         if detected {
@@ -197,14 +211,14 @@ impl Port {
         detected
     }
 
-    const fn count(&mut self, error: PortError) {
+    const fn count(&mut self, error: Error) {
         self.errors[error as usize] += 1;
     }
 
     /// The Root Complex's `route_errors` delivers the message it sends.
     pub fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
         info!("{}: ACS Violation", self.id);
-        self.count(PortError::AcsViolation);
+        self.count(Error::AcsViolation);
         self.bridge.acs_violation(header, completed);
     }
 
@@ -259,11 +273,6 @@ impl Port {
         self.asserted = hot_plug;
     }
 
-    /// What is in the slot.
-    pub fn device(&self) -> Option<config::Device> {
-        self.link.as_ref()?.device_config()
-    }
-
     pub fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.link {
             None => State::Empty,
@@ -273,11 +282,10 @@ impl Port {
         };
         Status {
             id: self.id.clone(),
-            address: at.map(|a| format!("0000:{a}")),
+            address: at,
             slot: (self.bridge.reg(pcie::SLOTCAP) >> 19) as u16,
-            buses: self.bridge.buses().map(|b| [*b.start(), *b.end()]),
+            buses: self.bridge.buses(),
             state,
-            device: self.device(),
         }
     }
 }
@@ -346,16 +354,6 @@ impl PciDevice for Port {
         self.link.as_mut()?.port(id)
     }
 
-    /// Only a root port is a device of its own; a switch gives its ports'.
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::RootPort(config::RootPort {
-            id: self.id.clone(),
-            iommu: self.iommu,
-            numa: self.numa,
-            device: self.device().map(Box::new),
-        }))
-    }
-
     fn doorbells(&self, out: &mut Vec<Doorbell>) {
         if let Some(dev) = self.below() {
             let from = out.len();
@@ -399,7 +397,7 @@ impl PciDevice for Port {
 
     /// Errors not seen yet too: a rate needs the 0 before the first.
     fn counts(&self, out: &mut Vec<Count>) {
-        out.extend(PortError::ALL.iter().map(|&error| Count {
+        out.extend(Error::ALL.iter().map(|&error| Count {
             name: "pcie_port_errors_total",
             labels: vec![("port", self.id.clone()), ("error", error.to_string())],
             value: Value::Total(self.errors[error as usize]),

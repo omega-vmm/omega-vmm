@@ -16,12 +16,11 @@ use virtio_spec::transport::common::{
     QUEUE_ENABLE, QUEUE_SELECT, QUEUE_SIZE,
 };
 use vm_memory::{Bytes, GuestAddress};
-use vmm_api::config;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::{self, ram};
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 use vmm_seccomp::Seccomp;
-use vmm_virtio::{Blk, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
+use vmm_virtio::{Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
 
 const RAM: u64 = 0x2_0000;
 const BAR: u64 = 0x4000_0000;
@@ -96,14 +95,14 @@ static LISTENER: LazyLock<UnixListener> = LazyLock::new(|| {
 fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
     match kind {
         Device::Blk => {
-            let disk = config::Disk {
+            let disk = BlkConfig {
                 path: FILES.join("disk"),
                 readonly: false,
                 direct: false,
-                queues: None,
-                serial: None,
+                queues: 1,
+                serial: String::new(),
             };
-            Box::new(Blk::new(&disk, 1).unwrap())
+            Box::new(Blk::new(disk).unwrap())
         }
         Device::Console => Box::new(Console::new(Box::new(io::sink()), false).unwrap().0),
         Device::Iommu => Box::new(Iommu::new(Arc::clone(endpoints))),
@@ -115,20 +114,12 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
             for &len in frames {
                 drop(wire.send(&vec![0; len.into()]));
             }
-            let net = config::Net {
-                tap: "fuzz".into(),
-                mac: None,
-                queues: 1.try_into().unwrap(),
-            };
-            Box::new(Net::with(&net, vec![OwnedFd::from(tap).into()], false))
+            let taps = vec![OwnedFd::from(tap).into()];
+            Box::new(Net::with("fuzz", [2, 0, 0, 0, 0, 1], taps, false))
         }
         Device::Vsock => {
             LazyLock::force(&LISTENER);
-            let vsock = config::Vsock {
-                cid: 3,
-                socket: FILES.join("vsock"),
-            };
-            Box::new(Vsock::new(&vsock).unwrap())
+            Box::new(Vsock::new(3, FILES.join("vsock")).unwrap())
         }
     }
 }

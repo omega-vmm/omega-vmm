@@ -2,9 +2,9 @@ use super::aer::{Aer, ErrorMessage};
 use super::config_space::{ConfigSpace, PciId, PortType};
 use super::{Access, Bdf, ConfigRequest, routing};
 use log::warn;
+use pci_spec::aer::Error;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
-use vmm_api::config::PortError;
 
 /// The type 1 header, PCI Express Capability and Advanced Error Reporting
 /// every switch port and root port has, and the routing they imply.
@@ -29,7 +29,7 @@ impl Bridge {
     }
 
     /// False if the port cannot detect `error`.
-    pub(super) fn detect(&mut self, error: PortError) -> bool {
+    pub(super) fn detect(&mut self, error: Error) -> bool {
         self.aer.detect(&mut self.cfg, error, None)
     }
 

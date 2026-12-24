@@ -135,15 +135,8 @@ fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below
 /// Connects to the device at `addr`, below a root port of its own.
 fn link_device(addr: Addr, ram: &GuestMemoryMmap, irq: Irq) -> LinkDevice {
     let routing = Arc::default();
-    let d = LinkDevice::connect(
-        PcieLink { addr },
-        irq,
-        ram,
-        MSI,
-        Arc::clone(&routing),
-        Box::new(|_| ()),
-    )
-    .unwrap();
+    let d =
+        LinkDevice::connect(addr, irq, ram, MSI, Arc::clone(&routing), Box::new(|_| ())).unwrap();
     let below = d.routing().unwrap();
     *routing.write().unwrap() = Routing::new(vec![root_port(1..=1, Vec::new(), below)]);
     d
@@ -290,7 +283,7 @@ fn watched(addr: Addr) -> (LinkDevice, Receiver<Event>) {
     let (irq, _) = recording_irq();
     let send = Box::new(move |e| tx.send(e).unwrap());
     let routing = Arc::default();
-    let d = LinkDevice::connect(PcieLink { addr }, irq, &ram(), MSI, routing, send).unwrap();
+    let d = LinkDevice::connect(addr, irq, &ram(), MSI, routing, send).unwrap();
     (d, events)
 }
 
@@ -444,7 +437,7 @@ impl Peers {
             let routing = Arc::clone(&routing);
             let tx = tx.clone();
             let send = Box::new(move |e| tx.send(e).unwrap());
-            LinkDevice::connect(PcieLink { addr }, irq, ram, MSI, routing, send).unwrap()
+            LinkDevice::connect(addr, irq, ram, MSI, routing, send).unwrap()
         };
         let (a, b) = (connect(a_addr), connect(b_addr));
         Self {

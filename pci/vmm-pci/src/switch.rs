@@ -1,20 +1,17 @@
 use super::bridge::Bridge;
 use super::config_space::PortType;
-use super::port::{self, Port};
+use super::port::{self, Port, Status};
 use super::{
     Access, Bdf, Bus, ConfigRequest, Count, DOWNSTREAM_PORT, Doorbell, ErrorMessage, Irq,
     PciDevice, UPSTREAM_PORT, routing,
 };
 use crate::dma::Requester;
 use std::sync::Arc;
-use vmm_api::config;
-use vmm_api::config::Status;
 
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.
 #[derive(Debug)]
 pub struct Switch {
-    id: String,
     upstream: Bridge,
     ports: Bus<Port>,
 }
@@ -25,7 +22,7 @@ impl Switch {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
             Box::new(Port::new(
-                &config::port_id(id, n.into()),
+                &format!("{id}.{n}"),
                 DOWNSTREAM_PORT,
                 kind,
                 n,
@@ -34,7 +31,6 @@ impl Switch {
             ))
         };
         Self {
-            id: id.to_owned(),
             upstream: Bridge::new(UPSTREAM_PORT, PortType::Upstream, 0, None),
             ports: Bus((0..ports).map(port).collect()),
         }
@@ -77,13 +73,6 @@ impl PciDevice for Switch {
 
     fn port(&mut self, id: &str) -> Option<&mut Port> {
         self.ports.port(id)
-    }
-
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::Switch(config::Switch {
-            id: self.id.clone(),
-            ports: self.ports.0.iter().map(|p| p.device()).collect(),
-        }))
     }
 
     fn doorbells(&self, out: &mut Vec<Doorbell>) {

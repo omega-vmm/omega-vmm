@@ -23,7 +23,6 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config;
 use vmm_pci::dma::Mapper;
 use vmm_pci::dma::Requester;
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
@@ -66,7 +65,7 @@ pub trait Vfio: Send + fmt::Debug {
 /// A PF and the VFs it can enable: VF n is routing ID n + 1.
 #[derive(Debug)]
 pub struct VfioDevice {
-    config: config::Device,
+    name: String,
     pf: Function,
     vfs: Vec<Function>,
     sriov: Option<u16>,
@@ -74,8 +73,9 @@ pub struct VfioDevice {
 }
 
 impl VfioDevice {
+    /// `name` is for the log.
     pub fn new(
-        config: config::Device,
+        name: String,
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
         irq: &Irq,
@@ -109,7 +109,7 @@ impl VfioDevice {
             cap
         });
         Self {
-            config,
+            name,
             pf,
             vfs,
             sriov,
@@ -133,7 +133,7 @@ impl VfioDevice {
             std::array::from_fn(|i| s.bar_address(cap + sriov::VF_BAR0 + 4 * i as u16));
         for (n, vf) in self.vfs.iter_mut().enumerate() {
             if n >= active && n < self.active {
-                debug!("{}: VF {n} off", self.config);
+                debug!("{}: VF {n} off", self.name);
                 vf.reset();
             }
             let at = std::array::from_fn(|i| {
@@ -186,10 +186,6 @@ impl PciDevice for VfioDevice {
         self.pf.reset();
         self.vfs.iter_mut().for_each(Function::reset);
         self.active = 0;
-    }
-
-    fn device_config(&self) -> Option<config::Device> {
-        Some(self.config.clone())
     }
 
     /// VF n is at the PF's Routing ID plus the SR-IOV capability's First

@@ -11,7 +11,7 @@ mod queue;
 mod vsock;
 mod worker;
 
-pub use blk::Blk;
+pub use blk::{Blk, BlkConfig};
 pub use console::Console;
 pub use iommu::{Endpoints, Iommu};
 pub use net::Net;
@@ -31,7 +31,6 @@ use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_DRIVER_OK, VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET,
 };
-use virtio_bindings::virtio_ids::{VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU};
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::{Queue, QueueT};
 use virtio_spec::features::bit;
@@ -43,7 +42,6 @@ use virtio_spec::transport::common::{
 };
 use virtio_spec::transport::{self, ISR_CONFIG, ISR_QUEUE, NO_VECTOR, VENDOR_ID, device_id};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
-use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Count, Counter, Doorbell, Irq, PciDevice, Value};
@@ -72,6 +70,8 @@ const MSIX_PBA: Location = Location {
 
 /// What a virtio device is beyond its transport.
 pub trait VirtioDevice: Send + fmt::Debug {
+    /// For the log and metrics: what it is, and what of the host's it is on.
+    fn name(&self) -> String;
     /// `VIRTIO_ID_*`.
     fn device_type(&self) -> u32;
     /// PCI class code.
@@ -96,9 +96,6 @@ pub trait VirtioDevice: Send + fmt::Debug {
     ) -> io::Result<()>;
     /// After the workers have stopped.
     fn reset(&mut self) {}
-    fn device_config(&self) -> Option<config::Device> {
-        None
-    }
     /// Appends what it has counted.
     fn counts(&self, _out: &mut Vec<Count>) {}
 }
@@ -293,20 +290,6 @@ impl VirtioPci {
         self.workers.settle();
     }
 
-    /// For the log and metrics. `Debug` would have a device's files read their paths,
-    /// which the seccomp filter of a vCPU does not allow.
-    fn name(&self) -> String {
-        let config = self.dev.device_config();
-        config.map_or_else(
-            || match self.dev.device_type() {
-                VIRTIO_ID_CONSOLE => "virtio-console".to_owned(),
-                VIRTIO_ID_IOMMU => "virtio-iommu".to_owned(),
-                id => format!("virtio device type {id}"),
-            },
-            |c| c.to_string(),
-        )
-    }
-
     fn reset_device(&mut self) {
         self.workers.stop();
         self.dev.reset();
@@ -380,9 +363,9 @@ impl VirtioPci {
                 index,
             ));
         }
-        debug!("{}: driver ok, features {features:#x}", self.name());
+        debug!("{}: driver ok, features {features:#x}", self.dev.name());
         if let Err(e) = self.dev.activate(features, vqs, &mut self.workers) {
-            warn!("{}: {e}", self.name());
+            warn!("{}: {e}", self.dev.name());
             self.workers.stop();
             self.irq.needs_reset();
         }
@@ -598,12 +581,8 @@ impl PciDevice for VirtioPci {
         self.irq.0.msix.lock().unwrap().reset();
     }
 
-    fn device_config(&self) -> Option<config::Device> {
-        self.dev.device_config()
-    }
-
     fn counts(&self, out: &mut Vec<Count>) {
-        let device = ("device", self.name());
+        let device = ("device", self.dev.name());
         out.push(Count {
             name: "virtio_device_needs_reset_total",
             labels: vec![device.clone()],

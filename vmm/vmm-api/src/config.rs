@@ -2,6 +2,7 @@
 //! the device flags that describe the same tree.
 
 use anyhow::{Context, Result, bail, ensure};
+pub use pci_spec::aer::Error as PortError;
 pub use pcie_link::Addr;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -127,7 +128,23 @@ impl Device {
         match self {
             Self::RootPort(rp) => vec![(rp.id.clone(), rp.device.as_deref())],
             Self::Switch(s) => (s.ports.iter().enumerate())
-                .map(|(n, d)| (port_id(&s.id, n), d.as_ref()))
+                .map(|(n, d)| (port_id(&s.id, n), d.as_deref()))
+                .collect(),
+            Self::PcieLink(_)
+            | Self::VfioUser(_)
+            | Self::Vfio(_)
+            | Self::Net(_)
+            | Self::Disk(_)
+            | Self::Vsock(_) => Vec::new(),
+        }
+    }
+
+    /// As `ports`, to change what is in each.
+    pub fn ports_mut(&mut self) -> Vec<(String, &mut Option<Box<Self>>)> {
+        match self {
+            Self::RootPort(rp) => vec![(rp.id.clone(), &mut rp.device)],
+            Self::Switch(s) => (s.ports.iter_mut().enumerate())
+                .map(|(n, d)| (port_id(&s.id, n), d))
                 .collect(),
             Self::PcieLink(_)
             | Self::VfioUser(_)
@@ -172,7 +189,7 @@ pub struct RootPort {
 pub struct Switch {
     pub id: String,
     /// Downstream port n, the hot-plug slot `<id>.<n>`; None if empty.
-    pub ports: Vec<Option<Device>>,
+    pub ports: Vec<Option<Box<Device>>>,
 }
 
 /// A device at the far end of a PCI Express link.
@@ -472,64 +489,6 @@ impl fmt::Display for State {
     }
 }
 
-/// An error a port can detect, to inject: one of the Correctable or
-/// Uncorrectable Error Status bits of Advanced Error Reporting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum PortError {
-    ReceiverError,
-    BadTlp,
-    BadDllp,
-    ReplayNumRollover,
-    ReplayTimerTimeout,
-    CorrectedInternalError,
-    DataLinkProtocolError,
-    /// The link went down unexpectedly; a downstream port's only.
-    SurpriseDownError,
-    PoisonedTlpReceived,
-    FlowControlProtocolError,
-    CompletionTimeout,
-    CompleterAbort,
-    UnexpectedCompletion,
-    ReceiverOverflow,
-    MalformedTlp,
-    UnsupportedRequestError,
-    /// A downstream port's only.
-    AcsViolation,
-    UncorrectableInternalError,
-}
-
-impl PortError {
-    /// Each, in order.
-    pub const ALL: [Self; 18] = [
-        Self::ReceiverError,
-        Self::BadTlp,
-        Self::BadDllp,
-        Self::ReplayNumRollover,
-        Self::ReplayTimerTimeout,
-        Self::CorrectedInternalError,
-        Self::DataLinkProtocolError,
-        Self::SurpriseDownError,
-        Self::PoisonedTlpReceived,
-        Self::FlowControlProtocolError,
-        Self::CompletionTimeout,
-        Self::CompleterAbort,
-        Self::UnexpectedCompletion,
-        Self::ReceiverOverflow,
-        Self::MalformedTlp,
-        Self::UnsupportedRequestError,
-        Self::AcsViolation,
-        Self::UncorrectableInternalError,
-    ];
-}
-
-impl fmt::Display for PortError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = clap::ValueEnum::to_possible_value(self).expect("every error has a name");
-        f.write_str(name.get_name())
-    }
-}
-
 /// Where a console goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsoleOutput {
@@ -735,13 +694,8 @@ impl Devices {
 }
 
 fn fill(mut device: Device, below: &mut BTreeMap<String, Device>) -> Device {
-    let mut take = |port: &str| below.remove(port).map(|d| fill(d, below));
-    if let Device::RootPort(rp) = &mut device {
-        rp.device = take(&rp.id).map(Box::new);
-    } else if let Device::Switch(s) = &mut device {
-        for (n, slot) in s.ports.iter_mut().enumerate() {
-            *slot = take(&port_id(&s.id, n));
-        }
+    for (id, slot) in device.ports_mut() {
+        *slot = below.remove(&id).map(|d| Box::new(fill(d, below)));
     }
     device
 }
@@ -919,7 +873,7 @@ mod tests {
         });
         let sw = Device::Switch(Switch {
             id: "sw0".into(),
-            ports: vec![Some(pf), None],
+            ports: vec![Some(Box::new(pf)), None],
         });
         let rp = |id: &str, device: Option<Device>| {
             Device::RootPort(RootPort {
@@ -1000,7 +954,7 @@ mod tests {
         let Device::Switch(s) = flags.devices.subtree().unwrap() else {
             panic!();
         };
-        assert_eq!(s.ports, [None, Some(vfio("a"))]);
+        assert_eq!(s.ports, [None, Some(Box::new(vfio("a")))]);
         let two = Flags::try_parse_from("--vfio-user socket=a --vfio-user socket=b".split(' '));
         assert!(two.unwrap().devices.subtree().is_err());
     }

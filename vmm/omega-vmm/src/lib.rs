@@ -108,7 +108,7 @@ pub fn run(
             input = Some(Box::new(pipe));
         }
     }
-    device_manager.boot(&config.pci, config.iommu)?;
+    device_manager.boot(config.pci.clone(), config.iommu)?;
     let metrics = api_socket.map(|_| Arc::<Metrics>::default());
     if let (Some(path), Some(metrics)) = (api_socket, &metrics) {
         let power_button = EventFd::new(EFD_NONBLOCK)?;

@@ -134,13 +134,14 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
         ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
         ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<Device>(body)
             .map_err(|e| Error::Invalid(e.into()))
-            .and_then(|dev| device_manager.plug(id, &dev))
+            .and_then(|dev| device_manager.plug(id, dev))
             .map(|p| (201, json(p))),
         ("DELETE", ["v1", "ports", id, "device"]) => {
             device_manager.unplug(id).map(|p| (202, json(p)))
         }
-        ("POST", ["v1", "ports", id, "errors"]) => serde_json::from_str::<PortError>(body)
+        ("POST", ["v1", "ports", id, "errors"]) => serde_json::from_str::<String>(body)
             .map_err(|e| Error::Invalid(e.into()))
+            .and_then(|name| (name.parse::<PortError>()).map_err(|e| Error::Invalid(e.into())))
             .and_then(|error| device_manager.inject(id, error))
             .map(|p| (200, json(p))),
         (
@@ -199,7 +200,7 @@ mod tests {
             })
         };
         let pci = vec![rp("rp0"), rp("rp1")];
-        device_manager.boot(&pci, Iommu::Virtio).unwrap();
+        device_manager.boot(pci, Iommu::Virtio).unwrap();
         let vm = Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
@@ -240,6 +241,35 @@ mod tests {
                    "state": "empty", "device": null})
         );
         assert_eq!(vmm.device_manager.port("rp0").unwrap().state, State::Empty);
+    }
+
+    #[test]
+    fn a_device_is_in_its_port_until_it_goes() {
+        let vmm = setup();
+        let device = |url: &str| handle(&vmm, "GET", url, "").1["device"].clone();
+        let sw0 = json!({"type": "switch", "id": "sw0", "ports": [null, null]});
+        let sw1 = json!({"type": "switch", "id": "sw1", "ports": [null]});
+        for (port, dev) in [("rp1", &sw0), ("sw0.1", &sw1)] {
+            let url = format!("/v1/ports/{port}/device");
+            assert_eq!(handle(&vmm, "PUT", &url, &dev.to_string()).0, 201);
+        }
+        let mut both = sw0;
+        both["ports"][1] = sw1.clone();
+        assert_eq!(device("/v1/ports/rp1"), both);
+        assert_eq!(device("/v1/ports/sw0.1"), sw1);
+        assert_eq!(
+            handle(&vmm, "GET", "/v1/vm", "").1["pci"][1]["device"],
+            both
+        );
+
+        // The guest has not powered the slot on, so the device goes at once.
+        assert_eq!(handle(&vmm, "DELETE", "/v1/ports/rp1/device", "").0, 202);
+        assert_eq!(device("/v1/ports/rp1"), Value::Null);
+        assert_eq!(
+            handle(&vmm, "GET", "/v1/vm", "").1["pci"][1]["device"],
+            Value::Null
+        );
+        assert_eq!(handle(&vmm, "GET", "/v1/ports/sw0.1", "").0, 404);
     }
 
     #[test]

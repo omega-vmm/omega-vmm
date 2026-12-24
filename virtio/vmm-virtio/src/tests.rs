@@ -1,9 +1,9 @@
 //! The virtio suites the chips pass, against the VMM's own devices.
 
 use super::{
-    Blk, COMMON_FEATURES as COMMON, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
-    blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET,
-    net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
+    Blk, BlkConfig, COMMON_FEATURES as COMMON, Console, Endpoints, Iommu, Net, VirtioDevice,
+    VirtioPci, Vsock, blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU,
+    net::FEATURES as NET, net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
 };
 use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
 use std::fs::File;
@@ -33,7 +33,6 @@ use virtio_spec::features::bit;
 use virtio_spec::iommu::{T_UNMAP, UNMAP_LEN};
 use virtio_spec::platform::REQUIRED;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
-use vmm_api::config;
 use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::{Mapping, Requester};
@@ -179,6 +178,8 @@ fn console_bench() -> Bench {
     Bench::new(Box::new(console))
 }
 
+const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+
 /// A device whose taps are datagram sockets, the first pair's far end its
 /// wire; the far ends of the rest.
 fn net_device(pairs: u8) -> (Bench, Vec<UnixDatagram>) {
@@ -190,12 +191,7 @@ fn net_device(pairs: u8) -> (Bench, Vec<UnixDatagram>) {
             (File::from(OwnedFd::from(device_end)), far)
         })
         .unzip();
-    let config = config::Net {
-        tap: "test".into(),
-        mac: None,
-        queues: pairs.try_into().unwrap(),
-    };
-    let mut bench = Bench::new(Box::new(Net::with(&config, taps, false)));
+    let mut bench = Bench::new(Box::new(Net::with("test", MAC, taps, false)));
     bench.wire = Some(wires.remove(0));
     (bench, wires)
 }
@@ -223,14 +219,14 @@ fn disk(readonly: bool, queues: u8) -> Bench {
         .unwrap()
         .set_len(SECTORS * SECTOR as u64)
         .unwrap();
-    let config = config::Disk {
+    let config = BlkConfig {
         path: path.clone(),
         readonly,
         direct: false,
-        queues: None,
-        serial: Some(SERIAL.into()),
+        queues,
+        serial: SERIAL.into(),
     };
-    let blk = Blk::new(&config, queues).unwrap();
+    let blk = Blk::new(config).unwrap();
     std::fs::remove_file(&path).unwrap();
     Bench::new(Box::new(blk))
 }
@@ -437,17 +433,17 @@ mod blk_device {
     /// Once an unmapping returns, no request reaches what it unmapped.
     #[test]
     fn an_unmapping_waits_for_requests_in_flight() {
-        let config = config::Disk {
+        let config = BlkConfig {
             path: "pipe".into(),
             readonly: true,
             direct: false,
-            queues: None,
-            serial: None,
+            queues: 1,
+            serial: String::new(),
         };
         // A read waits for the test to write.
         let (file, disk) = std::io::pipe().unwrap();
         let file = File::from(OwnedFd::from(file));
-        let blk = Blk::with(&config, 1, file, SECTOR as u64).unwrap();
+        let blk = Blk::with(config, file, SECTOR as u64).unwrap();
         let mut bench = Bench::new(Box::new(blk));
         bench.settles = false;
         let mut d = Driver::ready(bench, REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX));
@@ -650,11 +646,8 @@ mod vsock_device {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let config = config::Vsock {
-            cid: CID,
-            socket: socket.clone(),
-        };
-        (Bench::new(Box::new(Vsock::new(&config).unwrap())), socket)
+        let vsock = Vsock::new(CID, socket.clone()).unwrap();
+        (Bench::new(Box::new(vsock)), socket)
     }
 
     fn bench() -> Bench {

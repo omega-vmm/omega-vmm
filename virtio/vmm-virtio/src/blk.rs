@@ -16,6 +16,7 @@ use std::io::{self, Seek, SeekFrom};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use virtio_bindings::virtio_blk::{
@@ -27,7 +28,6 @@ use virtio_bindings::virtio_blk::{
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_spec::features::bit;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
-use vmm_api::config;
 use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter, Durations, Histogram, Value};
 use vmm_seccomp::Thread;
@@ -43,9 +43,22 @@ const BATCH: usize = 8;
 const KICK: u64 = 0;
 const DONE: u64 = 1;
 
+/// What a [`Blk`] serves, and how.
+#[derive(Clone, Debug)]
+pub struct BlkConfig {
+    pub path: PathBuf,
+    pub readonly: bool,
+    /// Past the host's page cache.
+    pub direct: bool,
+    /// Request queues, each with a worker.
+    pub queues: u8,
+    /// What the guest reads as its serial number, up to 20 bytes.
+    pub serial: String,
+}
+
 #[derive(Debug)]
 pub struct Blk {
-    config: config::Disk,
+    config: BlkConfig,
     disk: Disk,
     /// Each queue's.
     rings: Vec<Arc<Mutex<Ring>>>,
@@ -155,30 +168,24 @@ struct Disk {
 }
 
 impl Blk {
-    /// With `queues` request queues, whatever `config` says.
-    pub fn new(config: &config::Disk, queues: u8) -> io::Result<Self> {
-        let path = &config.path;
+    pub fn new(config: BlkConfig) -> io::Result<Self> {
+        let path = config.path.clone();
         let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let mut file = OpenOptions::new()
             .read(true)
             .write(!config.readonly)
             .custom_flags(if config.direct { libc::O_DIRECT } else { 0 })
-            .open(path)
+            .open(&path)
             .map_err(failed)?;
         // A block device's metadata has no length.
         let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
-        Self::with(config, queues, file, len).map_err(failed)
+        Self::with(config, file, len).map_err(failed)
     }
 
     /// On `file`, of `len` bytes.
-    pub(super) fn with(
-        config: &config::Disk,
-        queues: u8,
-        file: File,
-        len: u64,
-    ) -> io::Result<Self> {
+    pub(super) fn with(config: BlkConfig, file: File, len: u64) -> io::Result<Self> {
         let mut serial = [0; VIRTIO_BLK_ID_BYTES as usize];
-        let id = config.serial.as_deref().unwrap_or_default().as_bytes();
+        let id = config.serial.as_bytes();
         let n = id.len().min(serial.len());
         serial[..n].copy_from_slice(&id[..n]);
         let block = if config.direct {
@@ -193,20 +200,24 @@ impl Blk {
             readonly: config.readonly,
             serial,
         };
-        let rings: Vec<_> = (0..queues)
+        let rings: Vec<_> = (0..config.queues)
             .map(|_| Ring::new().map(Mutex::new).map(Arc::new))
             .collect::<io::Result<_>>()?;
         Ok(Self {
             disk,
             counts: rings.iter().map(|_| Arc::default()).collect(),
             rings,
-            queue_max_sizes: vec![QUEUE_SIZE; queues.into()],
-            config: config.clone(),
+            queue_max_sizes: vec![QUEUE_SIZE; config.queues.into()],
+            config,
         })
     }
 }
 
 impl VirtioDevice for Blk {
+    fn name(&self) -> String {
+        format!("disk {}", self.config.path.display())
+    }
+
     fn device_type(&self) -> u32 {
         VIRTIO_ID_BLOCK
     }
@@ -272,10 +283,6 @@ impl VirtioDevice for Blk {
             workers.spawn(Thread::Blk, name, requests)?;
         }
         Ok(())
-    }
-
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::Disk(self.config.clone()))
     }
 
     fn counts(&self, out: &mut Vec<Count>) {

@@ -1,12 +1,11 @@
 use crate::Vfio;
-use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::sync::Arc;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
-use vfio_function::{DmaMapFlags, Function};
+use vfio_function::{DmaMapFlags, Function, FunctionError};
 use vm_memory::Permissions;
 use vmm_pci::dma::{Mapper, Mapping};
 
@@ -18,14 +17,17 @@ pub struct Host(Arc<Function>);
 
 impl Host {
     /// Opens the function at `bdf`, DOMAIN:BUS:DEVICE.FUNCTION.
-    pub fn open(bdf: &str) -> Result<Self> {
+    pub fn open(bdf: &str) -> Result<Self, FunctionError> {
         let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
         let parts: Vec<_> = bdf.split([':', '.']).collect();
         let well_formed =
             matches!(parts[..], [d, b, s, f] if hex(d, 4) && hex(b, 2) && hex(s, 2) && hex(f, 1));
-        ensure!(well_formed, "{bdf}: not DOMAIN:BUS:DEVICE.FUNCTION");
+        if !well_formed {
+            let e = "not DOMAIN:BUS:DEVICE.FUNCTION";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e).into());
+        }
         let sysfs = Path::new("/sys/bus/pci/devices").join(bdf);
-        let f = Function::open(&sysfs).with_context(|| bdf.to_owned())?;
+        let f = Function::open(&sysfs)?;
         Ok(Self(Arc::new(f)))
     }
 }

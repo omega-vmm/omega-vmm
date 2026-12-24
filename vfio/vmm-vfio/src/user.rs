@@ -1,5 +1,4 @@
 use crate::Vfio;
-use anyhow::{Result, anyhow};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -30,12 +29,12 @@ impl fmt::Debug for Client {
 
 impl Client {
     /// Connects, waiting a while for a server that is still starting.
-    pub fn connect(socket: &Path) -> Result<Self> {
+    pub fn connect(socket: &Path) -> io::Result<Self> {
         let failed = |e: vfio_user::Error| {
             let why = e
                 .source()
                 .map_or_else(|| e.to_string(), ToString::to_string);
-            anyhow!("{}: {why}", socket.display())
+            io::Error::other(format!("{}: {why}", socket.display()))
         };
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let c = loop {

@@ -22,12 +22,10 @@ pub use pci_irq::{Access, Irq, Msis, recording_irq};
 use crate::dma::Requester;
 use config_space::PciId;
 pub use pci_spec::Bdf;
-use port::Port;
+use port::{Port, Status};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use vmm_api::config;
-use vmm_api::config::Status;
 use vmm_sys_util::eventfd::EventFd;
 
 const VENDOR: u16 = 0x1234;
@@ -84,10 +82,6 @@ pub trait PciDevice: Send + fmt::Debug {
         true
     }
     fn port(&mut self, _id: &str) -> Option<&mut Port> {
-        None
-    }
-    /// None for what the VMM adds itself, such as the console.
-    fn device_config(&self) -> Option<config::Device> {
         None
     }
     /// Appends each hot-plug port at or below this device, which is at

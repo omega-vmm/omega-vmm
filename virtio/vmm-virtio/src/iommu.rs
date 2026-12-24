@@ -47,6 +47,10 @@ impl Iommu {
 }
 
 impl VirtioDevice for Iommu {
+    fn name(&self) -> String {
+        "virtio-iommu".to_owned()
+    }
+
     fn device_type(&self) -> u32 {
         VIRTIO_ID_IOMMU
     }

@@ -3,19 +3,17 @@
 //! enabled. A function the IOMMU lets use ATS gets Translation Completions
 //! and Invalidate Requests. Requests for a peer's BAR route to it.
 
-use anyhow::Context;
 use log::warn;
 use pci_spec::{self as spec, sriov};
 use pcie_link::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
-use pcie_link::{DownstreamPort, Host, Route};
+use pcie_link::{Addr, DownstreamPort, Host, Route};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, Permissions};
-use vmm_api::config::{self, PcieLink};
 use vmm_pci::config_space::{copy_lanes, lanes};
 use vmm_pci::dma::{self, DeviceTlb, Requester};
 use vmm_pci::routing::{self, AcsViolation, Destination, Routing};
@@ -26,7 +24,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct LinkDevice {
-    config: PcieLink,
+    addr: Addr,
     link: Arc<DownstreamPort>,
     ram: GuestMemoryMmap,
     /// The function numbers of the PFs: 0, and those the guest has found.
@@ -236,13 +234,13 @@ impl LinkDevice {
     /// thread, if the far end closes the link or a port blocks a request.
     /// The device's requests for its peers route as `routing` says.
     pub fn connect(
-        config: PcieLink,
+        addr: Addr,
         irq: Irq,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
         routing: Arc<RwLock<Routing>>,
         events: Box<dyn Fn(Event) + Send>,
-    ) -> anyhow::Result<Self> {
+    ) -> io::Result<Self> {
         let functions = Arc::new(Functions::default());
         let this = Arc::new(OnceLock::new());
         let up = Upstream {
@@ -254,13 +252,13 @@ impl LinkDevice {
             msi,
             events,
         };
-        let link = DownstreamPort::connect(&config.addr, CONNECT_TIMEOUT, up)
-            .with_context(|| config.addr.to_string())?;
+        let link = DownstreamPort::connect(&addr, CONNECT_TIMEOUT, up)
+            .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
         let link = Arc::new(link);
         this.set(Arc::downgrade(&link)).expect("a new link");
         (functions.write().unwrap()).insert(0, memory(ram, &link));
         Ok(Self {
-            config,
+            addr,
             link,
             ram: ram.clone(),
             pfs: BTreeSet::from([0]),
@@ -312,7 +310,7 @@ impl LinkDevice {
             Ok(cpl) if cpl.status == CplStatus::Success => Some(cpl),
             Ok(_) => None,
             Err(e) => {
-                warn!("{}: {req}: {e}", self.config.addr);
+                warn!("{}: {req}: {e}", self.addr);
                 None
             }
         }
@@ -369,7 +367,7 @@ impl PciDevice for LinkDevice {
                 }
                 Access::Write(data) => {
                     if let Err(e) = self.link.post(&Request::write(at, &data[bytes])) {
-                        warn!("{}: MWr {at:#x}: {e}", self.config.addr);
+                        warn!("{}: MWr {at:#x}: {e}", self.addr);
                     }
                 }
             }
@@ -379,7 +377,7 @@ impl PciDevice for LinkDevice {
 
     fn reset(&mut self) {
         if let Err(e) = self.link.reset() {
-            warn!("{}: reset: {e}", self.config.addr);
+            warn!("{}: reset: {e}", self.addr);
         }
         let mut functions = self.functions.write().unwrap();
         functions.retain(|f, _| self.pfs.contains(f));
@@ -387,10 +385,6 @@ impl PciDevice for LinkDevice {
 
     fn present(&self) -> bool {
         !self.link.is_closed()
-    }
-
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::PcieLink(self.config.clone()))
     }
 
     fn routing(&self) -> Option<routing::Node> {

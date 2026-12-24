@@ -1,16 +1,16 @@
 use super::config_space::{ConfigSpace, PciId, PortType};
-use super::port::Port;
+use super::port::{Port, State};
 use super::root::RootComplex;
 use super::switch::Switch;
 use super::{
     Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, Value,
     recording_irq,
 };
+use pci_spec::aer::Error;
 use pci_spec::{self as spec, aer, pcie};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use vmm_api::config::{PortError, State};
 
 const EP: PciId = PciId {
     vendor: 0x1234,
@@ -393,9 +393,9 @@ fn ports_report_where_they_are() {
         .map(|p| {
             (
                 p.id.as_str(),
-                p.address.as_deref(),
+                p.address.map(|a| a.to_string()),
                 p.slot,
-                p.buses,
+                p.buses.clone(),
                 p.state,
             )
         })
@@ -403,13 +403,13 @@ fn ports_report_where_they_are() {
     assert_eq!(
         summary,
         [
-            ("rp0", Some("0000:00:01.0"), 1, Some([1, 34]), State::On),
-            ("sw0.0", Some("0000:02:00.0"), 2, Some([3, 18]), State::On),
+            ("rp0", Some("00:01.0".into()), 1, Some(1..=34), State::On),
+            ("sw0.0", Some("02:00.0".into()), 2, Some(3..=18), State::On),
             (
                 "sw0.1",
-                Some("0000:02:01.0"),
+                Some("02:01.0".into()),
                 3,
-                Some([19, 34]),
+                Some(19..=34),
                 State::Empty
             ),
         ]
@@ -422,7 +422,7 @@ fn a_second_host_bridge_numbers_its_buses_after_the_first() {
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(Port::root("rp0", 1, irq.clone(), false)))
         .unwrap();
-    let mut rp1 = Port::root("rp1", 2, irq, false).on_node(1);
+    let mut rp1 = Port::root("rp1", 2, irq, false);
     let (ep, _) = Endpoint::boxed();
     rp1.insert(ep);
     assert_eq!(rc.add(1, Box::new(rp1)).unwrap(), 0);
@@ -445,20 +445,10 @@ fn a_second_host_bridge_numbers_its_buses_after_the_first() {
     assert_eq!(
         ports,
         [
-            ("rp0".into(), Some("0000:00:01.0".into())),
-            ("rp1".into(), Some("0000:11:00.0".into()))
+            ("rp0".into(), Some(Bdf::new(0, 1, 0))),
+            ("rp1".into(), Some(Bdf::new(17, 0, 0)))
         ]
     );
-    let numa: Vec<u8> = (rc.config().iter())
-        .filter_map(|d| {
-            if let vmm_api::config::Device::RootPort(rp) = d {
-                Some(rp.numa)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(numa, [0, 1]);
 }
 
 /// A device that is gone once its flag is set.
@@ -568,30 +558,30 @@ fn errors_cross_a_switch_to_the_root_port() {
         read(rc, root, AER + aer::ROOT_STATUS)
     };
 
-    assert_eq!(inject(&mut rc, PortError::BadTlp), 0, "reporting disabled");
+    assert_eq!(inject(&mut rc, Error::BadTlp), 0, "reporting disabled");
     assert_eq!(read(&mut rc, down, AER + aer::COR_STATUS), 1 << 6);
     let at = devctl(&mut rc, down);
     let devsta = read(&mut rc, down, at);
     assert_eq!(devsta >> 16, 1, "Correctable Error Detected");
     report_errors(&mut rc, down, pcie::COR_ERR);
     assert_eq!(
-        inject(&mut rc, PortError::ReceiverError),
+        inject(&mut rc, Error::ReceiverError),
         0,
         "the switch does not forward it"
     );
     for bridge in [up, root] {
         write(&mut rc, bridge, spec::BRIDGE_CONTROL, spec::BRIDGE_SERR);
     }
-    assert_eq!(inject(&mut rc, PortError::BadDllp), aer::ROOT_COR);
+    assert_eq!(inject(&mut rc, Error::BadDllp), aer::ROOT_COR);
     assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0200);
     assert_eq!(msis.lock().unwrap().len(), 1);
     assert_eq!(
-        inject(&mut rc, PortError::ReplayTimerTimeout),
+        inject(&mut rc, Error::ReplayTimerTimeout),
         aer::ROOT_COR | aer::ROOT_MULTIPLE_COR
     );
     assert_eq!(msis.lock().unwrap().len(), 1, "until software clears it");
     write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
-    assert_eq!(inject(&mut rc, PortError::BadTlp), aer::ROOT_COR);
+    assert_eq!(inject(&mut rc, Error::BadTlp), aer::ROOT_COR);
     assert_eq!(msis.lock().unwrap().len(), 2);
 }
 
@@ -611,16 +601,13 @@ fn a_root_port_logs_its_own_uncorrectable_errors() {
     };
 
     let nonfatal = aer::ROOT_UNCOR | aer::ROOT_NONFATAL;
-    assert_eq!(
-        inject(&mut rc, PortError::UnsupportedRequestError),
-        nonfatal
-    );
+    assert_eq!(inject(&mut rc, Error::UnsupportedRequestError), nonfatal);
     assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0008 << 16);
     assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 20);
     let both = nonfatal | aer::ROOT_MULTIPLE_UNCOR | aer::ROOT_FATAL;
-    assert_eq!(inject(&mut rc, PortError::MalformedTlp), both);
+    assert_eq!(inject(&mut rc, Error::MalformedTlp), both);
     assert_eq!(
-        inject(&mut rc, PortError::UncorrectableInternalError),
+        inject(&mut rc, Error::UncorrectableInternalError),
         both,
         "masked"
     );

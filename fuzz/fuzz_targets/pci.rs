@@ -4,9 +4,9 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use pci_spec::aer::Error;
 use std::io;
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::PortError;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::ram;
 use vmm_pci::port::Port;
@@ -109,7 +109,7 @@ fuzz_target!(|ops: Vec<Op>| {
             }
             Op::Detect { port } => {
                 if let Some(port) = root.port(id(port)) {
-                    port.detect(PortError::BadTlp);
+                    port.detect(Error::BadTlp);
                 }
             }
             Op::Reset => {

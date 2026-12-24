@@ -4,12 +4,11 @@
 
 use super::Bdf;
 use super::config_space::{ConfigSpace, PortType};
-use pci_spec::aer::{cor, uncor};
+use pci_spec::aer::{Error, cor, uncor};
 use pci_spec::{
     self as spec, BRIDGE_CONTROL, BRIDGE_SERR, CMD_SERR, COMMAND, SECONDARY_STATUS,
     STATUS_SIGNALED_TARGET_ABORT, STATUS_SYSTEM_ERROR, aer, pcie,
 };
-use vmm_api::config::PortError;
 
 /// An `ERR_COR`, `ERR_NONFATAL` or `ERR_FATAL` Message, from the function
 /// at `source`.
@@ -26,7 +25,7 @@ pub enum Severity {
     Fatal,
 }
 
-/// Every uncorrectable error of `PortError`.
+/// Every uncorrectable error of `Error`.
 const UNCORRECTABLE: u32 = uncor::DATA_LINK_PROTOCOL_ERROR
     | uncor::SURPRISE_DOWN_ERROR
     | uncor::POISONED_TLP_RECEIVED
@@ -46,7 +45,7 @@ const FATAL: u32 = uncor::DATA_LINK_PROTOCOL_ERROR
     | uncor::RECEIVER_OVERFLOW
     | uncor::MALFORMED_TLP
     | uncor::UNCORRECTABLE_INTERNAL_ERROR;
-/// Every correctable error of `PortError`, and Advisory Non-Fatal.
+/// Every correctable error of `Error`, and Advisory Non-Fatal.
 const CORRECTABLE: u32 = cor::RECEIVER_ERROR
     | cor::BAD_TLP
     | cor::BAD_DLLP
@@ -56,8 +55,8 @@ const CORRECTABLE: u32 = cor::RECEIVER_ERROR
     | cor::CORRECTED_INTERNAL_ERROR;
 
 /// Which status register `error` sets, and its bit there.
-const fn status(error: PortError) -> (bool, u32) {
-    use PortError as E;
+const fn status(error: Error) -> (bool, u32) {
+    use Error as E;
     match error {
         E::ReceiverError => (true, cor::RECEIVER_ERROR),
         E::BadTlp => (true, cor::BAD_TLP),
@@ -151,7 +150,7 @@ impl Aer {
     ) {
         let fatal = cfg.u32(self.cap + aer::UNCOR_SEVERITY) & uncor::ACS_VIOLATION != 0;
         if fatal || !completed {
-            self.detect(cfg, PortError::AcsViolation, Some(header));
+            self.detect(cfg, Error::AcsViolation, Some(header));
             return;
         }
         let devctl = self.pcie + pcie::DEVCTL;
@@ -174,7 +173,7 @@ impl Aer {
     pub(super) fn detect(
         &mut self,
         cfg: &mut ConfigSpace,
-        error: PortError,
+        error: Error,
         header: Option<[u32; 4]>,
     ) -> bool {
         let (correctable, bit) = status(error);

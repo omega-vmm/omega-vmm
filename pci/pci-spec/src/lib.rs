@@ -196,6 +196,9 @@ pub mod msix {
 
 /// The Advanced Error Reporting Extended Capability.
 pub mod aer {
+    use std::fmt;
+    use std::str::FromStr;
+
     /// Uncorrectable Error Status.
     pub const UNCOR_STATUS: u16 = 0x04;
     /// Uncorrectable Error Mask.
@@ -273,6 +276,107 @@ pub mod aer {
         pub const CORRECTED_INTERNAL_ERROR: u32 = 1 << 14;
         pub const HEADER_LOG_OVERFLOW: u32 = 1 << 15;
     }
+
+    /// An error a port can detect: one of the bits of Correctable or
+    /// Uncorrectable Error Status. Written as its name in lower case, with
+    /// hyphens: `bad-tlp`.
+    #[expect(missing_docs, reason = "each is the error the specification names")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error {
+        ReceiverError,
+        BadTlp,
+        BadDllp,
+        ReplayNumRollover,
+        ReplayTimerTimeout,
+        CorrectedInternalError,
+        DataLinkProtocolError,
+        SurpriseDownError,
+        PoisonedTlpReceived,
+        FlowControlProtocolError,
+        CompletionTimeout,
+        CompleterAbort,
+        UnexpectedCompletion,
+        ReceiverOverflow,
+        MalformedTlp,
+        UnsupportedRequestError,
+        AcsViolation,
+        UncorrectableInternalError,
+    }
+
+    impl Error {
+        /// Each, in order.
+        pub const ALL: [Self; 18] = [
+            Self::ReceiverError,
+            Self::BadTlp,
+            Self::BadDllp,
+            Self::ReplayNumRollover,
+            Self::ReplayTimerTimeout,
+            Self::CorrectedInternalError,
+            Self::DataLinkProtocolError,
+            Self::SurpriseDownError,
+            Self::PoisonedTlpReceived,
+            Self::FlowControlProtocolError,
+            Self::CompletionTimeout,
+            Self::CompleterAbort,
+            Self::UnexpectedCompletion,
+            Self::ReceiverOverflow,
+            Self::MalformedTlp,
+            Self::UnsupportedRequestError,
+            Self::AcsViolation,
+            Self::UncorrectableInternalError,
+        ];
+
+        /// As it is written.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Self::ReceiverError => "receiver-error",
+                Self::BadTlp => "bad-tlp",
+                Self::BadDllp => "bad-dllp",
+                Self::ReplayNumRollover => "replay-num-rollover",
+                Self::ReplayTimerTimeout => "replay-timer-timeout",
+                Self::CorrectedInternalError => "corrected-internal-error",
+                Self::DataLinkProtocolError => "data-link-protocol-error",
+                Self::SurpriseDownError => "surprise-down-error",
+                Self::PoisonedTlpReceived => "poisoned-tlp-received",
+                Self::FlowControlProtocolError => "flow-control-protocol-error",
+                Self::CompletionTimeout => "completion-timeout",
+                Self::CompleterAbort => "completer-abort",
+                Self::UnexpectedCompletion => "unexpected-completion",
+                Self::ReceiverOverflow => "receiver-overflow",
+                Self::MalformedTlp => "malformed-tlp",
+                Self::UnsupportedRequestError => "unsupported-request-error",
+                Self::AcsViolation => "acs-violation",
+                Self::UncorrectableInternalError => "uncorrectable-internal-error",
+            }
+        }
+    }
+
+    impl fmt::Display for Error {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.name())
+        }
+    }
+
+    impl FromStr for Error {
+        type Err = UnknownError;
+
+        fn from_str(s: &str) -> Result<Self, UnknownError> {
+            let mut all = Self::ALL.into_iter();
+            all.find(|e| e.name() == s).ok_or(UnknownError)
+        }
+    }
+
+    /// No [`Error`] has the name.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UnknownError;
+
+    impl fmt::Display for UnknownError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("no error a port detects")
+        }
+    }
+
+    impl std::error::Error for UnknownError {}
 }
 
 /// The ACS Extended Capability: ACS Capability, and in its upper half ACS

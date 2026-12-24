@@ -5,13 +5,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 libc.workspace = true
 log.workspace = true
 pci-irq.workspace = true
 pci-spec.workspace = true
 pcie-link.workspace = true
-vmm-api.workspace = true
 vm-memory.workspace = true
 vmm-sys-util.workspace = true
 

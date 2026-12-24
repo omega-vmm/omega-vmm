@@ -26,7 +26,6 @@ use virtio_bindings::virtio_net::{
 };
 use virtio_spec::features::bit;
 use vm_memory::Permissions;
-use vmm_api::config::{self, Mac};
 use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter, Value};
 use vmm_seccomp::Thread;
@@ -71,8 +70,9 @@ pub(super) const MQ_FEATURES: u64 = bit(VIRTIO_NET_F_CTRL_VQ) | bit(VIRTIO_NET_F
 
 #[derive(Debug)]
 pub struct Net {
-    config: config::Net,
-    mac: Mac,
+    /// The tap's.
+    name: String,
+    mac: [u8; 6],
     /// A tap queue per queue pair.
     taps: Vec<Arc<File>>,
     /// False for a socket standing in for a tap, which has no offloads.
@@ -121,22 +121,22 @@ impl FrameCounts {
 }
 
 impl Net {
-    pub fn new(config: &config::Net) -> io::Result<Self> {
-        let pairs = usize::from(config.queues.get());
-        let taps = tap::open_virtio(&config.tap, pairs)?;
-        Ok(Self::with(config, taps, true))
+    /// On the tap `name`, with a queue of it for each queue pair.
+    pub fn new(name: &str, mac: [u8; 6], pairs: usize) -> io::Result<Self> {
+        let taps = tap::open_virtio(name, pairs)?;
+        Ok(Self::with(name, mac, taps, true))
     }
 
     /// On `taps`, a queue of a virtio tap or a socket like one for each
     /// queue pair.
-    pub fn with(config: &config::Net, taps: Vec<File>, tap: bool) -> Self {
+    pub fn with(name: &str, mac: [u8; 6], taps: Vec<File>, tap: bool) -> Self {
         let mut queue_max_sizes = vec![QUEUE_SIZE; 2 * taps.len()];
         if taps.len() > 1 {
             queue_max_sizes.push(CTRL_QUEUE_SIZE);
         }
         Self {
-            mac: config.mac.unwrap_or_else(Mac::random),
-            config: config.clone(),
+            name: name.to_owned(),
+            mac,
             counts: taps.iter().map(|_| Arc::default()).collect(),
             taps: taps.into_iter().map(Arc::new).collect(),
             tap,
@@ -146,6 +146,10 @@ impl Net {
 }
 
 impl VirtioDevice for Net {
+    fn name(&self) -> String {
+        format!("net on tap {}", self.name)
+    }
+
     fn device_type(&self) -> u32 {
         VIRTIO_ID_NET
     }
@@ -168,7 +172,7 @@ impl VirtioDevice for Net {
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let config = virtio_net_config {
-            mac: self.mac.0,
+            mac: self.mac,
             status: (VIRTIO_NET_S_LINK_UP as u16).to_le(),
             max_virtqueue_pairs: (self.taps.len() as u16).to_le(),
             ..Default::default()
@@ -240,13 +244,6 @@ impl VirtioDevice for Net {
         Ok(())
     }
 
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::Net(config::Net {
-            mac: Some(self.mac),
-            ..self.config.clone()
-        }))
-    }
-
     fn counts(&self, out: &mut Vec<Count>) {
         for (queue, c) in self.counts.iter().enumerate() {
             let counts = [
@@ -259,10 +256,7 @@ impl VirtioDevice for Net {
             ];
             out.extend(counts.map(|(name, counter)| Count {
                 name,
-                labels: vec![
-                    ("tap", self.config.tap.clone()),
-                    ("queue", queue.to_string()),
-                ],
+                labels: vec![("tap", self.name.clone()), ("queue", queue.to_string())],
                 value: Value::Total(counter.get()),
             }));
         }

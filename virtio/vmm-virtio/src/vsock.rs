@@ -1,4 +1,9 @@
-//! virtio-vsock, its host side on Unix sockets as `config::Vsock` says.
+//! virtio-vsock, its host side on Unix sockets.
+//!
+//! A host program reaches the guest's port P by writing `CONNECT P\n` to the
+//! device's socket and, once the guest accepts, reading `OK <host port>\n`;
+//! the guest's connections to the host's port P go to `<socket>_P`.
+//!
 //! One worker carries every connection. The device takes as much of a
 //! connection's stream from the guest as it advertises in `buf_alloc`, and
 //! holds what the host program has yet to read.
@@ -24,7 +29,6 @@ use virtio_spec::vsock::{
     OP_RST, OP_RW, OP_SHUTDOWN, SHUTDOWN_F_RECEIVE, SHUTDOWN_F_SEND, TYPE_STREAM,
 };
 use vm_memory::Permissions;
-use vmm_api::config;
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
@@ -54,29 +58,32 @@ const LISTENER: u64 = 2;
 const CONNECTIONS: u64 = 3;
 
 pub struct Vsock {
-    config: config::Vsock,
+    cid: u32,
+    socket: PathBuf,
     listener: Arc<UnixListener>,
 }
 
 impl fmt::Debug for Vsock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "vsock {}", self.config.socket.display())
+        write!(f, "vsock {}", self.socket.display())
     }
 }
 
 impl Vsock {
-    /// Listens on `config.socket`, replacing a socket there.
-    pub fn new(config: &config::Vsock) -> io::Result<Self> {
-        if config.cid < 3 || config.cid == u32::MAX {
-            let e = format!("CID {}: 0 to 2 and {} are reserved", config.cid, u32::MAX);
+    /// The guest's end is at `cid`; listens on `socket`, replacing a socket
+    /// there.
+    pub fn new(cid: u32, socket: PathBuf) -> io::Result<Self> {
+        if cid < 3 || cid == u32::MAX {
+            let e = format!("CID {cid}: 0 to 2 and {} are reserved", u32::MAX);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
         }
-        remove_stale_socket(&config.socket)?;
-        let listener = UnixListener::bind(&config.socket)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", config.socket.display())))?;
+        remove_stale_socket(&socket)?;
+        let listener = UnixListener::bind(&socket)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
-            config: config.clone(),
+            cid,
+            socket,
             listener: Arc::new(listener),
         })
     }
@@ -84,11 +91,15 @@ impl Vsock {
 
 impl Drop for Vsock {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.config.socket));
+        drop(std::fs::remove_file(&self.socket));
     }
 }
 
 impl VirtioDevice for Vsock {
+    fn name(&self) -> String {
+        format!("vsock {}", self.socket.display())
+    }
+
     fn device_type(&self) -> u32 {
         VIRTIO_ID_VSOCK
     }
@@ -106,7 +117,7 @@ impl VirtioDevice for Vsock {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        read(&u64::from(self.config.cid).to_le_bytes(), offset, data);
+        read(&u64::from(self.cid).to_le_bytes(), offset, data);
     }
 
     /// The driver keeps the event queue full; the device never reports a
@@ -122,8 +133,8 @@ impl VirtioDevice for Vsock {
             rx,
             tx,
             host: Host {
-                cid: self.config.cid.into(),
-                socket: self.config.socket.clone(),
+                cid: self.cid.into(),
+                socket: self.socket.clone(),
                 spare: self.listener.try_clone().ok(),
                 listener: Arc::clone(&self.listener),
                 conns: BTreeMap::new(),
@@ -135,10 +146,6 @@ impl VirtioDevice for Vsock {
             },
         };
         workers.spawn(Thread::Vsock, "vsock".into(), queues)
-    }
-
-    fn device_config(&self) -> Option<config::Device> {
-        Some(config::Device::Vsock(self.config.clone()))
     }
 }
 
