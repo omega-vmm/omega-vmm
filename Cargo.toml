@@ -41,6 +41,14 @@ virtio-bindings = "0.2.7"
 vm-memory = { version = "0.18.0", features = ["backend-mmap", "iommu"] }
 vmm-sys-util = "0.15.0"
 
+# A thread that panics takes the VMM with it, rather than leave the others
+# waiting for it.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
 explicit_outlives_requirements = "warn"
