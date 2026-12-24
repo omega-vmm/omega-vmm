@@ -226,6 +226,7 @@ fn disk(readonly: bool, queues: u8) -> Bench {
     let config = config::Disk {
         path: path.clone(),
         readonly,
+        direct: false,
         queues: None,
         serial: Some(SERIAL.into()),
     };
@@ -439,6 +440,7 @@ mod blk_device {
         let config = config::Disk {
             path: "pipe".into(),
             readonly: true,
+            direct: false,
             queues: None,
             serial: None,
         };

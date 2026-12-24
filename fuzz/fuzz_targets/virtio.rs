@@ -99,6 +99,7 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
             let disk = config::Disk {
                 path: FILES.join("disk"),
                 readonly: false,
+                direct: false,
                 queues: None,
                 serial: None,
             };

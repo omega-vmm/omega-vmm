@@ -214,6 +214,9 @@ pub struct Disk {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
+    /// Past the host's page cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     /// One per vCPU, up to 16, if not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queues: Option<NonZeroU8>,
@@ -675,7 +678,7 @@ pub struct Devices {
     /// virtio-blk on a file or block device.
     #[arg(
         long = "disk",
-        value_name = "path=PATH[,readonly=on][,queues=N][,serial=TEXT][,bus=PORT]",
+        value_name = "path=PATH[,readonly=on][,direct=on][,queues=N][,serial=TEXT][,bus=PORT]",
         value_parser = disk
     )]
     disk: Vec<Placed>,
@@ -838,10 +841,14 @@ fn net(s: &str) -> Result<Placed> {
 }
 
 fn disk(s: &str) -> Result<Placed> {
-    let mut o = options(s, &["path", "readonly", "queues", "serial", "bus"])?;
+    let mut o = options(
+        s,
+        &["path", "readonly", "direct", "queues", "serial", "bus"],
+    )?;
     let device = Device::Disk(Disk {
         path: required(&mut o, "path")?.into(),
         readonly: on_off(&mut o, "readonly")?,
+        direct: on_off(&mut o, "direct")?,
         queues: queues(&mut o)?,
         serial: o.remove("serial").map(String::from),
     });
@@ -998,7 +1005,7 @@ mod tests {
     fn virtio_flags() {
         let pci = assemble(
             "--root-port id=rp0 --net tap=t0,mac=52:54:00:00:00:01,queues=2,bus=rp0 \
-             --disk path=d.img,readonly=on,serial=0001 --vsock cid=3,socket=v.sock",
+             --disk path=d.img,readonly=on,direct=on,serial=0001 --vsock cid=3,socket=v.sock",
         )
         .unwrap();
         let net = Device::Net(Net {
@@ -1009,6 +1016,7 @@ mod tests {
         let disk = Device::Disk(Disk {
             path: "d.img".into(),
             readonly: true,
+            direct: true,
             queues: None,
             serial: Some("0001".into()),
         });

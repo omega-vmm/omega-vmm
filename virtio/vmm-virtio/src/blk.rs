@@ -13,13 +13,16 @@ use log::warn;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
-    VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
-    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, virtio_blk_config,
+    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
+    VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT, virtio_blk_config,
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_spec::features::bit;
@@ -110,12 +113,44 @@ impl Ring {
     }
 }
 
+/// The block that direct I/O on `file` is in multiples of. Fails unless
+/// memory need only be aligned as every driver aligns it, to a sector.
+fn direct_block(file: &File) -> io::Result<u32> {
+    let mut stat = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the path is NUL-terminated, and `stat` has room for a statx.
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_DIOALIGN,
+            stat.as_mut_ptr(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: all zeroes is a statx, and so is what the kernel wrote.
+    let stat = unsafe { stat.assume_init() };
+    // Both are 0 if the file has no direct I/O, or the kernel cannot say.
+    let (block, memory) = (stat.stx_dio_offset_align, stat.stx_dio_mem_align);
+    if block == 0 || u64::from(memory) > SECTOR {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct=on: the host cannot do direct I/O on it for a guest",
+        ));
+    }
+    Ok(block.max(SECTOR as u32))
+}
+
 /// What a request needs of the disk.
 #[derive(Clone, Debug)]
 struct Disk {
     file: Arc<File>,
     readonly: bool,
     bytes: u64,
+    /// What the offset and length of a request must be a multiple of.
+    block: u32,
     serial: [u8; VIRTIO_BLK_ID_BYTES as usize],
 }
 
@@ -127,11 +162,12 @@ impl Blk {
         let mut file = OpenOptions::new()
             .read(true)
             .write(!config.readonly)
+            .custom_flags(if config.direct { libc::O_DIRECT } else { 0 })
             .open(path)
             .map_err(failed)?;
         // A block device's metadata has no length.
         let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
-        Self::with(config, queues, file, len)
+        Self::with(config, queues, file, len).map_err(failed)
     }
 
     /// On `file`, of `len` bytes.
@@ -145,8 +181,14 @@ impl Blk {
         let id = config.serial.as_deref().unwrap_or_default().as_bytes();
         let n = id.len().min(serial.len());
         serial[..n].copy_from_slice(&id[..n]);
+        let block = if config.direct {
+            direct_block(&file)?
+        } else {
+            SECTOR as u32
+        };
         let disk = Disk {
-            bytes: len / SECTOR * SECTOR,
+            bytes: len / u64::from(block) * u64::from(block),
+            block,
             file: Arc::new(file),
             readonly: config.readonly,
             serial,
@@ -178,6 +220,9 @@ impl VirtioDevice for Blk {
         if self.config.readonly {
             f |= bit(VIRTIO_BLK_F_RO);
         }
+        if self.config.direct {
+            f |= bit(VIRTIO_BLK_F_BLK_SIZE);
+        }
         if self.queue_max_sizes.len() > 1 {
             f |= bit(VIRTIO_BLK_F_MQ);
         }
@@ -192,6 +237,7 @@ impl VirtioDevice for Blk {
         let config = virtio_blk_config {
             capacity: (self.disk.bytes / SECTOR).to_le(),
             seg_max: u32::from(QUEUE_SIZE - 2).to_le(),
+            blk_size: self.disk.block.to_le(),
             num_queues: (self.queue_max_sizes.len() as u16).to_le(),
             ..Default::default()
         };
