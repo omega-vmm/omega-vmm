@@ -18,6 +18,7 @@ const RING_INDEX: u64 = 2;
 const AVAIL_RING: u64 = 4;
 const USED_RING: u64 = 4;
 const USED_ELEMENT: u64 = 8;
+const DESCRIPTOR: u64 = size_of::<Descriptor>() as u64;
 
 /// The driver broke the ring: the device needs a reset.
 #[derive(Debug)]
@@ -47,6 +48,16 @@ impl DescriptorChain {
     pub(crate) fn writable_len(&self) -> u64 {
         self.writable().map(|d| u64::from(d.len())).sum()
     }
+}
+
+fn descriptor(b: [u8; DESCRIPTOR as usize]) -> Descriptor {
+    let d = u128::from_le_bytes(b);
+    Descriptor::new(
+        d as u64,
+        (d >> 64) as u32,
+        (d >> 96) as u16,
+        (d >> 112) as u16,
+    )
 }
 
 /// The guest memory of bytes `skip..skip + len` of `descs`.
@@ -113,7 +124,7 @@ impl Virtqueue {
             return Ok(None);
         };
         let head = chain.head_index();
-        let descs: Vec<Descriptor> = chain.collect();
+        let descs = self.descriptors(head)?;
         let complete = descs.last().is_some_and(|d| !d.has_next());
         let ordered = descs.is_sorted_by_key(Descriptor::is_write_only);
         let addressable =
@@ -123,6 +134,61 @@ impl Virtqueue {
         } else {
             Err(Broken)
         }
+    }
+
+    /// The descriptors of the chain at `head`, up to where it breaks off. An
+    /// indirect table is read at once: each access to guest memory costs as
+    /// much as the rest of a descriptor's handling.
+    fn descriptors(&self, head: u16) -> Result<Vec<Descriptor>, Broken> {
+        let table = GuestAddress(self.queue.desc_table());
+        let read = |i: u16| -> Result<Descriptor, Broken> {
+            let at = table.unchecked_add(u64::from(i) * DESCRIPTOR);
+            self.mem.read_obj(at).map_err(|_| Broken)
+        };
+        let mut descs = Vec::new();
+        let mut next = head;
+        while next < self.queue.size() && descs.len() < self.queue.size().into() {
+            let desc = read(next)?;
+            if desc.refers_to_indirect_table() {
+                self.indirect(&desc, &mut descs)?;
+                break;
+            }
+            descs.push(desc);
+            if !desc.has_next() {
+                break;
+            }
+            next = desc.next();
+        }
+        Ok(descs)
+    }
+
+    /// Adds to `descs` the chain in the indirect table that `desc` refers to.
+    fn indirect(&self, desc: &Descriptor, descs: &mut Vec<Descriptor>) -> Result<(), Broken> {
+        let len = u64::from(desc.len());
+        // Drivers do make them longer than the queue's size.
+        if !len.is_multiple_of(DESCRIPTOR) || len > DESCRIPTOR * u64::from(u16::MAX) {
+            return Err(Broken);
+        }
+        let mut table = vec![[0; DESCRIPTOR as usize]; (len / DESCRIPTOR) as usize];
+        (self.mem)
+            .read_slice(table.as_flattened_mut(), desc.addr())
+            .map_err(|_| Broken)?;
+        let mut next = 0;
+        for _ in 0..table.len() {
+            let Some(&d) = table.get(usize::from(next)) else {
+                break;
+            };
+            let d = descriptor(d);
+            if d.refers_to_indirect_table() {
+                return Err(Broken);
+            }
+            descs.push(d);
+            if !d.has_next() {
+                break;
+            }
+            next = d.next();
+        }
+        Ok(())
     }
 
     /// Makes the chain last popped available again.
