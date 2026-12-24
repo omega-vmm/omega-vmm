@@ -350,7 +350,7 @@ impl Pair {
             }
         }
         while self.room < self.frame_max && (self.mergeable || self.held.is_empty()) {
-            let Some(chain) = self.rx.pop()? else {
+            let Some(chain) = self.rx.pop_during(io)? else {
                 return Ok(false);
             };
             let held = Held {
@@ -443,15 +443,16 @@ impl Pair {
         let mut sent = 0;
         let mut blocked = false;
         self.tx.guard(|vq| {
-            while sent < BUDGET
-                && let Some(chain) = vq.pop()?
-            {
+            while sent < BUDGET {
+                let io = vq.mem.begin();
+                let Some(chain) = vq.pop_during(&io)? else {
+                    break;
+                };
                 if sent == 0 {
                     vq.notifications(false)?;
                 }
                 iovecs.clear();
                 let frame = pieces(chain.readable(), 0, u64::MAX);
-                let io = vq.mem.begin();
                 let written = match vq.iovecs(&io, frame, Permissions::Read, iovecs) {
                     Ok(()) => iovecs.writev(tap.as_fd()),
                     Err(Broken) => Ok(0),

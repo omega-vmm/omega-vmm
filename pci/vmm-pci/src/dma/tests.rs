@@ -79,7 +79,7 @@ fn a_function_reaches_all_ram_at_first() {
     let phys = mem.physical_memory().is_none();
     assert!(phys, "through the IOMMU");
     assert_eq!(
-        mem.direct
+        mem.translated
             .get_backend()
             .read_obj::<u32>(GuestAddress(HIGH + 8))
             .unwrap(),
@@ -92,7 +92,7 @@ fn mappings_replace_the_identity() {
     let (mem, rec) = setup();
     rec.take();
     let r = mem.iommu();
-    mem.direct
+    mem.translated
         .get_backend()
         .write_obj(9_u32, GuestAddress(HIGH + 0x2000))
         .unwrap();

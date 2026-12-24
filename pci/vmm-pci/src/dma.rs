@@ -27,21 +27,15 @@ use vm_memory::{
 #[derive(Clone, Debug)]
 pub struct Memory {
     translated: IommuMemory<GuestMemoryMmap, Requester>,
-    /// For while the function bypasses the IOMMU: without the cost of
-    /// looking each address up.
-    direct: IommuMemory<GuestMemoryMmap, Requester>,
     readers: Arc<Readers>,
 }
 
 impl Memory {
     pub fn new(ram: &GuestMemoryMmap, requester: Requester) -> Self {
         let translated = IommuMemory::new(ram.clone(), requester, true, ());
-        let mut direct = translated.clone();
-        direct.set_iommu_enabled(false);
         let readers = translated.iommu().readers();
         Self {
             translated,
-            direct,
             readers,
         }
     }
@@ -72,6 +66,21 @@ impl Memory {
         }
     }
 
+    /// The memory for as long as `io`, which this began: many accesses then
+    /// cost one beginning.
+    ///
+    /// # Panics
+    ///
+    /// If another `Memory` began `io`.
+    pub fn during<'a>(&'a self, io: &'a InFlight) -> View<'a> {
+        assert!(Arc::ptr_eq(&self.readers, &io.readers), "I/O of another");
+        if self.bypasses() {
+            View::Ram(&self.iommu().ram)
+        } else {
+            View::Translated(&self.translated)
+        }
+    }
+
     fn bypasses(&self) -> bool {
         self.iommu().bypass.load(Ordering::Acquire)
     }
@@ -83,7 +92,7 @@ impl GuestMemory for Memory {
 
     fn check_range(&self, addr: GuestAddress, count: usize, access: Permissions) -> bool {
         if self.bypasses() {
-            self.direct.check_range(addr, count, access)
+            GuestMemory::check_range(&self.iommu().ram, addr, count, access)
         } else {
             self.translated.check_range(addr, count, access)
         }
@@ -95,17 +104,53 @@ impl GuestMemory for Memory {
         count: usize,
         access: Permissions,
     ) -> GuestMemoryResult<impl GuestMemorySliceIterator<'_, ()>> {
-        // Looked at again once begun, for a change waits only from then on.
         let io = self.bypasses().then(|| self.begin());
+        // Looked at again once begun, for a change waits only from then on.
         let io = io.filter(|_| self.bypasses());
-        let memory = if io.is_some() {
-            &self.direct
+        let slices = if io.is_some() {
+            let ram = &self.iommu().ram;
+            Either::Ram(GuestMemory::get_slices(ram, addr, count, access)?)
         } else {
-            &self.translated
+            Either::Translated(self.translated.get_slices(addr, count, access)?)
         };
-        let slices = memory.get_slices(addr, count, access)?;
         Ok(Slices { slices, _io: io })
     }
+}
+
+/// What a function's accesses reach while some I/O is in flight. Each case
+/// is a type of its own, for its accesses to be compiled apart: those to RAM
+/// then cost a fifth.
+#[derive(Clone, Copy, Debug)]
+pub enum View<'a> {
+    /// The function bypasses the IOMMU.
+    Ram(&'a GuestMemoryMmap),
+    Translated(&'a IommuMemory<GuestMemoryMmap, Requester>),
+}
+
+/// Slices of RAM, or translated ones.
+enum Either<R, T> {
+    Ram(R),
+    Translated(T),
+}
+
+impl<R: Iterator, T: Iterator<Item = R::Item>> Iterator for Either<R, T> {
+    type Item = R::Item;
+
+    fn next(&mut self) -> Option<R::Item> {
+        match self {
+            Self::Ram(r) => r.next(),
+            Self::Translated(t) => t.next(),
+        }
+    }
+}
+
+impl<R: FusedIterator, T: FusedIterator<Item = R::Item>> FusedIterator for Either<R, T> {}
+
+impl<'a, R, T> GuestMemorySliceIterator<'a, ()> for Either<R, T>
+where
+    R: GuestMemorySliceIterator<'a, ()>,
+    T: GuestMemorySliceIterator<'a, ()>,
+{
 }
 
 /// The host's memory behind an access: while the IOMMU translates it,

@@ -9,7 +9,7 @@ use virtio_bindings::virtio_ring::VRING_AVAIL_F_NO_INTERRUPT;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, Permissions};
-use vmm_pci::dma::{InFlight, Memory};
+use vmm_pci::dma::{InFlight, Memory, View};
 use vmm_sys_util::eventfd::EventFd;
 
 /// Where the available and used rings keep their index, and their entries
@@ -50,14 +50,172 @@ impl DescriptorChain {
     }
 }
 
-fn descriptor(b: [u8; DESCRIPTOR as usize]) -> Descriptor {
-    let d = u128::from_le_bytes(b);
-    Descriptor::new(
-        d as u64,
-        (d >> 64) as u32,
-        (d >> 96) as u16,
-        (d >> 112) as u16,
-    )
+fn descriptor(addr: u64, rest: u64) -> Descriptor {
+    Descriptor::new(addr, rest as u32, (rest >> 32) as u16, (rest >> 48) as u16)
+}
+
+/// Evaluates `$body` with `$mem` the memory that `$view` has.
+macro_rules! with {
+    ($mem:ident = $view:expr => $body:expr) => {
+        match $view {
+            View::Ram($mem) => $body,
+            View::Translated($mem) => $body,
+        }
+    };
+}
+
+/// `at` bytes into the ring or table at `base`, which the driver may put
+/// anywhere.
+fn offset(base: u64, at: u64) -> Result<GuestAddress, Broken> {
+    base.checked_add(at).map(GuestAddress).ok_or(Broken)
+}
+
+/// The descriptors of the chain at `head`, up to where it breaks off. An
+/// indirect table is read at once, with one access to guest memory. The
+/// queue's table is aligned to its descriptors, so loads read them, at a
+/// quarter of a copy's cost.
+fn descriptors(
+    mem: &impl GuestMemory,
+    queue: &Queue,
+    head: u16,
+) -> Result<Vec<Descriptor>, Broken> {
+    let read = |i: u16| -> Result<Descriptor, Broken> {
+        let at = u64::from(i) * DESCRIPTOR;
+        let load = |at| {
+            let at = offset(queue.desc_table(), at)?;
+            mem.load(at, Ordering::Relaxed).map_err(|_| Broken)
+        };
+        let (lo, hi): (u64, u64) = (load(at)?, load(at + 8)?);
+        Ok(descriptor(u64::from_le(lo), u64::from_le(hi)))
+    };
+    let mut descs = Vec::new();
+    let mut next = head;
+    while next < queue.size() && descs.len() < queue.size().into() {
+        let desc = read(next)?;
+        if desc.refers_to_indirect_table() {
+            indirect(mem, &desc, &mut descs)?;
+            break;
+        }
+        descs.push(desc);
+        if !desc.has_next() {
+            break;
+        }
+        next = desc.next();
+    }
+    Ok(descs)
+}
+
+/// Adds to `descs` the chain in the indirect table that `desc` refers to.
+fn indirect(
+    mem: &impl GuestMemory,
+    desc: &Descriptor,
+    descs: &mut Vec<Descriptor>,
+) -> Result<(), Broken> {
+    let len = u64::from(desc.len());
+    // Drivers do make them longer than the queue's size.
+    if !len.is_multiple_of(DESCRIPTOR) || len > DESCRIPTOR * u64::from(u16::MAX) {
+        return Err(Broken);
+    }
+    let mut table = vec![[[0; 8]; 2]; (len / DESCRIPTOR) as usize];
+    mem.read_slice(table.as_flattened_mut().as_flattened_mut(), desc.addr())
+        .map_err(|_| Broken)?;
+    let mut next = 0;
+    for _ in 0..table.len() {
+        let Some(&[addr, rest]) = table.get(usize::from(next)) else {
+            break;
+        };
+        let d = descriptor(u64::from_le_bytes(addr), u64::from_le_bytes(rest));
+        if d.refers_to_indirect_table() {
+            return Err(Broken);
+        }
+        descs.push(d);
+        if !d.has_next() {
+            break;
+        }
+        next = d.next();
+    }
+    Ok(())
+}
+
+/// `Virtqueue::pop` from a queue that is ready, whose available index was
+/// `available` when last read.
+fn next_chain(
+    mem: &impl GuestMemory,
+    queue: &mut Queue,
+    available: &mut u16,
+) -> Result<Option<DescriptorChain>, Broken> {
+    let ring = queue.avail_ring();
+    let load = |at: u64| -> Result<u16, Broken> {
+        let value = mem.load(offset(ring, at)?, Ordering::Acquire);
+        value.map(u16::from_le).map_err(|_| Broken)
+    };
+    let next = queue.next_avail();
+    let in_flight = next.wrapping_sub(queue.next_used());
+    if *available == next {
+        *available = load(RING_INDEX)?;
+    }
+    match available.wrapping_sub(next) {
+        0 => return Ok(None),
+        n if n > queue.size() => return Err(Broken),
+        _ => {}
+    }
+    let head = load(AVAIL_RING + 2 * u64::from(next % queue.size()))?;
+    queue.set_next_avail(next.wrapping_add(1));
+    let descs = descriptors(mem, queue, head)?;
+    let complete = descs.last().is_some_and(|d| !d.has_next());
+    let ordered = descs.is_sorted_by_key(Descriptor::is_write_only);
+    let addressable = (descs.iter()).all(|d| d.addr().checked_add(u64::from(d.len())).is_some());
+    if complete && ordered && addressable && in_flight < queue.size() {
+        Ok(Some(DescriptorChain { head, descs }))
+    } else {
+        Err(Broken)
+    }
+}
+
+/// `Virtqueue::add_used_together` to `queue`; how many there were.
+fn add_used(
+    mem: &impl GuestMemory,
+    queue: &mut Queue,
+    chains: impl IntoIterator<Item = (u16, u32)>,
+) -> Result<u16, Broken> {
+    let ring = queue.used_ring();
+    let store = |value: u32, at| {
+        mem.store(value.to_le(), offset(ring, at)?, Ordering::Relaxed)
+            .map_err(|_| Broken)
+    };
+    let first = queue.next_used();
+    let mut index = first;
+    for (head, len) in chains {
+        let at = USED_RING + USED_ELEMENT * u64::from(index % queue.size());
+        store(head.into(), at)?;
+        store(len, at + 4)?;
+        index = index.wrapping_add(1);
+    }
+    queue.set_next_used(index);
+    let at = offset(ring, RING_INDEX)?;
+    mem.store(index.to_le(), at, Ordering::Release)
+        .map_err(|_| Broken)?;
+    Ok(index.wrapping_sub(first))
+}
+
+/// Adds the host memory behind `pieces` to `out`.
+fn add_iovecs(
+    mem: &impl GuestMemory,
+    pieces: impl Iterator<Item = (GuestAddress, u64)>,
+    access: Permissions,
+    out: &mut IoVecs,
+) -> Result<(), Broken> {
+    for (addr, len) in pieces {
+        let slices = mem.get_slices(addr, len as usize, access);
+        for slice in slices.map_err(|_| Broken)? {
+            let slice = slice.map_err(|_| Broken)?;
+            out.0.push(libc::iovec {
+                iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+                iov_len: slice.len(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The guest memory of bytes `skip..skip + len` of `descs`.
@@ -88,6 +246,8 @@ pub struct Virtqueue {
     pub(crate) irq: Interrupt,
     pub(crate) index: usize,
     broken: bool,
+    /// The available index as last read.
+    available: u16,
     /// The used index as `signal` last left it.
     signalled: u16,
 }
@@ -107,6 +267,7 @@ impl Virtqueue {
             irq,
             index,
             broken: false,
+            available: 0,
             signalled: 0,
         }
     }
@@ -115,80 +276,16 @@ impl Virtqueue {
     /// after no writable one and end where its last descriptor says; the
     /// device has no more than the queue's size at once.
     pub(crate) fn pop(&mut self) -> Result<Option<DescriptorChain>, Broken> {
+        let io = self.mem.begin();
+        self.pop_during(&io)
+    }
+
+    /// `pop`, with `io` of `mem` in flight.
+    pub(crate) fn pop_during(&mut self, io: &InFlight) -> Result<Option<DescriptorChain>, Broken> {
         if !self.queue.ready() {
             return Ok(None);
         }
-        let in_flight = (self.queue.next_avail()).wrapping_sub(self.queue.next_used());
-        let mut iter = self.queue.iter(&self.mem).map_err(|_| Broken)?;
-        let Some(chain) = iter.next() else {
-            return Ok(None);
-        };
-        let head = chain.head_index();
-        let descs = self.descriptors(head)?;
-        let complete = descs.last().is_some_and(|d| !d.has_next());
-        let ordered = descs.is_sorted_by_key(Descriptor::is_write_only);
-        let addressable =
-            (descs.iter()).all(|d| d.addr().checked_add(u64::from(d.len())).is_some());
-        if complete && ordered && addressable && in_flight < self.queue.size() {
-            Ok(Some(DescriptorChain { head, descs }))
-        } else {
-            Err(Broken)
-        }
-    }
-
-    /// The descriptors of the chain at `head`, up to where it breaks off. An
-    /// indirect table is read at once: each access to guest memory costs as
-    /// much as the rest of a descriptor's handling.
-    fn descriptors(&self, head: u16) -> Result<Vec<Descriptor>, Broken> {
-        let table = GuestAddress(self.queue.desc_table());
-        let read = |i: u16| -> Result<Descriptor, Broken> {
-            let at = table.unchecked_add(u64::from(i) * DESCRIPTOR);
-            self.mem.read_obj(at).map_err(|_| Broken)
-        };
-        let mut descs = Vec::new();
-        let mut next = head;
-        while next < self.queue.size() && descs.len() < self.queue.size().into() {
-            let desc = read(next)?;
-            if desc.refers_to_indirect_table() {
-                self.indirect(&desc, &mut descs)?;
-                break;
-            }
-            descs.push(desc);
-            if !desc.has_next() {
-                break;
-            }
-            next = desc.next();
-        }
-        Ok(descs)
-    }
-
-    /// Adds to `descs` the chain in the indirect table that `desc` refers to.
-    fn indirect(&self, desc: &Descriptor, descs: &mut Vec<Descriptor>) -> Result<(), Broken> {
-        let len = u64::from(desc.len());
-        // Drivers do make them longer than the queue's size.
-        if !len.is_multiple_of(DESCRIPTOR) || len > DESCRIPTOR * u64::from(u16::MAX) {
-            return Err(Broken);
-        }
-        let mut table = vec![[0; DESCRIPTOR as usize]; (len / DESCRIPTOR) as usize];
-        (self.mem)
-            .read_slice(table.as_flattened_mut(), desc.addr())
-            .map_err(|_| Broken)?;
-        let mut next = 0;
-        for _ in 0..table.len() {
-            let Some(&d) = table.get(usize::from(next)) else {
-                break;
-            };
-            let d = descriptor(d);
-            if d.refers_to_indirect_table() {
-                return Err(Broken);
-            }
-            descs.push(d);
-            if !d.has_next() {
-                break;
-            }
-            next = d.next();
-        }
-        Ok(())
+        with!(mem = self.mem.during(io) => next_chain(mem, &mut self.queue, &mut self.available))
     }
 
     /// Makes the chain last popped available again.
@@ -206,27 +303,11 @@ impl Virtqueue {
         &mut self,
         chains: impl IntoIterator<Item = (u16, u32)>,
     ) -> Result<(), Broken> {
-        let ring = GuestAddress(self.queue.used_ring());
-        let first = self.queue.next_used();
-        let mut index = first;
-        for (head, len) in chains {
-            let at = USED_RING + USED_ELEMENT * u64::from(index % self.queue.size());
-            let element = u64::from(head) | u64::from(len) << 32;
-            self.mem
-                .write_obj(element.to_le(), ring.unchecked_add(at))
-                .map_err(|_| Broken)?;
-            index = index.wrapping_add(1);
-        }
-        self.queue.set_next_used(index);
-        let used = index.wrapping_sub(first);
+        let io = self.mem.begin();
+        let view = self.mem.during(&io);
+        let used = with!(mem = view => add_used(mem, &mut self.queue, chains))?;
         self.counts().used.add(used.into());
-        self.mem
-            .store(
-                index.to_le(),
-                ring.unchecked_add(RING_INDEX),
-                Ordering::Release,
-            )
-            .map_err(|_| Broken)
+        Ok(())
     }
 
     /// Runs `work` on up to `max` available chains, asking the driver not to
@@ -291,7 +372,7 @@ impl Virtqueue {
         // The driver sees the used index before this reads what it wants.
         fence(Ordering::SeqCst);
         let load = |at: u64| -> Result<u16, Broken> {
-            let at = GuestAddress(self.queue.avail_ring()).unchecked_add(at);
+            let at = offset(self.queue.avail_ring(), at)?;
             let value = self.mem.load(at, Ordering::Relaxed).map_err(|_| Broken)?;
             Ok(u16::from_le(value))
         };
@@ -407,25 +488,15 @@ impl Virtqueue {
     }
 
     /// Adds to `out` the host memory behind `pieces`, which the device will
-    /// `access` before `_io` drops.
+    /// `access` before `io` drops.
     pub(crate) fn iovecs(
         &self,
-        _io: &InFlight,
+        io: &InFlight,
         pieces: impl Iterator<Item = (GuestAddress, u64)>,
         access: Permissions,
         out: &mut IoVecs,
     ) -> Result<(), Broken> {
-        for (addr, len) in pieces {
-            let slices = self.mem.get_slices(addr, len as usize, access);
-            for slice in slices.map_err(|_| Broken)? {
-                let slice = slice.map_err(|_| Broken)?;
-                out.0.push(libc::iovec {
-                    iov_base: slice.ptr_guard_mut().as_ptr().cast(),
-                    iov_len: slice.len(),
-                });
-            }
-        }
-        Ok(())
+        with!(mem = self.mem.during(io) => add_iovecs(mem, pieces, access, out))
     }
 }
 
@@ -471,5 +542,26 @@ impl IoVecs {
         // SAFETY: the iovecs are guest memory, mapped while the VM lives.
         let written = unsafe { libc::writev(fd.as_raw_fd(), self.0.as_ptr(), n) };
         usize::try_from(written).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_memory::GuestMemoryMmap;
+
+    /// Rings that go past the last address do not go on from the first.
+    #[test]
+    fn rings_past_the_last_address_break() {
+        let ram = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mut queue = Queue::new(16).unwrap();
+        queue.set_size(16);
+        let high = |align: u32| Some(!0 << align.ilog2());
+        queue.set_avail_ring_address(high(2), Some(!0));
+        assert!(next_chain(&ram, &mut queue, &mut 0).is_err());
+        queue.set_used_ring_address(high(4), Some(!0));
+        assert!(add_used(&ram, &mut queue, [(0, 0)]).is_err());
+        queue.set_desc_table_address(high(16), Some(!0));
+        assert!(descriptors(&ram, &queue, 1).is_err());
     }
 }
