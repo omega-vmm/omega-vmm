@@ -219,7 +219,7 @@ const fn on_disk(new: fn() -> Bench) -> blk::Disk<Bench> {
 
 fn iommu_bench() -> Bench {
     let msi = MSI_WINDOW.start..=MSI_WINDOW.end - 1;
-    Bench::new(Box::new(Iommu::new(Arc::new(Endpoints::new(msi)))))
+    Bench::new(Box::new(Iommu::new(Arc::new(Endpoints::new(msi, 16)))))
 }
 
 fn read_only_disk_bench() -> Bench {

@@ -8,6 +8,7 @@ const EP: u32 = 0x0100;
 const EP2: u32 = 0x0200;
 const RAM: u64 = 0x10_0000;
 const IOVA: u64 = 0x8000_0000;
+const MAPPINGS: usize = 8;
 const MSI: RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
 
 /// An IOMMU with two endpoints, 01:00.0 and 02:00.0; RAM, and the first
@@ -16,7 +17,7 @@ fn setup() -> (Iommu, GuestMemoryMmap, dma::Memory) {
     let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
     let ep = dma::memory(&ram);
     let ep2 = dma::memory(&ram);
-    let iommu = Iommu::new(Arc::new(Endpoints::new(MSI)));
+    let iommu = Iommu::new(Arc::new(Endpoints::new(MSI, MAPPINGS)));
     iommu.0.sync(vec![
         (Bdf::from_id(EP as u16), Arc::clone(ep.iommu())),
         (Bdf::from_id(EP2 as u16), Arc::clone(ep2.iommu())),
@@ -319,4 +320,32 @@ fn a_function_takes_its_endpoints_domain() {
         .sync(vec![(Bdf::from_id(EP as u16), Arc::clone(new.iommu()))]);
     assert!(reaches(&new, IOVA));
     assert!(!reaches(&new, 0));
+}
+
+/// A chain may have room for far more than the device answers.
+#[test]
+fn a_probe_with_too_much_room() {
+    let (iommu, ..) = setup();
+    assert_eq!(iommu.0.request(&probe(EP), 1 << 40), None);
+}
+
+#[test]
+fn a_mapping_of_every_address() {
+    let (iommu, ..) = setup();
+    assert_eq!(status(&iommu, &attach(1, EP, 0)), S_OK);
+    assert_eq!(status(&iommu, &map(1, (0, u64::MAX), 0, RW)), S_RANGE);
+}
+
+#[test]
+fn a_domain_runs_out_of_mappings() {
+    let (iommu, ..) = setup();
+    assert_eq!(status(&iommu, &attach(1, EP, 0)), S_OK);
+    let page = |n: u64| (n * PAGE, n * PAGE + PAGE - 1);
+    for n in 0..MAPPINGS as u64 {
+        assert_eq!(status(&iommu, &map(1, page(n), 0, RW)), S_OK);
+    }
+    let one_more = map(1, page(MAPPINGS as u64), 0, RW);
+    assert_eq!(status(&iommu, &one_more), S_NOMEM);
+    assert_eq!(status(&iommu, &unmap(1, page(0))), S_OK);
+    assert_eq!(status(&iommu, &one_more), S_OK);
 }

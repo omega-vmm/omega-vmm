@@ -29,6 +29,7 @@ pub const S_OK: u8 = 0;
 pub const S_INVAL: u8 = 4;
 pub const S_RANGE: u8 = 5;
 pub const S_NOENT: u8 = 6;
+pub const S_NOMEM: u8 = 8;
 
 /// Each request's device-readable bytes, from the 4-byte head on,
 /// before the device-writable 4-byte tail; a probe's properties

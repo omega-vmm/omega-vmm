@@ -13,8 +13,8 @@ use virtio_spec::features::bit;
 use virtio_spec::iommu::{
     ATTACH_F_BYPASS, ATTACH_LEN, DETACH_LEN, F_BYPASS_CONFIG, F_INPUT_RANGE, F_MAP_UNMAP, F_PROBE,
     MAP_F_READ, MAP_F_WRITE, MAP_LEN, PROBE_LEN, PROBE_T_RESV_MEM, RESV_MEM_LEN, RESV_MEM_T_MSI,
-    S_INVAL, S_NOENT, S_OK, S_RANGE, T_ATTACH, T_DETACH, T_MAP, T_PROBE, T_UNMAP, TAIL_LEN,
-    UNMAP_LEN, config,
+    S_INVAL, S_NOENT, S_NOMEM, S_OK, S_RANGE, T_ATTACH, T_DETACH, T_MAP, T_PROBE, T_UNMAP,
+    TAIL_LEN, UNMAP_LEN, config,
 };
 use vm_memory::Permissions;
 use vmm_pci::Bdf;
@@ -156,6 +156,8 @@ struct State {
     /// The domain each endpoint is attached to.
     attached: BTreeMap<u32, u32>,
     domains: BTreeMap<u32, Domain>,
+    /// Of each domain.
+    mappings_max: usize,
 }
 
 #[derive(Debug)]
@@ -173,14 +175,16 @@ fn unattached(r: &Requester, bypass: bool) {
 }
 
 impl Endpoints {
-    /// None yet, bypassing; writes to `msi` are MSIs.
-    pub const fn new(msi: RangeInclusive<u64>) -> Self {
+    /// None yet, bypassing; writes to `msi` are MSIs, and a domain has up
+    /// to `mappings_max` mappings.
+    pub const fn new(msi: RangeInclusive<u64>, mappings_max: usize) -> Self {
         Self(Mutex::new(State {
             msi,
             bypass: true,
             requesters: BTreeMap::new(),
             attached: BTreeMap::new(),
             domains: BTreeMap::new(),
+            mappings_max,
         }))
     }
 
@@ -239,10 +243,13 @@ impl Endpoints {
             T_PROBE => PROBE_LEN,
             _ => return None,
         };
-        if room < TAIL_LEN {
+        let props_len = match room.checked_sub(TAIL_LEN)? {
+            n if kind == T_PROBE => n,
+            _ => 0,
+        };
+        if props_len > PROBE_SIZE {
             return None;
         }
-        let props_len = if kind == T_PROBE { room - TAIL_LEN } else { 0 };
         let mut reply = vec![0; props_len + TAIL_LEN];
         let (props, tail) = reply.split_at_mut(props_len);
         let u32_at = |at: usize| u32::from_le_bytes(req[at..at + 4].try_into().unwrap());
@@ -342,14 +349,20 @@ impl State {
         if flags & !(MAP_F_READ | MAP_F_WRITE) != 0 || d.bypass || end < start {
             return S_INVAL;
         }
+        if end > *INPUT.end() {
+            return S_RANGE;
+        }
         let len = end - start + 1;
         let aligned = [start, phys, len].iter().all(|a| a % PAGE == 0);
-        if !aligned || end > *INPUT.end() || phys.checked_add(len).is_none() {
+        if !aligned || phys.checked_add(len).is_none() {
             return S_RANGE;
         }
         let msi = start <= *self.msi.end() && *self.msi.start() <= end;
         if msi || overlapping(&d.mappings, &virt).next().is_some() {
             return S_INVAL;
+        }
+        if d.mappings.len() >= self.mappings_max {
+            return S_NOMEM;
         }
         let perm = match flags {
             MAP_F_READ => Permissions::Read,

@@ -13,6 +13,7 @@ use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config::{self, Device, PortError, Status};
 use vmm_pci::config_space::PortType;
+use vmm_pci::dma::mappings_max;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
 use vmm_pci::routing::{AcsViolation, Routing};
@@ -217,7 +218,7 @@ impl DeviceManager {
         {
             let iommu = match iommu {
                 config::Iommu::Virtio => {
-                    let endpoints = Arc::new(Endpoints::new(MSI));
+                    let endpoints = Arc::new(Endpoints::new(MSI, mappings_max(&self.mem)));
                     let dev = Box::new(vmm_virtio::Iommu::new(Arc::clone(&endpoints)));
                     let n = root.add(0, self.virtio(dev, true)?)?;
                     Iommu::Virtio {
