@@ -286,6 +286,12 @@ impl DeviceManager {
         self.port(id)
     }
 
+    /// Removes every device, as each may have a socket to remove or requests
+    /// in flight; a vCPU that still runs finds none.
+    pub(crate) fn remove_devices(&self) {
+        *self.root.lock().unwrap() = RootComplex::new(ECAM);
+    }
+
     pub(crate) fn config(&self) -> Vec<Device> {
         self.root.lock().unwrap().config()
     }

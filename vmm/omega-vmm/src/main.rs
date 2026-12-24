@@ -27,8 +27,9 @@ use vmm_seccomp::Seccomp;
 ///
 ///   omega-remote --api-socket vmm.sock plug rp1 --pcie-link addr=tcp:host:5000
 ///
-/// In a terminal, Ctrl-A x quits. omega-vmm exits 0 when the guest powers off,
-/// and 1 when it resets.
+/// In a terminal, Ctrl-A x quits, as SIGTERM and SIGINT do anywhere: the guest
+/// loses power. omega-vmm then exits 0, as when the guest powers off, and 1
+/// when it resets.
 #[derive(Parser, Debug)]
 #[command(verbatim_doc_comment)]
 struct Args {

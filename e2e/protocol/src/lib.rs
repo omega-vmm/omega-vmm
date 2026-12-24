@@ -69,6 +69,9 @@ pub mod step {
     /// guest holds them.
     pub const PAIRS: &str = "pairs";
 
+    /// `stop`: the host sends SIGTERM to the VMM.
+    pub const STOP: &str = "stop";
+
     /// `virtio`: the host connects to the guest's `vsock::LISTEN` and has
     /// `vsock::LEN` bytes echoed.
     pub const VSOCK: &str = "vsock";

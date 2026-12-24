@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{PAIRS, VSOCK};
+use e2e_protocol::step::{PAIRS, STOP, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use e2e_runner::{Image, Run};
 use pci_host::pattern;
@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
@@ -40,6 +40,8 @@ enum Test {
     /// guest uses 2, and only their tap queues may be attached; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
+    /// SIGTERM to a running VMM, which must exit and leave no socket behind.
+    Stop,
     /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
     /// kernel and initrd, its root file system on virtio-blk, and
     /// cloud-init, from a seed disk, checking what it booted from.
@@ -51,6 +53,7 @@ fn main() -> ExitCode {
         Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
+        Test::Stop => stop(),
         Test::Ubuntu => ubuntu(),
     };
     match status {
@@ -202,6 +205,35 @@ fn virtio() -> Result<u8> {
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
     Ok(if echoed { status } else { 1 })
+}
+
+fn stop() -> Result<u8> {
+    let run = run("stop")?;
+    let (api, vsock) = (run.socket("api")?, run.socket("vsock")?);
+    let mut vm = run.boot(
+        &format!("echo {}; sleep 120", Line::Step(STOP)),
+        &[
+            "--api-socket",
+            &api,
+            "--vsock",
+            &format!("cid={CID},socket={vsock}"),
+        ],
+    )?;
+    ensure!(vm.step(Some(STOP)), "the guest did not boot");
+    let kill = Command::new("kill")
+        .arg(vm.child.id().to_string())
+        .status()?;
+    ensure!(kill.success(), "kill: {kill}");
+    let status = vm.child.wait()?;
+    ensure!(status.success(), "omega-vmm: {status}");
+    for socket in [api, vsock] {
+        ensure!(!Path::new(&socket).exists(), "{socket} is left");
+    }
+    println!(
+        "{}",
+        Line::Ok("SIGTERM stops the VM and removes its sockets")
+    );
+    Ok(0)
 }
 
 /// Whether a seccomp filter holds every thread of process `pid`.

@@ -1,9 +1,12 @@
+use crate::vm::Exit;
+use anyhow::Result;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::sync::mpsc::Sender;
 use vmm_sys_util::terminal::Terminal;
 
 /// Feeds stdin to a console until it closes. A terminal is raw while this
-/// lives: Ctrl-A x quits, and Ctrl-A Ctrl-A sends Ctrl-A.
+/// lives: Ctrl-A x stops the VM, and Ctrl-A Ctrl-A sends Ctrl-A.
 #[derive(Debug)]
 pub(crate) struct Stdin {
     /// The terminal, by a descriptor of its own: the reader holds stdin's
@@ -23,7 +26,10 @@ unsafe impl Terminal for Tty {
 }
 
 impl Stdin {
-    pub(crate) fn start(input: Box<dyn Write + Send>) -> io::Result<Self> {
+    pub(crate) fn start(
+        input: Box<dyn Write + Send>,
+        exit: Sender<Result<Exit>>,
+    ) -> io::Result<Self> {
         let tty = io::stdin().is_terminal();
         let terminal = if tty {
             let terminal = Tty(io::stdin().as_fd().try_clone_to_owned()?);
@@ -32,7 +38,7 @@ impl Stdin {
         } else {
             None
         };
-        std::thread::spawn(move || read_stdin(input, tty));
+        std::thread::spawn(move || read_stdin(input, tty, &exit));
         Ok(Self { tty: terminal })
     }
 }
@@ -45,8 +51,7 @@ impl Drop for Stdin {
     }
 }
 
-#[expect(clippy::exit, reason = "Ctrl-A x quits the VMM")]
-fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool) {
+fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<Exit>>) {
     const CTRL_A: u8 = 1;
     let mut buf = [0; 256];
     let mut escape = false;
@@ -58,8 +63,8 @@ fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool) {
         let mut data = &buf[..n];
         if tty {
             if escape && data[0] == b'x' {
-                _ = io::stdin().lock().set_canon_mode();
-                std::process::exit(0);
+                drop(exit.send(Ok(Exit::Stopped)));
+                return;
             }
             if escape && input.write_all(&[CTRL_A]).is_err() {
                 return;

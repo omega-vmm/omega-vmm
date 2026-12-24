@@ -25,6 +25,8 @@ const TSS_ADDRESS: usize = 0xfffb_d000;
 pub(crate) enum Exit {
     Shutdown,
     Reset,
+    /// By the user: a signal, or Ctrl-A x.
+    Stopped,
 }
 
 #[derive(Debug)]

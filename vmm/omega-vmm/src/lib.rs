@@ -9,6 +9,7 @@ mod device_manager;
 mod devices;
 mod layout;
 mod numa;
+mod signals;
 mod terminal;
 mod topology;
 mod vm;
@@ -42,8 +43,8 @@ pub struct Consoles {
     pub console: ConsoleOutput,
 }
 
-/// Boots `config` and runs it until the guest stops it; returns the exit
-/// status for omega-vmm: 0 if the guest powered off, 1 if it reset.
+/// Boots `config` and runs it until the guest or the user stops it; returns
+/// the exit status for omega-vmm: 1 if the guest reset, else 0.
 pub fn run(
     config: &Vm,
     consoles: &Consoles,
@@ -54,6 +55,8 @@ pub fn run(
         !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
         "only one of the serial port and the console can be on the terminal"
     );
+    let exit = mpsc::channel();
+    signals::stop_vm(exit.0.clone())?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
     let vm = vm::Vm::new(config.memory.0)?;
@@ -84,7 +87,6 @@ pub fn run(
         api::serve(path, Arc::clone(&device_manager), config.clone())?;
     }
 
-    let exit = mpsc::channel();
     let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit.0.clone())));
     io.register_pio_resources(shutdown, &[pio(&ACPI_SHUTDOWN)])?;
     let pio_device: Arc<dyn DevicePio + Send + Sync> = Arc::<DeviceManager>::clone(&device_manager);
@@ -104,15 +106,22 @@ pub fn run(
     };
     let rsdp = acpi::write(&vm.mem, platform)?;
     let entry = boot::load(&vm.mem, config, rsdp)?;
-    let stdin = input.map(Stdin::start).transpose()?;
+    let stdin = input
+        .map(|input| Stdin::start(input, exit.0.clone()))
+        .transpose()?;
     let exit = vm.run(&topology, entry, &Arc::new(io), exit, seccomp);
     drop(stdin);
+    device_manager.remove_devices();
     if let Some(path) = api_socket {
         drop(std::fs::remove_file(path));
     }
     match exit? {
         vm::Exit::Shutdown => {
             info!("the guest powered off");
+            Ok(0)
+        }
+        vm::Exit::Stopped => {
+            info!("stopped");
             Ok(0)
         }
         vm::Exit::Reset => {
