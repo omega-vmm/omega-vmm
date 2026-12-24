@@ -48,6 +48,8 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+lto = "thin"
+codegen-units = 1
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
