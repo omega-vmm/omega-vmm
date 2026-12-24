@@ -310,7 +310,6 @@ impl DeviceManager {
         device.ok_or_else(|| Error::Empty(id.into()))
     }
 
-    /// Fails if any port `devices` would add has the ID of another.
     /// Checks that `devices` add no port of an ID there is, but those of
     /// `replacing`, which they take the place of.
     fn check_ids(&self, devices: &[Device], replacing: Option<&Device>) -> anyhow::Result<()> {
