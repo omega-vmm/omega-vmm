@@ -415,17 +415,12 @@ impl Virtqueue {
         mut work: impl FnMut(&mut Self, DescriptorChain) -> Result<(), Broken>,
     ) {
         self.take_notifications();
-        self.guard(|vq| {
-            loop {
-                vq.notifications(false)?;
-                while let Some(chain) = vq.pop()? {
-                    work(vq, chain)?;
-                }
-                if !vq.notifications(true)? {
-                    return vq.signal();
-                }
+        loop {
+            self.serve(usize::MAX, &mut work);
+            if self.rest() {
+                return self.guard(Self::signal);
             }
-        });
+        }
     }
 
     /// Asks the driver to notify on new chains, or not to; true if some are
