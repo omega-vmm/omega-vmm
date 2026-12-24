@@ -249,24 +249,25 @@ impl Virtqueue {
         Ok(at)
     }
 
-    /// Adds the host memory behind guest bytes `addr..addr + len`, which
-    /// the device will `access`.
+    /// Adds to `out` the host memory behind `pieces`, which the device will
+    /// `access`.
     pub(crate) fn iovecs(
         &self,
-        addr: GuestAddress,
-        len: u32,
+        pieces: impl Iterator<Item = (GuestAddress, u64)>,
         access: Permissions,
         out: &mut IoVecs,
-    ) -> Option<()> {
-        let slices = self.mem.get_slices(addr, len as usize, access);
-        for slice in slices.ok()? {
-            let slice = slice.ok()?;
-            out.0.push(libc::iovec {
-                iov_base: slice.ptr_guard_mut().as_ptr().cast(),
-                iov_len: slice.len(),
-            });
+    ) -> Result<(), Broken> {
+        for (addr, len) in pieces {
+            let slices = self.mem.get_slices(addr, len as usize, access);
+            for slice in slices.map_err(|_| Broken)? {
+                let slice = slice.map_err(|_| Broken)?;
+                out.0.push(libc::iovec {
+                    iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+                    iov_len: slice.len(),
+                });
+            }
         }
-        Some(())
+        Ok(())
     }
 }
 

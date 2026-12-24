@@ -6,7 +6,7 @@
 
 use super::{
     Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
-    read, readable,
+    pieces, read, readable,
 };
 use log::{debug, warn};
 use std::fs::File;
@@ -257,11 +257,8 @@ impl Pair {
                 return Ok(false);
             };
             let mut iovecs = IoVecs::default();
-            for d in chain.writable() {
-                self.rx
-                    .iovecs(d.addr(), d.len(), Permissions::Write, &mut iovecs)
-                    .ok_or(Broken)?;
-            }
+            let buffer = pieces(chain.writable(), 0, u64::MAX);
+            self.rx.iovecs(buffer, Permissions::Write, &mut iovecs)?;
             room += iovecs.bytes();
             self.held.push(Held { chain, iovecs });
         }
@@ -355,14 +352,10 @@ impl Pair {
                 vq.notifications(false)?;
                 while let Some(chain) = vq.pop()? {
                     iovecs.clear();
-                    let mapped = chain.readable().all(|d| {
-                        vq.iovecs(d.addr(), d.len(), Permissions::Read, iovecs)
-                            .is_some()
-                    });
-                    let sent = if mapped {
-                        iovecs.writev(tap.as_fd())
-                    } else {
-                        Ok(0)
+                    let frame = pieces(chain.readable(), 0, u64::MAX);
+                    let sent = match vq.iovecs(frame, Permissions::Read, iovecs) {
+                        Ok(()) => iovecs.writev(tap.as_fd()),
+                        Err(Broken) => Ok(0),
                     };
                     iovecs.clear();
                     if let Err(e) = sent {

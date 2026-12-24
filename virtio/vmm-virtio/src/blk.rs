@@ -341,9 +341,9 @@ impl Disk {
         let sector = u64::from_le_bytes(h[8..].try_into().unwrap());
         let readable = chain.readable_len();
         let writable = chain.writable_len() - 1;
-        let data: Vec<_> = match kind {
-            VIRTIO_BLK_T_IN => pieces(chain.writable(), 0, writable).collect(),
-            VIRTIO_BLK_T_OUT => pieces(chain.readable(), HEADER, readable - HEADER).collect(),
+        let (write, len) = match kind {
+            VIRTIO_BLK_T_IN => (false, writable),
+            VIRTIO_BLK_T_OUT => (true, readable - HEADER),
             VIRTIO_BLK_T_FLUSH => {
                 let slot = Slot {
                     op: Op::Flush,
@@ -364,25 +364,23 @@ impl Disk {
             }
             _ => return done(vq, VIRTIO_BLK_S_UNSUPP, 1),
         };
-        let len: u64 = data.iter().map(|(_, n)| n).sum();
         let end = sector.checked_mul(SECTOR).and_then(|s| s.checked_add(len));
-        let write = kind == VIRTIO_BLK_T_OUT;
         if !len.is_multiple_of(SECTOR)
             || end.is_none_or(|e| e > self.bytes)
             || (write && self.readonly)
         {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);
         }
-        let access = if write {
-            Permissions::Read
-        } else {
-            Permissions::Write
-        };
         let mut iovecs = IoVecs::default();
-        for &(addr, n) in &data {
-            if vq.iovecs(addr, n as u32, access, &mut iovecs).is_none() {
-                return done(vq, VIRTIO_BLK_S_IOERR, 1);
-            }
+        let mapped = if write {
+            let data = pieces(chain.readable(), HEADER, len);
+            vq.iovecs(data, Permissions::Read, &mut iovecs)
+        } else {
+            let data = pieces(chain.writable(), 0, len);
+            vq.iovecs(data, Permissions::Write, &mut iovecs)
+        };
+        if mapped.is_err() {
+            return done(vq, VIRTIO_BLK_S_IOERR, 1);
         }
         if len == 0 {
             return done(vq, VIRTIO_BLK_S_OK, 1);
