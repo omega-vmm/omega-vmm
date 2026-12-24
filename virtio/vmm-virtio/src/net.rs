@@ -5,7 +5,7 @@
 //! spreads received frames over those alone.
 
 use super::{
-    Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Worker,
+    Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
     read, readable,
 };
 use log::{debug, warn};
@@ -27,6 +27,7 @@ use virtio_bindings::virtio_net::{
 use virtio_spec::features::bit;
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
+use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -132,7 +133,12 @@ impl VirtioDevice for Net {
         read(config.as_bytes(), offset, data);
     }
 
-    fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
+    fn activate(
+        &mut self,
+        features: u64,
+        queues: Vec<Virtqueue>,
+        workers: &mut Workers,
+    ) -> io::Result<()> {
         if self.tap {
             let offload = GUEST_OFFLOADS
                 .iter()
@@ -156,7 +162,6 @@ impl VirtioDevice for Net {
         };
         steering.set(1)?;
         let mut queues = queues.into_iter();
-        let mut workers = Vec::new();
         for (n, tap) in self.taps.iter().enumerate() {
             let (Some(rx), Some(tx)) = (queues.next(), queues.next()) else {
                 break;
@@ -180,12 +185,12 @@ impl VirtioDevice for Net {
                 held: Vec::new(),
                 iovecs: IoVecs::default(),
             };
-            workers.push(Worker::spawn(format!("net{n}"), pair)?);
+            workers.spawn(Thread::Net, format!("net{n}"), pair)?;
         }
         if let Some(vq) = queues.next() {
-            workers.push(Worker::spawn("net-ctrl".into(), Ctrl { vq, steering })?);
+            workers.spawn(Thread::NetCtrl, "net-ctrl".into(), Ctrl { vq, steering })?;
         }
-        Ok(workers)
+        Ok(())
     }
 
     fn device_config(&self) -> Option<config::Device> {

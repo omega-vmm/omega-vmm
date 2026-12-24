@@ -398,6 +398,7 @@ dependencies = [
  "vmm-api",
  "vmm-pci",
  "vmm-pcie-link",
+ "vmm-seccomp",
  "vmm-sys-util",
  "vmm-vfio",
  "vmm-virtio",
@@ -512,6 +513,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "serde"
@@ -797,6 +807,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmm-seccomp"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "libc",
+ "seccompiler",
+]
+
+[[package]]
 name = "vmm-sys-util"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -842,6 +861,7 @@ dependencies = [
  "vm-memory",
  "vmm-api",
  "vmm-pci",
+ "vmm-seccomp",
  "vmm-sys-util",
 ]
 

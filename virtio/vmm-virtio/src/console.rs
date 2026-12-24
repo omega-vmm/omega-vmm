@@ -1,13 +1,14 @@
 //! virtio-console: one port, its receive queue fed by an `Input`, its
 //! transmit queue written to an output.
 
-use super::{Handler, Poll, VirtioDevice, Virtqueue, Worker, readable};
+use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, readable};
 use log::warn;
 use std::fmt;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_ids::VIRTIO_ID_CONSOLE;
+use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
 const QUEUE_SIZES: [u16; 2] = [256; 2];
@@ -62,7 +63,12 @@ impl VirtioDevice for Console {
         &QUEUE_SIZES
     }
 
-    fn activate(&mut self, _features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
+    fn activate(
+        &mut self,
+        _features: u64,
+        queues: Vec<Virtqueue>,
+        workers: &mut Workers,
+    ) -> io::Result<()> {
         let [rx, tx] = <[Virtqueue; 2]>::try_from(queues).expect("two queues");
         let port = Port {
             rx,
@@ -71,7 +77,7 @@ impl VirtioDevice for Console {
             out: Arc::clone(&self.out),
             starved: false,
         };
-        Ok(vec![Worker::spawn("console".into(), port)?])
+        workers.spawn(Thread::Console, "console".into(), port)
     }
 }
 

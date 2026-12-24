@@ -19,6 +19,7 @@ vfio-function = { path = "vfio/vfio-function" }
 virtio-host = { path = "virtio/virtio-host" }
 virtio-spec = { path = "virtio/virtio-spec" }
 vmm-api = { path = "vmm/vmm-api" }
+vmm-seccomp = { path = "vmm/vmm-seccomp" }
 vmm-pci = { path = "pci/vmm-pci" }
 vmm-pcie-link = { path = "pci/vmm-pcie-link" }
 vmm-vfio = { path = "vfio/vmm-vfio" }

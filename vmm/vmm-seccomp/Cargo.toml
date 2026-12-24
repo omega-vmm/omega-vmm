@@ -1,0 +1,13 @@
+[package]
+name = "vmm-seccomp"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+seccompiler = "0.5.0"
+
+[lints]
+workspace = true

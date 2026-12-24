@@ -15,6 +15,7 @@ use vm_device::bus::{MmioAddress, PioAddress};
 use vm_device::device_manager::{IoManager, MmioManager, PioManager};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_pci::{IoEvents, Irq, dma};
+use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::eventfd::EventFd;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
@@ -113,9 +114,11 @@ impl Vm {
         entry: u64,
         io: &Arc<IoManager>,
         exit: (Sender<Result<Exit>>, Receiver<Result<Exit>>),
+        seccomp: Seccomp,
     ) -> Result<Exit> {
         let (tx, rx) = exit;
         let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        let mut vcpus = Vec::new();
         for n in 0..topology.count() {
             let vcpu = self.fd.create_vcpu(topology.apic_id(n).into())?;
             let mut cpuid = supported.clone();
@@ -124,16 +127,21 @@ impl Vm {
             if n == 0 {
                 boot::setup_boot_cpu(&vcpu, entry)?;
             }
+            vcpus.push(vcpu);
+        }
+        seccomp.confine_process()?;
+        for (n, vcpu) in vcpus.into_iter().enumerate() {
             let (tx, io) = (tx.clone(), Arc::clone(io));
             thread::Builder::new()
                 .name(format!("vcpu{n}"))
-                .spawn(move || drop(tx.send(run_vcpu(vcpu, &io))))?;
+                .spawn(move || drop(tx.send(run_vcpu(vcpu, &io, seccomp))))?;
         }
         rx.recv()?
     }
 }
 
-fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager) -> Result<Exit> {
+fn run_vcpu(mut vcpu: VcpuFd, io: &IoManager, seccomp: Seccomp) -> Result<Exit> {
+    seccomp.confine(Thread::Vcpu)?;
     loop {
         match vcpu.run() {
             Ok(VcpuExit::IoIn(port, data)) => {

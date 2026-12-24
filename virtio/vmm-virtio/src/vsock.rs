@@ -3,7 +3,7 @@
 //! connection's stream from the guest as it advertises in `buf_alloc`, and
 //! holds what the host program has yet to read.
 
-use super::{Broken, DescriptorChain, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Worker};
+use super::{Broken, DescriptorChain, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers};
 use super::{pieces, read, readable};
 use log::{debug, warn};
 use pcie_link::remove_stale_socket;
@@ -23,6 +23,7 @@ use virtio_spec::vsock::{
 };
 use vm_memory::Permissions;
 use vmm_api::config;
+use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
 const QUEUE_SIZES: [u16; 3] = [256; 3];
@@ -99,7 +100,12 @@ impl VirtioDevice for Vsock {
 
     /// The driver keeps the event queue full; the device never reports a
     /// transport reset, having no migration.
-    fn activate(&mut self, _features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
+    fn activate(
+        &mut self,
+        _features: u64,
+        queues: Vec<Virtqueue>,
+        workers: &mut Workers,
+    ) -> io::Result<()> {
         let [rx, tx, _event] = <[Virtqueue; 3]>::try_from(queues).expect("three queues");
         let queues = Queues {
             rx,
@@ -116,7 +122,7 @@ impl VirtioDevice for Vsock {
                 iovecs: IoVecs::default(),
             },
         };
-        Ok(vec![Worker::spawn("vsock".into(), queues)?])
+        workers.spawn(Thread::Vsock, "vsock".into(), queues)
     }
 
     fn device_config(&self) -> Option<config::Device> {

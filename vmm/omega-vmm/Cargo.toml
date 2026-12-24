@@ -24,6 +24,7 @@ vm-superio = "0.8.2"
 vm-memory.workspace = true
 vmm-pci.workspace = true
 vmm-pcie-link.workspace = true
+vmm-seccomp.workspace = true
 vmm-vfio.workspace = true
 vmm-sys-util.workspace = true
 vmm-virtio.workspace = true

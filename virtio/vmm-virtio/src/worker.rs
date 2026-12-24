@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -50,24 +51,73 @@ enum Ctl {
 
 const WAKE: u64 = u64::MAX;
 
+/// A device's workers, each held to the seccomp filter of its work.
+#[derive(Debug)]
+pub struct Workers {
+    seccomp: Seccomp,
+    workers: Vec<Worker>,
+}
+
+impl Workers {
+    pub(crate) const fn new(seccomp: Seccomp) -> Self {
+        Self {
+            seccomp,
+            workers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn spawn(
+        &mut self,
+        work: Thread,
+        name: String,
+        handler: impl Handler,
+    ) -> io::Result<()> {
+        let worker = Worker::spawn(self.seccomp, work, name, handler)?;
+        self.workers.push(worker);
+        Ok(())
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.workers.clear();
+    }
+
+    /// Waits until every worker is idle.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        self.workers.iter().for_each(Worker::settle);
+    }
+}
+
 /// A thread running a `Handler`, stopped when this drops.
 #[derive(Debug)]
-pub struct Worker {
+struct Worker {
     ctl: Sender<Ctl>,
     wake: EventFd,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    pub(crate) fn spawn(name: String, mut handler: impl Handler) -> io::Result<Self> {
+    fn spawn(
+        seccomp: Seccomp,
+        work: Thread,
+        name: String,
+        mut handler: impl Handler,
+    ) -> io::Result<Self> {
         let poll = Poll(Epoll::new()?);
         let wake = EventFd::new(EFD_NONBLOCK)?;
         poll.watch(&wake, WAKE, EventSet::IN);
         let (ctl, rx) = mpsc::channel();
         let woken = wake.try_clone()?;
-        let thread = thread::Builder::new()
-            .name(name)
-            .spawn(move || run(&mut handler, &poll, &woken, &rx))?;
+        let (confined, result) = mpsc::channel();
+        let thread = thread::Builder::new().name(name).spawn(move || {
+            let ok = seccomp.confine(work);
+            let failed = ok.is_err();
+            drop(confined.send(ok));
+            if !failed {
+                run(&mut handler, &poll, &woken, &rx);
+            }
+        })?;
+        result.recv().map_err(io::Error::other)??;
         Ok(Self {
             ctl,
             wake,
@@ -77,7 +127,7 @@ impl Worker {
 
     /// Waits until the handler is idle.
     #[cfg(test)]
-    pub(crate) fn settle(&self) {
+    fn settle(&self) {
         let (tx, rx) = mpsc::channel();
         if self.ctl.send(Ctl::Settle(tx)).is_ok() && self.wake.write(1).is_ok() {
             rx.recv_timeout(std::time::Duration::from_secs(10))

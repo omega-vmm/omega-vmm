@@ -31,6 +31,7 @@ use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::Mapping;
 use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, recording_irq};
+use vmm_seccomp::Seccomp;
 
 /// A device alone with RAM at `HOST`, which it reaches at `IOVA`, settled
 /// after every write.
@@ -48,7 +49,7 @@ impl Bench {
         let mem =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
         let (irq, msis) = recording_irq();
-        let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq).unwrap();
+        let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq, Seccomp::On).unwrap();
         let mut requesters = Vec::new();
         dev.requesters(Bdf::new(0, 0, 0), &mut requesters);
         requesters[0].1.set([Mapping {

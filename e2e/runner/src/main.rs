@@ -182,7 +182,19 @@ fn virtio() -> Result<u8> {
     } else {
         0
     };
+    let confined = confined(vm.child.id())?;
     let status = vm.wait()?;
+    if !confined {
+        println!(
+            "{}",
+            Line::Fail("a thread of omega-vmm has no seccomp filter")
+        );
+        return Ok(1);
+    }
+    println!(
+        "{}",
+        Line::Ok("every thread of omega-vmm has a seccomp filter")
+    );
     if attached != 2 {
         let why = format!("tap queues attached: got {attached}, want 2");
         println!("{}", Line::Fail(why));
@@ -190,6 +202,17 @@ fn virtio() -> Result<u8> {
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
     Ok(if echoed { status } else { 1 })
+}
+
+/// Whether a seccomp filter holds every thread of process `pid`.
+fn confined(pid: u32) -> Result<bool> {
+    for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+        let status = fs::read_to_string(task?.path().join("status"))?;
+        if !status.lines().any(|l| l == "Seccomp:\t2") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Connects to the guest's `LISTEN` through the vsock at `socket`, and

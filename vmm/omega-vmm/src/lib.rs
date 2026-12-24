@@ -31,6 +31,7 @@ use vm_device::device_manager::IoManager;
 use vm_device::resources::Resource;
 use vm_device::{DeviceMmio, DevicePio};
 use vmm_api::config::{ConsoleOutput, Vm};
+use vmm_seccomp::Seccomp;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use vmm_virtio::Console;
 
@@ -43,7 +44,12 @@ pub struct Consoles {
 
 /// Boots `config` and runs it until the guest stops it; returns the exit
 /// status for omega-vmm: 0 if the guest powered off, 1 if it reset.
-pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Result<u8> {
+pub fn run(
+    config: &Vm,
+    consoles: &Consoles,
+    api_socket: Option<&Path>,
+    seccomp: Seccomp,
+) -> Result<u8> {
     ensure!(
         !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
         "only one of the serial port and the console can be on the terminal"
@@ -51,7 +57,7 @@ pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Resul
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
     let vm = vm::Vm::new(config.memory.0)?;
-    let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events());
+    let device_manager = DeviceManager::new(vm.irq(), vm.mem.clone(), vm.io_events(), seccomp);
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
 
@@ -99,7 +105,7 @@ pub fn run(config: &Vm, consoles: &Consoles, api_socket: Option<&Path>) -> Resul
     let rsdp = acpi::write(&vm.mem, platform)?;
     let entry = boot::load(&vm.mem, config, rsdp)?;
     let stdin = input.map(Stdin::start).transpose()?;
-    let exit = vm.run(&topology, entry, &Arc::new(io), exit);
+    let exit = vm.run(&topology, entry, &Arc::new(io), exit, seccomp);
     drop(stdin);
     if let Some(path) = api_socket {
         drop(std::fs::remove_file(path));

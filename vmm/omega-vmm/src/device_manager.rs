@@ -19,6 +19,7 @@ use vmm_pci::routing::{AcsViolation, Routing};
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::{Event, LinkDevice};
+use vmm_seccomp::Seccomp;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 use vmm_vtd::RemappingUnit;
@@ -74,12 +75,19 @@ pub(crate) struct DeviceManager {
     /// What devices on links signal: one may be gone without being
     /// unplugged, or a port blocked its request.
     events: Sender<Event>,
+    /// For the devices' workers.
+    seccomp: Seccomp,
 }
 
 impl DeviceManager {
     /// With a thread that empties the slots of devices that are gone, and
     /// has ports log the ACS Violations they detect.
-    pub(crate) fn new(irq: Irq, mem: GuestMemoryMmap, io_events: IoEvents) -> Arc<Self> {
+    pub(crate) fn new(
+        irq: Irq,
+        mem: GuestMemoryMmap,
+        io_events: IoEvents,
+        seccomp: Seccomp,
+    ) -> Arc<Self> {
         let (events, rx) = mpsc::channel();
         Arc::new_cyclic(|dm: &Weak<Self>| {
             let dm = Weak::clone(dm);
@@ -104,6 +112,7 @@ impl DeviceManager {
                 iommu: OnceLock::new(),
                 routing: Arc::default(),
                 events,
+                seccomp,
             }
         })
     }
@@ -396,7 +405,7 @@ impl DeviceManager {
         } else {
             PortType::Endpoint
         };
-        let pci = VirtioPci::new(dev, kind, &self.mem, self.irq.clone())?;
+        let pci = VirtioPci::new(dev, kind, &self.mem, self.irq.clone(), self.seccomp)?;
         Ok(Box::new(pci))
     }
 

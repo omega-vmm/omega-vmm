@@ -23,6 +23,7 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
   iommufd; devices served over vfio-user.
 - **Control**: a REST API on a Unix socket, and `omega-remote` to use it.
   A VM is JSON that `--config` takes and `omega-remote info` prints.
+- **Isolation**: a seccomp filter for each thread, by its work.
 
 ## PCI Express
 
@@ -90,7 +91,7 @@ The crates, by domain, as [rust-vmm](https://github.com/rust-vmm/rust-vmm)'s:
 | [`iommu/`](iommu) | Intel VT-d |
 | [`net/`](net) | tap interfaces |
 | [`nvme/`](nvme) | the NVM Express specification |
-| [`vmm/`](vmm) | `omega-vmm`, and `omega-remote` with the VM's JSON |
+| [`vmm/`](vmm) | `omega-vmm`, `omega-remote` with the VM's JSON, and the seccomp filters |
 | [`e2e/`](e2e) | the guest image's tests, and their runner, a library too |
 | [`tools/`](tools), [`examples/`](examples) | the scripts the Makefile runs; VMs to try |
 

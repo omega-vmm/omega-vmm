@@ -18,7 +18,7 @@ pub use net::Net;
 pub use queue::Virtqueue;
 pub(crate) use queue::{Broken, DescriptorChain, IoVecs, pieces};
 pub use vsock::Vsock;
-pub use worker::Worker;
+pub use worker::Workers;
 pub(crate) use worker::{Handler, Poll, readable};
 
 use log::{debug, warn};
@@ -46,6 +46,7 @@ use vmm_api::config;
 use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Doorbell, Irq, PciDevice};
+use vmm_seccomp::Seccomp;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// What every device offers: the features the platform requires, and the
@@ -85,8 +86,13 @@ pub trait VirtioDevice: Send + fmt::Debug {
     }
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
     /// Starts the device on its queues, those the driver left disabled
-    /// never having work; the workers stop when dropped, at reset.
-    fn activate(&mut self, features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>>;
+    /// never having work; `workers` stop at reset.
+    fn activate(
+        &mut self,
+        features: u64,
+        queues: Vec<Virtqueue>,
+        workers: &mut Workers,
+    ) -> io::Result<()>;
     /// After the workers have stopped.
     fn reset(&mut self) {}
     fn device_config(&self) -> Option<config::Device> {
@@ -174,7 +180,7 @@ pub struct VirtioPci {
     kicks: Vec<Arc<EventFd>>,
     dev: Box<dyn VirtioDevice>,
     mem: dma::Memory,
-    workers: Vec<Worker>,
+    workers: Workers,
 }
 
 impl VirtioPci {
@@ -184,6 +190,7 @@ impl VirtioPci {
         kind: PortType,
         ram: &GuestMemoryMmap,
         irq: Irq,
+        seccomp: Seccomp,
     ) -> io::Result<Self> {
         let id = PciId {
             vendor: VENDOR_ID,
@@ -247,7 +254,7 @@ impl VirtioPci {
             kicks,
             dev,
             mem: dma::memory(ram),
-            workers: Vec::new(),
+            workers: Workers::new(seccomp),
         };
         d.reset_device();
         Ok(d)
@@ -256,11 +263,11 @@ impl VirtioPci {
     /// Waits until every worker is idle.
     #[cfg(test)]
     pub(crate) fn settle(&self) {
-        self.workers.iter().for_each(Worker::settle);
+        self.workers.settle();
     }
 
     fn reset_device(&mut self) {
-        self.workers.clear();
+        self.workers.stop();
         self.dev.reset();
         self.regs = Regs::default();
         self.queues = (self.dev.queue_max_sizes().iter())
@@ -327,12 +334,10 @@ impl VirtioPci {
             vqs.push(Virtqueue::new(queue, self.mem.clone(), kick, irq, index));
         }
         debug!("{:?}: driver ok, features {features:#x}", self.dev);
-        match self.dev.activate(features, vqs) {
-            Ok(workers) => self.workers = workers,
-            Err(e) => {
-                warn!("{:?}: {e}", self.dev);
-                self.irq.needs_reset();
-            }
+        if let Err(e) = self.dev.activate(features, vqs, &mut self.workers) {
+            warn!("{:?}: {e}", self.dev);
+            self.workers.stop();
+            self.irq.needs_reset();
         }
     }
 

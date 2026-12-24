@@ -2,7 +2,7 @@
 //! root ports with `iommu=on`, by Requester ID, as the VIOT table tells the
 //! guest; the fabric keeps `Endpoints` told which functions those are.
 
-use super::{Handler, Poll, VirtioDevice, Virtqueue, Worker, read};
+use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, read};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -19,6 +19,7 @@ use virtio_spec::iommu::{
 use vm_memory::Permissions;
 use vmm_pci::Bdf;
 use vmm_pci::dma::{Mapping, Requester};
+use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
 /// The request queue, and the event queue, where the device reports no
@@ -81,13 +82,18 @@ impl VirtioDevice for Iommu {
         }
     }
 
-    fn activate(&mut self, _features: u64, queues: Vec<Virtqueue>) -> io::Result<Vec<Worker>> {
+    fn activate(
+        &mut self,
+        _features: u64,
+        queues: Vec<Virtqueue>,
+        workers: &mut Workers,
+    ) -> io::Result<()> {
         let [requests, _events] = <[Virtqueue; 2]>::try_from(queues).expect("two queues");
         let handler = Requests {
             vq: requests,
             endpoints: Arc::clone(&self.0),
         };
-        Ok(vec![Worker::spawn("iommu".into(), handler)?])
+        workers.spawn(Thread::Iommu, "iommu".into(), handler)
     }
 
     /// Detaches every endpoint (5.13.5).

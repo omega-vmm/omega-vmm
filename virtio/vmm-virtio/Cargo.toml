@@ -18,6 +18,7 @@ virtio-queue = "0.18.0"
 virtio-spec.workspace = true
 vm-memory.workspace = true
 vmm-pci.workspace = true
+vmm-seccomp.workspace = true
 vmm-sys-util.workspace = true
 
 [dev-dependencies]

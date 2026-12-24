@@ -118,10 +118,16 @@ mod tests {
     use vmm_api::config::{Iommu, RootPort, Size, State};
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
+    use vmm_seccomp::Seccomp;
 
     fn setup() -> (Arc<DeviceManager>, Vm) {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let device_manager = DeviceManager::new(recording_irq().0, mem, IoEvents::new(|_, _| {}));
+        let device_manager = DeviceManager::new(
+            recording_irq().0,
+            mem,
+            IoEvents::new(|_, _| {}),
+            Seccomp::On,
+        );
         let rp = |id: &str| {
             Device::RootPort(RootPort {
                 id: id.into(),

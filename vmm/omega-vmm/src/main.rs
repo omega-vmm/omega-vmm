@@ -6,6 +6,7 @@ use vmm_api::config::{
     self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Devices, Iommu, Node,
     Size,
 };
+use vmm_seccomp::Seccomp;
 
 /// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over
 /// vfio-user or bound to vfio-pci on this host, and the VMM's own virtio-net,
@@ -85,6 +86,10 @@ struct Args {
     /// Serve the REST API here, for omega-remote.
     #[arg(long, value_name = "PATH")]
     api_socket: Option<PathBuf>,
+    /// Hold each thread to the system calls it needs once the guest runs,
+    /// or only log others to the kernel's log.
+    #[arg(long, value_name = "on|log|off", default_value = "on")]
+    seccomp: Seccomp,
 }
 
 impl Args {
@@ -128,5 +133,6 @@ fn run() -> Result<u8> {
         console: args.console.clone(),
     };
     let api_socket = args.api_socket.clone();
-    omega_vmm::run(&args.vm()?, &consoles, api_socket.as_deref())
+    let seccomp = args.seccomp;
+    omega_vmm::run(&args.vm()?, &consoles, api_socket.as_deref(), seccomp)
 }
