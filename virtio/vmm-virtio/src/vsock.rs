@@ -501,12 +501,14 @@ impl Host {
         if c.pending.is_empty() {
             self.iovecs.clear();
             let data = pieces(chain.readable(), HDR, len);
-            vq.iovecs(data, Permissions::Read, &mut self.iovecs)?;
+            let io = vq.mem.begin();
+            vq.iovecs(&io, data, Permissions::Read, &mut self.iovecs)?;
             match self.iovecs.writev(c.stream.as_fd()) {
                 Ok(n) => sent = n as u64,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return Ok(false),
             }
+            drop(io);
             self.iovecs.clear();
             c.fwd_cnt = c.fwd_cnt.wrapping_add(sent as u32);
         }
@@ -624,8 +626,10 @@ impl Host {
         let room = (chain.writable_len() - HDR).min(c.credit().into());
         self.iovecs.clear();
         let data = pieces(chain.writable(), HDR, room);
-        vq.iovecs(data, Permissions::Write, &mut self.iovecs)?;
+        let io = vq.mem.begin();
+        vq.iovecs(&io, data, Permissions::Write, &mut self.iovecs)?;
         let read = self.iovecs.readv(c.stream.as_fd());
+        drop(io);
         self.iovecs.clear();
         let ports = c.ports.expect("an established connection");
         let (op, flags, n) = match read {

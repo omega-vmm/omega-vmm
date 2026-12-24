@@ -25,6 +25,7 @@ use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_spec::features::bit;
 use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_api::config;
+use vmm_pci::dma::InFlight;
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
 
@@ -91,6 +92,11 @@ impl Blk {
             .map_err(failed)?;
         // A block device's metadata has no length.
         let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
+        Self::with(config, file, len)
+    }
+
+    /// On `file`, of `len` bytes.
+    pub(super) fn with(config: &config::Disk, file: File, len: u64) -> io::Result<Self> {
         let mut serial = [0; VIRTIO_BLK_ID_BYTES as usize];
         let id = config.serial.as_deref().unwrap_or_default().as_bytes();
         let n = id.len().min(serial.len());
@@ -198,6 +204,8 @@ struct Slot {
     /// What the ring must transfer for the request to succeed.
     len: usize,
     iovecs: IoVecs,
+    /// For as long as the ring uses `iovecs`.
+    _io: InFlight,
 }
 
 struct Requests {
@@ -415,6 +423,7 @@ impl Disk {
                     used: 1,
                     len: 0,
                     iovecs: IoVecs::default(),
+                    _io: vq.mem.begin(),
                 };
                 return Ok(Some(slot));
             }
@@ -434,13 +443,14 @@ impl Disk {
         {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);
         }
+        let io = vq.mem.begin();
         let mut iovecs = IoVecs::default();
         let mapped = if write {
             let data = pieces(chain.readable(), HEADER, len);
-            vq.iovecs(data, Permissions::Read, &mut iovecs)
+            vq.iovecs(&io, data, Permissions::Read, &mut iovecs)
         } else {
             let data = pieces(chain.writable(), 0, len);
-            vq.iovecs(data, Permissions::Write, &mut iovecs)
+            vq.iovecs(&io, data, Permissions::Write, &mut iovecs)
         };
         if mapped.is_err() {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);
@@ -461,6 +471,7 @@ impl Disk {
             used,
             len: len as usize,
             iovecs,
+            _io: io,
         }))
     }
 }

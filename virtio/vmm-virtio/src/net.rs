@@ -27,6 +27,7 @@ use virtio_bindings::virtio_net::{
 use virtio_spec::features::bit;
 use vm_memory::Permissions;
 use vmm_api::config::{self, Mac};
+use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter};
 use vmm_seccomp::Thread;
 use vmm_sys_util::epoll::EventSet;
@@ -226,6 +227,7 @@ impl VirtioDevice for Net {
                 frame_max: VNET_HDR_LEN + if gso { GSO_MAX } else { FRAME_MAX },
                 held: Vec::new(),
                 buffers: IoVecs::default(),
+                epoch: 0,
                 room: 0,
                 iovecs: IoVecs::default(),
                 counts: Arc::clone(&self.counts[n]),
@@ -288,8 +290,10 @@ struct Pair {
     /// What a receive buffer must hold for any frame, header included.
     frame_max: usize,
     held: Vec<Held>,
-    /// The memory of the chains held, and its bytes.
+    /// The memory of the chains held, as looked up in `epoch`, and its
+    /// bytes.
     buffers: IoVecs,
+    epoch: u64,
     room: usize,
     /// The frame `transmit` is sending.
     iovecs: IoVecs,
@@ -305,6 +309,20 @@ struct TapQueue {
     starved: bool,
     /// The tap takes no more frames for now.
     blocked: bool,
+}
+
+/// Adds the memory of `chain`, a receive buffer, to `buffers`; how many
+/// iovecs it is.
+fn add_buffer(
+    rx: &Virtqueue,
+    io: &InFlight,
+    chain: &DescriptorChain,
+    buffers: &mut IoVecs,
+) -> Result<usize, Broken> {
+    let before = buffers.len();
+    let buffer = pieces(chain.writable(), 0, u64::MAX);
+    rx.iovecs(io, buffer, Permissions::Write, buffers)?;
+    Ok(buffers.len() - before)
 }
 
 impl Pair {
@@ -323,18 +341,21 @@ impl Pair {
 
     /// Holds chains until they can take the largest frame: one chain
     /// without mergeable buffers. False if the driver has too few.
-    fn hold(&mut self) -> Result<bool, Broken> {
+    fn hold(&mut self, io: &InFlight) -> Result<bool, Broken> {
+        if self.epoch != io.epoch() {
+            self.epoch = io.epoch();
+            self.buffers.clear();
+            for h in &mut self.held {
+                h.iovecs = add_buffer(&self.rx, io, &h.chain, &mut self.buffers)?;
+            }
+        }
         while self.room < self.frame_max && (self.mergeable || self.held.is_empty()) {
             let Some(chain) = self.rx.pop()? else {
                 return Ok(false);
             };
-            let before = self.buffers.len();
-            let buffer = pieces(chain.writable(), 0, u64::MAX);
-            self.rx
-                .iovecs(buffer, Permissions::Write, &mut self.buffers)?;
             let held = Held {
                 len: chain.writable_len() as usize,
-                iovecs: self.buffers.len() - before,
+                iovecs: add_buffer(&self.rx, io, &chain, &mut self.buffers)?,
                 chain,
             };
             self.room += held.len;
@@ -395,7 +416,9 @@ impl Pair {
     fn fill(&mut self, starved: &mut bool) -> Result<(), Broken> {
         let mut frames = 0;
         while frames < BUDGET {
-            if !self.hold()? {
+            // Not while the chains held wait for a frame, which may never come.
+            let io = self.rx.mem.begin();
+            if !self.hold(&io)? {
                 if self.rx.notifications(true)? {
                     continue;
                 }
@@ -428,10 +451,12 @@ impl Pair {
                 }
                 iovecs.clear();
                 let frame = pieces(chain.readable(), 0, u64::MAX);
-                let written = match vq.iovecs(frame, Permissions::Read, iovecs) {
+                let io = vq.mem.begin();
+                let written = match vq.iovecs(&io, frame, Permissions::Read, iovecs) {
                     Ok(()) => iovecs.writev(tap.as_fd()),
                     Err(Broken) => Ok(0),
                 };
+                drop(io);
                 iovecs.clear();
                 self.counts.send(&written);
                 if let Err(e) = written {

@@ -226,6 +226,32 @@ fn every_change_of_the_mappings_ends_a_bypass() {
     assert!(!reaches(0) && reaches(HIGH));
 }
 
+/// A change waits for the I/O begun before it, and for no other.
+#[test]
+fn taking_a_mapping_away_waits_for_io_in_flight() {
+    let (mem, _) = setup();
+    let page = |n: u64| map(n * 0x1000, 0x1000, 0, Permissions::ReadWrite);
+    mem.iommu().set([page(0), page(1), page(2)]);
+    let changes: [fn(&Requester); 3] = [|r| r.unmap(0), |r| r.set([]), Requester::bypass];
+    for change in changes {
+        let before = mem.begin();
+        mem.iommu().map(page(3));
+        let requester = Arc::clone(mem.iommu());
+        let change = std::thread::spawn(move || change(&requester));
+        let during = loop {
+            let io = mem.begin();
+            if io.epoch() != before.epoch() {
+                break io;
+            }
+        };
+        assert!(!change.is_finished());
+        drop(before);
+        change.join().unwrap();
+        drop(during);
+        mem.iommu().set([page(1)]);
+    }
+}
+
 /// An access whose end wraps reaches nothing, mapped or not.
 #[test]
 fn an_access_past_the_last_address_fails() {

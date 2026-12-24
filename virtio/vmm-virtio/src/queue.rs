@@ -9,7 +9,7 @@ use virtio_bindings::virtio_ring::VRING_AVAIL_F_NO_INTERRUPT;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, Permissions};
-use vmm_pci::dma::Memory;
+use vmm_pci::dma::{InFlight, Memory};
 use vmm_sys_util::eventfd::EventFd;
 
 /// Where the available and used rings keep their index, and their entries
@@ -389,9 +389,10 @@ impl Virtqueue {
     }
 
     /// Adds to `out` the host memory behind `pieces`, which the device will
-    /// `access`.
+    /// `access` before `_io` drops.
     pub(crate) fn iovecs(
         &self,
+        _io: &InFlight,
         pieces: impl Iterator<Item = (GuestAddress, u64)>,
         access: Permissions,
         out: &mut IoVecs,

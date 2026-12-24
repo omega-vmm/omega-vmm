@@ -5,13 +5,15 @@ use super::{
     blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU, net::FEATURES as NET,
     net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
 };
-use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, Wire};
+use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
 use std::fs::File;
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use tap::VNET_HDR_LEN;
-use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO};
+use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_T_IN};
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
     VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
@@ -20,7 +22,8 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_MRG_RXBUF,
     VIRTIO_NET_OK,
 };
-use virtio_host::driver::blk::SECTOR;
+use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+use virtio_host::driver::blk::{Blk as _, SECTOR};
 use virtio_host::driver::net::{RX_BUF, RXQ, TXQ};
 use virtio_host::suite::{blk, net};
 use virtio_host::{Buf, Driver, Virtio};
@@ -31,12 +34,11 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
 use vmm_api::config;
 use vmm_pci::Bdf;
 use vmm_pci::config_space::PortType;
-use vmm_pci::dma::Mapping;
+use vmm_pci::dma::{Mapping, Requester};
 use vmm_pci::{Access, ConfigRequest, Msis, PciDevice, recording_irq};
 use vmm_seccomp::Seccomp;
 
-/// A device alone with RAM at `HOST`, which it reaches at `IOVA`, settled
-/// after every write.
+/// A device alone with RAM at `HOST`, which it reaches at `IOVA`.
 #[derive(Debug)]
 struct Bench {
     dev: VirtioPci,
@@ -44,6 +46,18 @@ struct Bench {
     msis: Msis,
     /// The far end of a network device's wire.
     wire: Option<UnixDatagram>,
+    /// Whether to wait for the device after every write.
+    settles: bool,
+}
+
+/// `len` bytes of the device's addresses from `iova(at)`, at `gpa`.
+const fn mapping(at: u64, len: u64, gpa: u64) -> Mapping {
+    Mapping {
+        iova: iova(at),
+        len,
+        gpa,
+        perm: Permissions::ReadWrite,
+    }
 }
 
 impl Bench {
@@ -52,20 +66,32 @@ impl Bench {
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
         let (irq, msis) = recording_irq();
         let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq, Seccomp::On).unwrap();
-        let mut requesters = Vec::new();
-        dev.requesters(Bdf::new(0, 0, 0), &mut requesters);
-        requesters[0].1.set([Mapping {
-            iova: IOVA,
-            len: HOST_SIZE,
-            gpa: HOST,
-            perm: Permissions::ReadWrite,
-        }]);
-        Self {
+        let bench = Self {
             dev,
             mem,
             msis,
             wire: None,
-        }
+            settles: true,
+        };
+        bench.requester().set([mapping(HOST, HOST_SIZE, HOST)]);
+        bench
+    }
+
+    fn requester(&self) -> Arc<Requester> {
+        let mut requesters = Vec::new();
+        self.dev.requesters(Bdf::new(0, 0, 0), &mut requesters);
+        requesters.remove(0).1
+    }
+
+    /// Has the device reach the page at `at` at `gpa`, or nowhere.
+    fn remap(&self, at: u64, gpa: Option<u64>) {
+        let end = at + PAGE;
+        let rest = [
+            mapping(HOST, at - HOST, HOST),
+            mapping(end, HOST + HOST_SIZE - end, end),
+        ];
+        let page = gpa.map(|gpa| mapping(at, PAGE, gpa));
+        self.requester().set(rest.into_iter().chain(page));
     }
 
     fn access(&mut self, addr: u64, be: u8, access: Access<'_>) {
@@ -77,7 +103,7 @@ impl Bench {
         };
         let write = access.is_write();
         self.dev.memory_request(addr + at, access);
-        if write {
+        if write && self.settles {
             self.dev.settle();
         }
     }
@@ -328,6 +354,36 @@ mod net_device {
         assert!((0..size).all(|_| !add()));
         assert!(add());
     }
+
+    /// A driver, and the page of the receive buffer the device holds.
+    fn holding() -> (Driver<Bench>, u64) {
+        let mut d = Driver::ready(net_bench(), REQUIRED | bit(VIRTIO_NET_F_MRG_RXBUF));
+        let at = d.alloc(PAGE, PAGE);
+        d.add(RXQ, &[Buf::writable(at, PAGE as u32)]);
+        d.kick(RXQ);
+        (d, at)
+    }
+
+    const FRAME: [u8; 60] = [0x5a; 60];
+
+    #[test]
+    fn a_held_buffer_follows_its_mapping() {
+        let (mut d, at) = holding();
+        let new = d.alloc(PAGE, PAGE);
+        d.dev.remap(at, Some(new));
+        d.dev.arrive(&FRAME);
+        assert_eq!(d.mem(at, PAGE as usize), [0; PAGE as usize]);
+        assert_eq!(d.mem(new + VNET_HDR_LEN as u64, FRAME.len()), FRAME);
+    }
+
+    #[test]
+    fn a_held_buffer_no_longer_mapped_breaks_the_ring() {
+        let (mut d, at) = holding();
+        d.dev.remap(at, None);
+        d.dev.arrive(&FRAME);
+        assert_eq!(d.mem(at, PAGE as usize), [0; PAGE as usize]);
+        assert_ne!(d.status() & VIRTIO_CONFIG_S_NEEDS_RESET, 0);
+    }
 }
 
 mod two_pair_net_device {
@@ -362,6 +418,46 @@ mod blk_device {
 
     virtio_host::virtio_conformance!(VIRTIO);
     virtio_host::virtio_blk_tests!(on_disk(disk_bench));
+
+    /// Once an unmapping returns, no request reaches what it unmapped.
+    #[test]
+    fn an_unmapping_waits_for_requests_in_flight() {
+        let config = config::Disk {
+            path: "pipe".into(),
+            readonly: true,
+            queues: 1.try_into().unwrap(),
+            serial: None,
+        };
+        // A read waits for the test to write.
+        let (file, disk) = std::io::pipe().unwrap();
+        let file = File::from(OwnedFd::from(file));
+        let blk = Blk::with(&config, file, SECTOR as u64).unwrap();
+        let mut bench = Bench::new(Box::new(blk));
+        bench.settles = false;
+        let mut d = Driver::ready(bench, REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX));
+        // Closed before the device waits for the read, if the test fails.
+        let mut disk = disk;
+        let buf = d.buffer(SECTOR, true);
+        let bufs = [d.header(VIRTIO_BLK_T_IN, 0), buf, d.status_buf()];
+        d.add(0, &bufs);
+        d.kick(0);
+        let taken = d.vqs[0].avail_event();
+        while d.mem(taken, 2) != [1, 0] {
+            std::thread::yield_now();
+        }
+
+        let requester = d.dev.requester();
+        let (tx, unmapped) = mpsc::channel();
+        std::thread::spawn(move || {
+            requester.set([]);
+            tx.send(()).unwrap();
+        });
+        let early = unmapped.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "the read may still write");
+        disk.write_all(&[7; SECTOR]).unwrap();
+        unmapped.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(d.mem(buf.addr, SECTOR), [7; SECTOR]);
+    }
 }
 
 mod iommu_device {

@@ -14,7 +14,7 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
@@ -43,6 +43,16 @@ impl Memory {
         self.translated.iommu()
     }
 
+    /// Begins I/O that keeps the host's addresses of what it looks up.
+    pub fn begin(&self) -> InFlight {
+        let requester = Arc::clone(self.iommu());
+        let mut io = requester.in_flight.lock().unwrap();
+        let epoch = io.epoch;
+        io.count[parity(epoch)] += 1;
+        drop(io);
+        InFlight { requester, epoch }
+    }
+
     fn now(&self) -> &IommuMemory<GuestMemoryMmap, Requester> {
         if self.iommu().bypass.load(Ordering::Acquire) {
             &self.direct
@@ -68,6 +78,47 @@ impl GuestMemory for Memory {
     ) -> GuestMemoryResult<impl GuestMemorySliceIterator<'_, ()>> {
         self.now().get_slices(addr, count, access)
     }
+}
+
+/// I/O that has begun: until this drops, no change that takes a mapping
+/// away returns, so what the I/O looked up stays the function's to reach.
+#[derive(Debug)]
+pub struct InFlight {
+    requester: Arc<Requester>,
+    epoch: u64,
+}
+
+impl InFlight {
+    /// Changes when a mapping is taken away: what was looked up in another
+    /// epoch may no longer be the function's to reach.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut io = self.requester.in_flight.lock().unwrap();
+        let count = &mut io.count[parity(self.epoch)];
+        *count -= 1;
+        // A change waits for this epoch only once it has begun the next.
+        if *count == 0 && io.epoch != self.epoch {
+            self.requester.drained.notify_all();
+        }
+    }
+}
+
+const fn parity(epoch: u64) -> usize {
+    (epoch % 2) as usize
+}
+
+/// How much I/O is in flight. A change waits only for what began before it,
+/// however much begins meanwhile.
+#[derive(Debug, Default)]
+struct Epochs {
+    epoch: u64,
+    /// Of the I/O begun in this epoch and the one before, by parity.
+    count: [usize; 2],
 }
 
 /// For a device whose DMA the VMM does.
@@ -117,6 +168,9 @@ pub struct Requester {
     ats: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
     mappings_max: usize,
+    in_flight: Mutex<Epochs>,
+    /// No I/O of some epoch is left.
+    drained: Condvar,
 }
 
 #[derive(Debug)]
@@ -138,6 +192,8 @@ impl Requester {
             bypass: AtomicBool::new(false),
             ats: AtomicBool::new(false),
             device_tlb: None,
+            in_flight: Mutex::default(),
+            drained: Condvar::new(),
         };
         r.bypass();
         r
@@ -230,10 +286,13 @@ impl Requester {
             .filter(|&(iova, m)| now.get(iova) != Some(m))
             .map(|(&iova, _)| iova)
             .collect();
-        for iova in stale {
-            if let Some(m) = s.mappings.remove(&iova) {
+        for iova in &stale {
+            if let Some(m) = s.mappings.remove(iova) {
                 self.remove(s, &m);
             }
+        }
+        if !stale.is_empty() {
+            self.drain(s);
         }
         for m in now.into_values() {
             if s.mappings.contains_key(&m.iova) {
@@ -257,7 +316,17 @@ impl Requester {
         let mut s = self.translate_from_now();
         if let Some(m) = s.mappings.remove(&iova) {
             self.remove(&mut s, &m);
+            self.drain(&s);
         }
+    }
+
+    /// Waits for the I/O that may have looked up a mapping since removed.
+    /// One change at a time, so the epoch before this one has none left.
+    fn drain(&self, _: &State) {
+        let mut io = self.in_flight.lock().unwrap();
+        let before = parity(io.epoch);
+        io.epoch += 1;
+        drop(self.drained.wait_while(io, |io| io.count[before] > 0));
     }
 
     fn add(&self, s: &mut State, m: Mapping) {
