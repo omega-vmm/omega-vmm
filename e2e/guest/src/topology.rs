@@ -6,8 +6,8 @@
 
 use crate::check::expect;
 use crate::pci;
-use crate::sys::attr;
-use anyhow::Result;
+use crate::sys::{attr, output};
+use anyhow::{Context, Result};
 use std::path::Path;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 
@@ -67,6 +67,14 @@ pub fn run(shape: &Shape, distance: u8) -> Result<()> {
     each("L3 sharing", "cache/index3/shared_cpu_list", &|n| {
         list(first(n, die), die)
     })?;
+
+    // `_OSC` grants what the root ports have, of all that Linux asks for.
+    let log = output("busybox", &["dmesg"])?;
+    let controls = (log.lines())
+        .find_map(|l| l.split_once("_OSC: OS now controls "))
+        .context("no controls granted by _OSC")?;
+    let has = "[PCIeHotplug PME AER PCIeCapability]";
+    expect("_OSC controls", controls.1.trim(), has)?;
 
     let nodes = Path::new("/sys/devices/system/node");
     expect(

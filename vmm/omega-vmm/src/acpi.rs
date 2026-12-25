@@ -9,7 +9,6 @@ use crate::layout::{
 };
 use crate::numa::Node;
 use crate::topology::Topology;
-use acpi_tables::Aml;
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
@@ -22,6 +21,7 @@ use acpi_tables::sdt::Sdt;
 use acpi_tables::srat::MemoryAffinity;
 use acpi_tables::viot::{PciDevice, PciRange, VIOT, VirtIoPciIommu};
 use acpi_tables::xsdt::XSDT;
+use acpi_tables::{Aml, AmlSink};
 use anyhow::{Result, ensure};
 use std::ops::{Range, RangeInclusive};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -31,6 +31,16 @@ const OEM: [u8; 6] = *b"OMEGA ";
 const TABLE: [u8; 8] = *b"OMEGAVMM";
 /// What a power button is notified of when pressed.
 const BUTTON_PRESSED: u8 = 0x80;
+/// The `_OSC` UUID of a PCI host bridge (PCI Firmware 3.3, 4.5.1).
+const HOST_BRIDGE_UUID: &str = "33DB4D5B-1FF7-401C-9657-7441C03DD766";
+/// The controls in `_OSC`'s third DW that the OS may have: native hot-plug,
+/// power management events, Advanced Error Reporting and the PCI Express
+/// Capability. Not SHPC hot-plug, LTR or DPC, which nothing here has.
+const OSC_CONTROLS: u32 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4;
+/// `_OSC`'s first DW, as it returns: what was wrong with the request.
+const OSC_UNRECOGNIZED_UUID: u32 = 1 << 2;
+const OSC_UNRECOGNIZED_REVISION: u32 = 1 << 3;
+const OSC_CAPABILITIES_MASKED: u32 = 1 << 4;
 const NO_VGA: u16 = 1 << 2;
 const NO_CMOS_RTC: u16 = 1 << 5;
 
@@ -227,6 +237,50 @@ const fn share(window: &Range<u64>, i: usize, n: usize) -> Range<u64> {
     start..start + len
 }
 
+/// A host bridge's `_OSC` method: `Arg0` is the UUID, `Arg1` the revision
+/// and `Arg3` the capabilities, which it returns.
+struct Osc;
+
+impl Aml for Osc {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        let (status, control) = (aml::Path::new("CDW1"), aml::Path::new("CDW3"));
+        let (uuid, revision, capabilities) = (aml::Arg(0), aml::Arg(1), aml::Arg(3));
+        let granted = aml::Local(0);
+
+        let set = |bit: &'static u32| aml::Or::new(&status, &status, bit);
+        let [unknown_uuid, unknown_revision, masked] = [
+            set(&OSC_UNRECOGNIZED_UUID),
+            set(&OSC_UNRECOGNIZED_REVISION),
+            set(&OSC_CAPABILITIES_MASKED),
+        ];
+        let host_bridge = aml::Uuid::new(HOST_BRIDGE_UUID);
+        aml::Method::new(
+            "_OSC".into(),
+            4,
+            true,
+            vec![
+                &aml::CreateDWordField::new(&status, &capabilities, &aml::ZERO),
+                &aml::If::new(
+                    &aml::Equal::new(&uuid, &host_bridge),
+                    vec![
+                        &aml::CreateDWordField::new(&control, &capabilities, &8_u8),
+                        &aml::If::new(
+                            &aml::NotEqual::new(&revision, &aml::ONE),
+                            vec![&unknown_revision],
+                        ),
+                        &aml::And::new(&granted, &control, &OSC_CONTROLS),
+                        &aml::If::new(&aml::NotEqual::new(&granted, &control), vec![&masked]),
+                        &aml::Store::new(&control, &granted),
+                    ],
+                ),
+                &aml::Else::new(vec![&unknown_uuid]),
+                &aml::Return::new(&capabilities),
+            ],
+        )
+        .to_aml_bytes(sink);
+    }
+}
+
 fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bool) -> Sdt {
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
     for (i, (node, buses)) in host_bridges.iter().enumerate() {
@@ -255,9 +309,7 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
         }
         let crs = aml::ResourceTemplate::new(crs);
         let (uid, bbn, pxm) = (i, *buses.start(), u32::from(*node));
-        // The OS gets every control it asks for: native hot-plug, AER, PME.
-        let capabilities = aml::Return::new(&aml::Arg(3));
-        let osc = aml::Method::new("_OSC".into(), 4, false, vec![&capabilities]);
+        let osc = Osc;
         let hid = aml::Name::new("_HID".into(), &aml::EISAName::new("PNP0A08"));
         let cid = aml::Name::new("_CID".into(), &aml::EISAName::new("PNP0A03"));
         let uid = aml::Name::new("_UID".into(), &uid);
