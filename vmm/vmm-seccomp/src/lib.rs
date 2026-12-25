@@ -12,19 +12,20 @@
 #![deny(missing_docs)]
 
 use libc::{
-    AF_UNIX, F_DUPFD_CLOEXEC, F_GETFD, FIONBIO, FIONREAD, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
-    SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime, SYS_clock_nanosleep, SYS_clone, SYS_clone3,
-    SYS_close, SYS_connect, SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_wait, SYS_eventfd2,
-    SYS_exit, SYS_exit_group, SYS_fcntl, SYS_fstat, SYS_futex, SYS_getdents64, SYS_getpeername,
-    SYS_getpid, SYS_getrandom, SYS_getsockname, SYS_getsockopt, SYS_gettid, SYS_gettimeofday,
-    SYS_io_uring_enter, SYS_io_uring_register, SYS_io_uring_setup, SYS_ioctl, SYS_listen,
-    SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect, SYS_mremap, SYS_munmap, SYS_newfstatat,
-    SYS_openat, SYS_poll, SYS_prctl, SYS_pread64, SYS_pwrite64, SYS_read, SYS_readlink, SYS_readv,
-    SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall, SYS_rseq, SYS_rt_sigaction, SYS_rt_sigprocmask,
+    AF_UNIX, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FIONBIO, FIONREAD, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime, SYS_clock_nanosleep,
+    SYS_clone, SYS_clone3, SYS_close, SYS_connect, SYS_epoll_create1, SYS_epoll_ctl,
+    SYS_epoll_pwait, SYS_epoll_wait, SYS_eventfd2, SYS_exit, SYS_exit_group, SYS_fcntl, SYS_fstat,
+    SYS_futex, SYS_getdents64, SYS_getpeername, SYS_getpid, SYS_getrandom, SYS_getsockname,
+    SYS_getsockopt, SYS_gettid, SYS_gettimeofday, SYS_io_uring_enter, SYS_io_uring_register,
+    SYS_io_uring_setup, SYS_ioctl, SYS_listen, SYS_lseek, SYS_lstat, SYS_madvise, SYS_mmap,
+    SYS_mprotect, SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_open, SYS_openat, SYS_poll,
+    SYS_prctl, SYS_pread64, SYS_pwrite64, SYS_read, SYS_readlink, SYS_readv, SYS_recvfrom,
+    SYS_recvmsg, SYS_restart_syscall, SYS_rseq, SYS_rt_sigaction, SYS_rt_sigprocmask,
     SYS_rt_sigreturn, SYS_sched_getaffinity, SYS_sched_yield, SYS_seccomp, SYS_sendmmsg,
     SYS_sendmsg, SYS_sendto, SYS_set_robust_list, SYS_setsockopt, SYS_shutdown, SYS_sigaltstack,
-    SYS_socket, SYS_stat, SYS_statx, SYS_tgkill, SYS_uname, SYS_unlink, SYS_write, SYS_writev,
-    TCGETS, TCSETS, c_long,
+    SYS_socket, SYS_stat, SYS_statx, SYS_tgkill, SYS_tkill, SYS_uname, SYS_unlink, SYS_write,
+    SYS_writev, TCGETS, TCSETS, TIOCGWINSZ, c_long,
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -116,7 +117,7 @@ const fn ioctl(request: u32) -> Rule {
     Arg(SYS_ioctl, 1, request)
 }
 
-/// What Rust and the C library need to run, log and abort.
+/// What Rust and the C library, glibc or musl, need to run, log and abort.
 const RUNTIME: &[Rule] = &[
     Any(SYS_brk),
     Any(SYS_clock_gettime),
@@ -125,6 +126,7 @@ const RUNTIME: &[Rule] = &[
     Any(SYS_exit),
     Any(SYS_exit_group),
     Arg(SYS_fcntl, 1, F_GETFD as u32),
+    Arg(SYS_fcntl, 1, F_SETFD as u32),
     Any(SYS_futex),
     Any(SYS_getpid),
     Any(SYS_getrandom),
@@ -144,6 +146,7 @@ const RUNTIME: &[Rule] = &[
     Any(SYS_sched_yield),
     Any(SYS_sigaltstack),
     Any(SYS_tgkill),
+    Any(SYS_tkill),
     Any(SYS_write),
     Any(SYS_writev),
 ];
@@ -152,6 +155,7 @@ const RUNTIME: &[Rule] = &[
 const WORKER: &[Rule] = &[
     ioctl(KVM_SIGNAL_MSI),
     Any(SYS_epoll_ctl),
+    Any(SYS_epoll_pwait),
     Any(SYS_epoll_wait),
     Any(SYS_poll),
 ];
@@ -227,6 +231,7 @@ const VMM: &[Rule] = &[
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
     ioctl(TCSETS as u32),
+    ioctl(TIOCGWINSZ as u32),
     ioctl(TUNSETIFF),
     ioctl(TUNSETVNETHDRSZ),
     ioctl(VFIO_DEVICE_GET_INFO),
@@ -246,6 +251,7 @@ const VMM: &[Rule] = &[
     Any(SYS_io_uring_setup),
     Any(SYS_listen),
     Any(SYS_lseek),
+    Any(SYS_lstat),
     Any(SYS_newfstatat),
     Any(SYS_readlink),
     Any(SYS_sendmmsg),
@@ -259,7 +265,7 @@ const VMM: &[Rule] = &[
 /// The C library's allocator reads the number of CPUs from sysfs, and does
 /// without it if it may not: threads that open no files are refused rather
 /// than killed.
-const OPEN: &[Rule] = &[Any(SYS_openat)];
+const OPEN: &[Rule] = &[Any(SYS_open), Any(SYS_openat)];
 
 const WORKERS: [&[Rule]; 6] = [WORKER, BLK, IOMMU, NET, NET_CTRL, VSOCK];
 
