@@ -195,6 +195,32 @@ fn device_requests_route_on_as_they_came() {
             itags: 0x30,
             count: 2,
         },
+        DeviceRequest::Read {
+            requester,
+            tag: 2,
+            addr: 0x8000_0004,
+            len: 0,
+            translated: false,
+        },
+        DeviceRequest::Read {
+            requester,
+            tag: 3,
+            addr: 0x8000_0003,
+            len: 6,
+            translated: false,
+        },
+        DeviceRequest::Error {
+            requester,
+            severity: Severity::Correctable,
+        },
+        DeviceRequest::Error {
+            requester,
+            severity: Severity::NonFatal,
+        },
+        DeviceRequest::Error {
+            requester,
+            severity: Severity::Fatal,
+        },
     ];
     for req in reqs {
         assert_eq!(DeviceRequest::decode(&req.encode()), Ok(req));
@@ -223,4 +249,71 @@ fn translation_completions_carry_one_entry() {
         (ur.status, ur.data.len()),
         (CplStatus::UnsupportedRequest, 0)
     );
+}
+
+/// 2.2.8.3: `ERR_FATAL` is 0x33, not the code after `ERR_NONFATAL`.
+#[test]
+fn error_messages_are_routed_to_the_root_complex() {
+    let error = DeviceRequest::Error {
+        requester: Bdf::new(2, 0, 1),
+        severity: Severity::Fatal,
+    };
+    assert_eq!(error.encode(), [0x3000_0000, 0x0201_0033, 0, 0]);
+}
+
+#[test]
+fn only_non_posted_requests_are_completed_with_ur() {
+    let dev = Bdf::new(2, 0, 1);
+    let tlp = |dw0| vec![dw0, 0x0201_050f, 0x1000, 0, 0];
+    for (dw0, name) in [
+        (0x0100_0001, "MRdLk"),
+        (0x0200_0001, "IORd"),
+        (0x4200_0001, "IOWr"),
+        (0x0500_0001, "CfgRd1"),
+        (0x4c00_0001, "FetchAdd"),
+        (0x4d00_0001, "Swap"),
+        (0x4e00_0002, "CAS"),
+        (0x5b00_0001, "DMWr"),
+    ] {
+        let cpl = unsupported_request(crate::ROOT, &tlp(dw0)).expect(name);
+        let cpl = Completion::decode(&cpl).unwrap();
+        let ur = CplStatus::UnsupportedRequest;
+        assert_eq!((cpl.status, cpl.requester, cpl.tag), (ur, dev, 5), "{name}");
+        assert_eq!(cpl.byte_count, 4, "{name}");
+    }
+    for (dw0, name) in [
+        (0x3000_0000, "Msg"),
+        (0x4000_0001, "MWr"),
+        (0x0a00_0000, "Cpl"),
+        (0x8c00_0000, "a prefix"),
+    ] {
+        assert_eq!(unsupported_request(crate::ROOT, &tlp(dw0)), None, "{name}");
+    }
+}
+
+#[test]
+fn a_completion_holds_whole_dws() {
+    let (dev, root) = (Bdf::new(2, 0, 1), crate::ROOT);
+    let data: Vec<u8> = (1..=5).collect();
+    let cpls = read_completions(root, dev, 1, 0x103d, &data);
+    let cpls: Vec<_> = (cpls.iter())
+        .map(|c| Completion::decode(c).unwrap())
+        .collect();
+    let fields = |c: &Completion| (c.lower_addr, c.byte_count, c.data.clone());
+    assert_eq!(fields(&cpls[0]), (0x3d, 5, vec![0x0302_0100]));
+    assert_eq!(fields(&cpls[1]), (0x40, 2, vec![0x0000_0504]));
+    assert_eq!(cpls.len(), 2);
+}
+
+#[test]
+fn poisoned_writes_are_told_apart() {
+    let write = DeviceRequest::Write {
+        requester: Bdf::new(2, 0, 1),
+        addr: 0x1000,
+        data: vec![1; 4],
+        translated: false,
+    };
+    let mut tlp = write.encode();
+    tlp[0] |= 1 << 14;
+    assert_eq!(DeviceRequest::decode(&tlp), Err(DecodeError::Poisoned(tlp)));
 }

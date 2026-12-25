@@ -4,6 +4,7 @@
 //! and Invalidate Requests. Requests for a peer's BAR route to it.
 
 use log::warn;
+use pci_spec::aer::Severity;
 use pci_spec::{self as spec, sriov};
 use pcie_link::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
@@ -11,16 +12,19 @@ use pcie_link::{Addr, DownstreamPort, Host, Route};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, Permissions};
 use vmm_pci::config_space::{copy_lanes, lanes};
 use vmm_pci::dma::{self, DeviceTlb, Requester};
 use vmm_pci::routing::{self, AcsViolation, Destination, Routing};
-use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
+use vmm_pci::{Access, Bdf, ConfigRequest, ErrorMessage, Irq, PciDevice};
 
 /// How long a device that is still starting has to listen.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most Error Messages that wait for the hierarchy to route them: a
+/// root port only keeps the first of each severity, and whether more came.
+const ERRORS_MAX: usize = 64;
 
 #[derive(Debug)]
 pub struct LinkDevice {
@@ -30,6 +34,8 @@ pub struct LinkDevice {
     /// The function numbers of the PFs: 0, and those the guest has found.
     pfs: BTreeSet<u8>,
     functions: Arc<Functions>,
+    /// The Error Messages the device has sent, yet to be routed.
+    errors: Arc<Mutex<Vec<ErrorMessage>>>,
 }
 
 /// Guest memory as each function reaches it, by function number: the
@@ -63,6 +69,7 @@ struct Upstream {
     ram: GuestMemoryMmap,
     irq: Irq,
     msi: RangeInclusive<u64>,
+    errors: Arc<Mutex<Vec<ErrorMessage>>>,
     events: Box<dyn Fn(Event) + Send>,
 }
 
@@ -73,6 +80,13 @@ pub enum Event {
     /// The far end closed the link.
     Gone,
     AcsViolation(AcsViolation),
+    /// The device sent an Error Message, for `route_errors` to route.
+    Error,
+    /// `port` received a poisoned TLP of `header`.
+    Poisoned {
+        port: String,
+        header: [u32; 4],
+    },
 }
 
 impl Upstream {
@@ -224,6 +238,24 @@ impl Host for Upstream {
         }
     }
 
+    fn error(&mut self, source: Bdf, severity: Severity) {
+        let mut errors = self.errors.lock().unwrap();
+        if errors.len() < ERRORS_MAX {
+            errors.push(ErrorMessage { severity, source });
+            drop(errors);
+            (self.events)(Event::Error);
+        }
+    }
+
+    fn poisoned(&mut self, tlp: &[u32]) {
+        let link = self.link.get().and_then(Weak::upgrade);
+        let routing = self.routing.read().unwrap();
+        if let Some(port) = link.and_then(|link| routing.port(&link).map(str::to_owned)) {
+            let header = tlp::header(tlp);
+            (self.events)(Event::Poisoned { port, header });
+        }
+    }
+
     fn link_down(&mut self) {
         (self.events)(Event::Gone);
     }
@@ -231,7 +263,8 @@ impl Host for Upstream {
 
 impl LinkDevice {
     /// A write to `msi` is an interrupt. Calls `events`, from another
-    /// thread, if the far end closes the link or a port blocks a request.
+    /// thread, if the far end closes the link, a port blocks a request or
+    /// the device has an error.
     /// The device's requests for its peers route as `routing` says.
     pub fn connect(
         addr: Addr,
@@ -242,6 +275,7 @@ impl LinkDevice {
         events: Box<dyn Fn(Event) + Send>,
     ) -> io::Result<Self> {
         let functions = Arc::new(Functions::default());
+        let errors = Arc::default();
         let this = Arc::new(OnceLock::new());
         let up = Upstream {
             link: Arc::clone(&this),
@@ -250,6 +284,7 @@ impl LinkDevice {
             ram: ram.clone(),
             irq,
             msi,
+            errors: Arc::clone(&errors),
             events,
         };
         let link = DownstreamPort::connect(&addr, CONNECT_TIMEOUT, up)
@@ -263,6 +298,7 @@ impl LinkDevice {
             ram: ram.clone(),
             pfs: BTreeSet::from([0]),
             functions,
+            errors,
         })
     }
 
@@ -304,10 +340,10 @@ impl LinkDevice {
         }
     }
 
-    /// The completion, if successful.
+    /// The completion, if successful and its data sound.
     fn request(&self, req: &Request) -> Option<Completion> {
         match self.link.request(req) {
-            Ok(cpl) if cpl.status == CplStatus::Success => Some(cpl),
+            Ok(cpl) if cpl.status == CplStatus::Success && !cpl.poisoned => Some(cpl),
             Ok(_) => None,
             Err(e) => {
                 warn!("{}: {req}: {e}", self.addr);
@@ -381,6 +417,7 @@ impl PciDevice for LinkDevice {
         }
         let mut functions = self.functions.write().unwrap();
         functions.retain(|f, _| self.pfs.contains(f));
+        self.errors.lock().unwrap().clear();
     }
 
     fn present(&self) -> bool {
@@ -389,6 +426,10 @@ impl PciDevice for LinkDevice {
 
     fn routing(&self) -> Option<routing::Node> {
         Some(routing::Node::Link(Arc::clone(&self.link)))
+    }
+
+    fn route_errors(&mut self, _at: Bdf, out: &mut Vec<ErrorMessage>) {
+        out.append(&mut self.errors.lock().unwrap());
     }
 
     fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {

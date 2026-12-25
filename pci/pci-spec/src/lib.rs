@@ -57,6 +57,9 @@ pub const STATUS_SIGNALED_TARGET_ABORT: u32 = 1 << 27;
 /// Signaled System Error in Status; Received System Error in Secondary
 /// Status.
 pub const STATUS_SYSTEM_ERROR: u32 = 1 << 30;
+/// Status or Secondary Status, in its register's upper half: Detected
+/// Parity Error, a poisoned TLP received.
+pub const STATUS_DETECTED_PARITY_ERROR: u32 = 1 << 31;
 /// Bridge Control: SERR# Enable.
 pub const BRIDGE_SERR: u32 = 1 << 17;
 /// Header Type, without its Multi-Function Device bit.
@@ -275,6 +278,16 @@ pub mod aer {
         pub const ADVISORY_NON_FATAL_ERROR: u32 = 1 << 13;
         pub const CORRECTED_INTERNAL_ERROR: u32 = 1 << 14;
         pub const HEADER_LOG_OVERFLOW: u32 = 1 << 15;
+    }
+
+    /// The severity of an error, which each Error Message is for (PCI
+    /// Express Base 6.2.2).
+    #[expect(missing_docs, reason = "each is the severity the specification names")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Severity {
+        Correctable,
+        NonFatal,
+        Fatal,
     }
 
     /// An error a port can detect: one of the bits of Correctable or

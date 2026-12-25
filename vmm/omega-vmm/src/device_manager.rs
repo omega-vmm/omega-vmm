@@ -17,7 +17,7 @@ use vmm_pci::config_space::PortType;
 use vmm_pci::dma::mappings_max;
 use vmm_pci::port::{self, Port};
 use vmm_pci::root::RootComplex;
-use vmm_pci::routing::{AcsViolation, Routing};
+use vmm_pci::routing::Routing;
 use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Count, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::{Event, LinkDevice};
@@ -83,7 +83,7 @@ pub(crate) struct DeviceManager {
     /// How requests from the devices on links route, for their links.
     routing: Arc<RwLock<Routing>>,
     /// What devices on links signal: one may be gone without being
-    /// unplugged, or a port blocked its request.
+    /// unplugged, have an error, or a port blocked its request.
     events: Sender<Event>,
     /// For the devices' workers.
     seccomp: Seccomp,
@@ -95,7 +95,7 @@ pub(crate) struct DeviceManager {
 
 impl DeviceManager {
     /// With a thread that empties the slots of devices that are gone, and
-    /// has ports log the ACS Violations they detect.
+    /// has ports log and route the errors of devices on links.
     pub(crate) fn new(
         irq: Irq,
         mem: GuestMemoryMmap,
@@ -114,7 +114,13 @@ impl DeviceManager {
                     };
                     match event {
                         Event::Gone => dm.detect_removals(),
-                        Event::AcsViolation(v) => dm.acs_violation(&v),
+                        Event::AcsViolation(v) => dm.port_error(&v.port, |port| {
+                            port.acs_violation(v.header, v.completed);
+                        }),
+                        Event::Poisoned { port, header } => {
+                            dm.port_error(&port, |port| port.poisoned(header));
+                        }
+                        Event::Error => dm.root.lock().unwrap().route_errors(),
                     }
                 }
             });
@@ -147,10 +153,11 @@ impl DeviceManager {
         self.sync(&root);
     }
 
-    fn acs_violation(&self, v: &AcsViolation) {
+    /// Has port `id` log an error, and routes the message it sends.
+    fn port_error(&self, id: &str, log: impl FnOnce(&mut Port)) {
         let mut root = self.root.lock().unwrap();
-        if let Some(port) = root.port(&v.port) {
-            port.acs_violation(v.header, v.completed);
+        if let Some(port) = root.port(id) {
+            log(port);
             root.route_errors();
         }
     }

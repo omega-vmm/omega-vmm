@@ -1,8 +1,9 @@
 use crate::ROOT;
 use crate::ats::Translation;
-use crate::tlp::{self, Completion, CplStatus, DeviceRequest};
+use crate::tlp::{self, Completion, CplStatus, DecodeError, DeviceRequest};
 use log::{debug, warn};
 use pci_spec::Bdf;
+use pci_spec::aer::Severity;
 
 /// Where the hierarchy above a link sends a memory request from below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,14 @@ pub trait Host {
     fn invalidated(&mut self, requester: Bdf, itags: u32) {
         warn!("unexpected Invalidate Completion from {requester} itags {itags:#x}");
     }
+    /// `source` sent an Error Message for an error of `severity`.
+    fn error(&mut self, source: Bdf, severity: Severity) {
+        warn!("dropped: {severity:?} Error Message from {source}");
+    }
+    /// `tlp` came with data that is corrupt, which goes no further.
+    fn poisoned(&mut self, tlp: &[u32]) {
+        _ = tlp;
+    }
     /// The link went down without the port taking it down.
     fn link_down(&mut self) {}
 }
@@ -66,8 +75,19 @@ pub trait Host {
 pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
     match DeviceRequest::decode(tlp) {
         Ok(req) => complete(host, &req),
-        Err(e) => {
-            warn!("dropped: {e}");
+        Err(e) => refuse(host, &e),
+    }
+}
+
+/// Returns the completion to send back for what is no `DeviceRequest`. A
+/// Malformed TLP gets none (2.3.1).
+pub(crate) fn refuse<H: Host + ?Sized>(host: &mut H, e: &DecodeError) -> Vec<Vec<u32>> {
+    warn!("dropped: {e}");
+    match e {
+        DecodeError::Malformed(_) => Vec::new(),
+        DecodeError::Unexpected(tlp) => tlp::unsupported_request(ROOT, tlp).into_iter().collect(),
+        DecodeError::Poisoned(tlp) => {
+            host.poisoned(tlp);
             Vec::new()
         }
     }
@@ -140,6 +160,10 @@ pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> V
         } => {
             host.invalidated(requester, itags);
         }
+        DeviceRequest::Error {
+            requester,
+            severity,
+        } => host.error(requester, severity),
     }
     Vec::new()
 }
@@ -159,7 +183,7 @@ fn failed(req: &DeviceRequest, status: CplStatus) -> Vec<Vec<u32>> {
     let cpl = Completion {
         completer: ROOT,
         status,
-        byte_count: len as u16,
+        byte_count: len.max(1) as u16,
         requester,
         tag,
         lower_addr: addr as u8,

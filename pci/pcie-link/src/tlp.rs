@@ -3,6 +3,7 @@
 
 use crate::ats::{self, Translation};
 use pci_spec::Bdf;
+use pci_spec::aer::Severity;
 use std::fmt;
 use std::ops::Range;
 
@@ -75,20 +76,44 @@ pub const FMT_PREFIX: u32 = 0b100;
 
 /// Type: a Memory Read or Write.
 pub const TYPE_MEM: u32 = 0b00000;
+/// Type: a locked Memory Read.
+pub const TYPE_MEM_LOCKED: u32 = 0b00001;
+/// Type: an I/O Read or Write.
+pub const TYPE_IO: u32 = 0b00010;
 /// Type: a Type 0 Configuration Read or Write.
 pub const TYPE_CFG0: u32 = 0b00100;
+/// Type: a Type 1 Configuration Read or Write.
+pub const TYPE_CFG1: u32 = 0b00101;
 /// Type: a Completion.
 pub const TYPE_CPL: u32 = 0b01010;
+/// Type: a `FetchAdd` `AtomicOp`.
+pub const TYPE_FETCH_ADD: u32 = 0b01100;
+/// Type: a `Swap` `AtomicOp`.
+pub const TYPE_SWAP: u32 = 0b01101;
+/// Type: a `CAS` `AtomicOp`.
+pub const TYPE_CAS: u32 = 0b01110;
+/// Type: a Deferrable Memory Write.
+pub const TYPE_DEFERRABLE_MEM: u32 = 0b11011;
 /// Type: a Message, its routing in bits 2:0.
 pub const TYPE_MSG: u32 = 0b10000;
+/// A Message's routing: to the Root Complex.
+pub const ROUTE_TO_ROOT: u32 = 0b000;
 /// A Message's routing: by ID.
 pub const ROUTE_BY_ID: u32 = 0b010;
+/// Type: a Message routed to the Root Complex.
+pub const TYPE_MSG_ROOT: u32 = TYPE_MSG | ROUTE_TO_ROOT;
 /// Type: a Message routed by ID.
 pub const TYPE_MSG_ID: u32 = TYPE_MSG | ROUTE_BY_ID;
 /// Message Code: Invalidate Request.
 pub const INVALIDATE_REQUEST: u8 = 0x01;
 /// Message Code: Invalidate Completion.
 pub const INVALIDATE_COMPLETION: u8 = 0x02;
+/// Message Code: `ERR_COR`.
+pub const ERR_COR: u8 = 0x30;
+/// Message Code: `ERR_NONFATAL`.
+pub const ERR_NONFATAL: u8 = 0x31;
+/// Message Code: `ERR_FATAL`.
+pub const ERR_FATAL: u8 = 0x33;
 /// Address Type, in DW0 bits 11:10: a Translation Request.
 pub const AT_TRANSLATION_REQUEST: u32 = 0b01;
 /// Address Type: translated.
@@ -508,8 +533,8 @@ impl fmt::Display for Request {
 
 /// A request the device makes, as `pcie_rq` sends them.
 ///
-/// Memory reads are of whole DWs; writes are of the bytes their byte
-/// enables select, which must be contiguous.
+/// Memory reads are of the bytes from the first their byte enables select
+/// to the last; writes are of those they select, which must be contiguous.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceRequest {
     /// A Memory Read.
@@ -520,7 +545,8 @@ pub enum DeviceRequest {
         tag: u8,
         /// The address of its first byte.
         addr: u64,
-        /// Its bytes.
+        /// Its bytes: 0 to flush the writes before it, which a completion
+        /// with a DW of no meaning answers.
         len: usize,
         /// The address is one a Translation Agent gave.
         translated: bool,
@@ -557,6 +583,13 @@ pub enum DeviceRequest {
         /// The Completion Count.
         count: u8,
     },
+    /// An Error Message: `ERR_COR`, `ERR_NONFATAL` or `ERR_FATAL`.
+    Error {
+        /// The Requester ID.
+        requester: Bdf,
+        /// The error's severity.
+        severity: Severity,
+    },
 }
 
 impl DeviceRequest {
@@ -568,22 +601,8 @@ impl DeviceRequest {
         };
         let h = Header::decode(dw0, dw1);
         let (fmt, requester) = (h.dw0.fmt, h.requester);
-        if h.dw0.ty == TYPE_MSG_ID && h.code() == INVALIDATE_COMPLETION {
-            let &[_, _, dw2, itags] = dws else {
-                return Err(malformed());
-            };
-            if fmt != FMT_4DW || h.dw0.length != 0 {
-                return Err(malformed());
-            }
-            let count = match dw2 & 7 {
-                0 => 8,
-                n => n as u8,
-            };
-            return Ok(Self::InvalidateCompletion {
-                requester,
-                itags,
-                count,
-            });
+        if h.dw0.ty & 0b11000 == TYPE_MSG {
+            return Self::decode_message(&h, dws);
         }
         if h.dw0.ty != TYPE_MEM || fmt & !(FMT_4DW | FMT_DATA) != 0 {
             return Err(DecodeError::Unexpected(dws.to_vec()));
@@ -591,7 +610,7 @@ impl DeviceRequest {
         let len = h.dw0.dws();
         let hdr = h.dw0.header_dws();
         let (first_be, last_be) = (h.first_be(), h.last_be());
-        if dws.len() < hdr || (len == 1) != (last_be == 0) {
+        if dws.len() < hdr || (len == 1) != (last_be == 0) || len > 1 && first_be == 0 {
             return Err(malformed());
         }
         let addr_lo = dws[hdr - 1];
@@ -623,19 +642,27 @@ impl DeviceRequest {
             return Err(malformed());
         }
         if !h.dw0.has_data() {
-            if !payload.is_empty() || first_be != 0xf || len > 1 && last_be != 0xf {
+            if !payload.is_empty() {
                 return Err(malformed());
             }
+            let bytes = if first_be == 0 {
+                0
+            } else {
+                byte_count(len, first_be, last_be)
+            };
             return Ok(Self::Read {
                 requester,
                 tag,
-                addr,
-                len: len * 4,
+                addr: addr + u64::from(first_byte(first_be)),
+                len: bytes as usize,
                 translated,
             });
         }
         if payload.len() != len {
             return Err(malformed());
+        }
+        if h.dw0.poisoned {
+            return Err(DecodeError::Poisoned(dws.to_vec()));
         }
         let enabled = |i: &usize| {
             let be = match i / 4 {
@@ -664,6 +691,42 @@ impl DeviceRequest {
 }
 
 impl DeviceRequest {
+    /// The message `dws`, whose header starts with `h`.
+    fn decode_message(h: &Header, dws: &[u32]) -> Result<Self, DecodeError> {
+        let malformed = || DecodeError::Malformed(dws.to_vec());
+        let (fmt, requester) = (h.dw0.fmt, h.requester);
+        if h.dw0.ty == TYPE_MSG_ID && h.code() == INVALIDATE_COMPLETION {
+            let &[_, _, dw2, itags] = dws else {
+                return Err(malformed());
+            };
+            if fmt != FMT_4DW || h.dw0.length != 0 {
+                return Err(malformed());
+            }
+            let count = match dw2 & 7 {
+                0 => 8,
+                n => n as u8,
+            };
+            return Ok(Self::InvalidateCompletion {
+                requester,
+                itags,
+                count,
+            });
+        }
+        if h.dw0.ty == TYPE_MSG_ROOT
+            && fmt == FMT_4DW
+            && let Some(severity) = severity(h.code())
+        {
+            if dws.len() != 4 {
+                return Err(malformed());
+            }
+            return Ok(Self::Error {
+                requester,
+                severity,
+            });
+        }
+        Err(DecodeError::Unexpected(dws.to_vec()))
+    }
+
     /// The Requester ID and address of a memory request, and whether the
     /// address is translated.
     pub const fn memory(&self) -> Option<(Bdf, u64, bool)> {
@@ -680,7 +743,7 @@ impl DeviceRequest {
                 translated,
                 ..
             } => Some((requester, addr, translated)),
-            Self::Translate { .. } | Self::InvalidateCompletion { .. } => None,
+            Self::Translate { .. } | Self::InvalidateCompletion { .. } | Self::Error { .. } => None,
         }
     }
 
@@ -701,7 +764,7 @@ impl DeviceRequest {
     }
 
     /// The TLP, as the hierarchy routes it on to the completer; an Invalidate
-    /// Completion goes to the Root Complex.
+    /// Completion or an Error Message goes to the Root Complex.
     pub fn encode(&self) -> Vec<u32> {
         match *self {
             Self::Read {
@@ -710,7 +773,14 @@ impl DeviceRequest {
                 addr,
                 len,
                 translated,
-            } => at(Request::read(addr, len).encode(requester, tag), translated),
+            } => {
+                let req = if len == 0 {
+                    Request::mem_rd(addr, 0)
+                } else {
+                    Request::read(addr, len)
+                };
+                at(req.encode(requester, tag), translated)
+            }
             Self::Write {
                 requester,
                 addr,
@@ -756,7 +826,38 @@ impl DeviceRequest {
                     itags,
                 ]
             }
+            Self::Error {
+                requester,
+                severity,
+            } => {
+                let header = Header {
+                    dw0: Dw0 {
+                        fmt: FMT_4DW,
+                        ty: TYPE_MSG_ROOT,
+                        ..Dw0::default()
+                    },
+                    requester,
+                    tag: 0,
+                    be: match severity {
+                        Severity::Correctable => ERR_COR,
+                        Severity::NonFatal => ERR_NONFATAL,
+                        Severity::Fatal => ERR_FATAL,
+                    },
+                };
+                let [dw0, dw1] = header.encode();
+                vec![dw0, dw1, 0, 0]
+            }
         }
+    }
+}
+
+/// What the Error Message of Message Code `code` is for.
+const fn severity(code: u8) -> Option<Severity> {
+    match code {
+        ERR_COR => Some(Severity::Correctable),
+        ERR_NONFATAL => Some(Severity::NonFatal),
+        ERR_FATAL => Some(Severity::Fatal),
+        _ => None,
     }
 }
 
@@ -816,6 +917,10 @@ impl fmt::Display for DeviceRequest {
                 f,
                 "Invalidate Completion from {requester} itags {itags:#010x} of {count}"
             ),
+            Self::Error {
+                requester,
+                severity,
+            } => write!(f, "{severity:?} Error Message from {requester}"),
         }
     }
 }
@@ -929,7 +1034,7 @@ pub fn is_completion(tlp: &[u32]) -> bool {
 }
 
 /// The completions with `data`, read from `addr`: one up to each Read
-/// Completion Boundary.
+/// Completion Boundary, or for no data, one with a DW of no meaning.
 pub fn read_completions(
     completer: Bdf,
     requester: Bdf,
@@ -939,21 +1044,59 @@ pub fn read_completions(
 ) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     let mut at = 0;
-    while at < data.len() {
+    loop {
         let a = addr + at as u64;
         let n = ((RCB - a % RCB) as usize).min(data.len() - at);
         let cpl = Completion {
             completer,
-            byte_count: (data.len() - at) as u16,
+            byte_count: (data.len() - at).max(1) as u16,
             requester,
             tag,
             lower_addr: a as u8,
             ..Completion::default()
         };
-        out.push(cpl.encode_with(&data[at..at + n]));
+        // Whole DWs, whichever of their bytes the request asked for.
+        let mut dws = vec![0; (a & 3) as usize];
+        dws.extend_from_slice(&data[at..at + n]);
+        dws.resize(dws.len().next_multiple_of(4).max(4), 0);
+        out.push(cpl.encode_with(&dws));
         at += n;
+        if at == data.len() {
+            return out;
+        }
     }
-    out
+}
+
+/// The completion, with Unsupported Request, of `tlp` if it is a non-posted
+/// request other than a `DeviceRequest`: without one, its requester would
+/// wait for its Completion Timeout.
+pub fn unsupported_request(completer: Bdf, tlp: &[u32]) -> Option<Vec<u32>> {
+    let &[dw0, dw1, ..] = tlp else {
+        return None;
+    };
+    let h = Header::decode(dw0, dw1);
+    let non_posted = matches!(
+        h.dw0.ty,
+        TYPE_MEM_LOCKED
+            | TYPE_IO
+            | TYPE_CFG0
+            | TYPE_CFG1
+            | TYPE_FETCH_ADD
+            | TYPE_SWAP
+            | TYPE_CAS
+            | TYPE_DEFERRABLE_MEM
+    );
+    let cpl = Completion {
+        completer,
+        status: CplStatus::UnsupportedRequest,
+        byte_count: 4,
+        requester: h.requester,
+        tag: h.tag,
+        tc: h.dw0.tc,
+        attr: h.dw0.attr,
+        ..Completion::default()
+    };
+    (non_posted && h.dw0.fmt & FMT_PREFIX == 0).then(|| cpl.encode())
 }
 
 /// A Completion Status.
@@ -1136,6 +1279,8 @@ pub enum DecodeError {
     Malformed(Vec<u32>),
     /// A TLP of another kind.
     Unexpected(Vec<u32>),
+    /// A Memory Write whose data is corrupt: EP is set.
+    Poisoned(Vec<u32>),
 }
 
 impl fmt::Display for DecodeError {
@@ -1143,6 +1288,7 @@ impl fmt::Display for DecodeError {
         match self {
             Self::Malformed(tlp) => write!(f, "malformed TLP: {tlp:08x?}"),
             Self::Unexpected(tlp) => write!(f, "unexpected TLP: {tlp:08x?}"),
+            Self::Poisoned(tlp) => write!(f, "poisoned TLP: {tlp:08x?}"),
         }
     }
 }

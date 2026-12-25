@@ -367,6 +367,7 @@ fn translations_come_from_the_functions_mappings() {
         ram: ram.clone(),
         irq,
         msi: MSI,
+        errors: Arc::default(),
         events: Box::new(|_| ()),
     };
     let mut b = [0; 4];
@@ -621,4 +622,109 @@ fn the_port_an_acs_violation_came_in_on_completes_it_with_ca() {
     assert!(!got.completed, "a posted request");
     assert!(p.b_got.recv_timeout(Duration::from_millis(200)).is_err());
     assert!(p.a_got.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn an_unsupported_non_posted_request_completes_with_ur() {
+    let p = Peers::new(&ram());
+    p.route(0, false);
+    let id = u32::from(A.id()) << 16;
+    // A FetchAdd of 4 bytes at DMA.
+    let fetch_add = vec![0x4c00_0001, id | 9 << 8 | 0xf, DMA as u32, 1];
+    p.a_send.send(fetch_add).unwrap();
+    let cpl = p.at_a();
+    let ur = CplStatus::UnsupportedRequest;
+    assert_eq!((cpl.requester, cpl.tag, cpl.status), (A, 9, ur));
+}
+
+#[test]
+fn a_read_of_no_bytes_flushes_and_one_of_some_gets_them() {
+    let ram = ram();
+    ram.write_obj(DATA, GuestAddress(DMA)).unwrap();
+    let p = Peers::new(&ram);
+    p.route(0, false);
+    let read = |addr, len| DeviceRequest::Read {
+        requester: A,
+        tag: 3,
+        addr,
+        len,
+        translated: false,
+    };
+    p.send(&read(DMA, 0));
+    let cpl = p.at_a();
+    assert_eq!((cpl.status, cpl.byte_count), (CplStatus::Success, 1));
+    assert_eq!(cpl.data.len(), 1, "a DW of no meaning");
+    p.send(&read(DMA + 1, 2));
+    let cpl = p.at_a();
+    assert_eq!((cpl.byte_count, cpl.lower_addr), (2, 1));
+    let want = DATA.to_le_bytes();
+    assert_eq!(cpl.bytes(DMA + 1, 2).unwrap(), want[1..3]);
+}
+
+#[test]
+fn error_messages_wait_to_be_routed() {
+    let mut p = Peers::new(&ram());
+    p.route(0, false);
+    let severity = Severity::NonFatal;
+    p.send(&DeviceRequest::Error {
+        requester: A,
+        severity,
+    });
+    let event = p.events.recv_timeout(WAIT).unwrap();
+    assert!(matches!(event, Event::Error));
+    let mut out = Vec::new();
+    p.a.route_errors(A, &mut out);
+    let message = ErrorMessage {
+        severity,
+        source: A,
+    };
+    assert_eq!(out, [message]);
+    p.a.route_errors(A, &mut out);
+    assert_eq!(out.len(), 1, "routed once");
+}
+
+#[test]
+fn a_poisoned_write_goes_no_further_than_the_port() {
+    let ram = ram();
+    let p = Peers::new(&ram);
+    p.route(0, false);
+    for addr in [DMA, B_BAR] {
+        let mut poisoned = write(addr, 1, false).encode();
+        poisoned[0] |= 1 << 14;
+        p.a_send.send(poisoned.clone()).unwrap();
+        let Ok(Event::Poisoned { port, header }) = p.events.recv_timeout(WAIT) else {
+            panic!("no poisoned TLP");
+        };
+        assert_eq!(port, "sw0.0");
+        assert_eq!(header, tlp::header(&poisoned));
+    }
+    assert_eq!(ram.read_obj::<u32>(GuestAddress(DMA)).unwrap(), 0);
+    assert!(p.b_got.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+/// A device that completes a read with poisoned data.
+#[test]
+fn poisoned_read_data_is_not_used() {
+    let (addr, sock) = socket();
+    let listener = addr.listen().unwrap();
+    std::thread::spawn(move || {
+        let mut link = listener.accept().unwrap();
+        drop(std::fs::remove_file(&sock));
+        while let Ok(Some(Message::Tlp(tlp))) = Message::read(&mut link) {
+            let (_, requester, tag) = Request::decode(&tlp).unwrap();
+            let cpl = Completion {
+                byte_count: 4,
+                requester,
+                tag,
+                poisoned: true,
+                data: vec![DATA],
+                ..Completion::default()
+            };
+            Message::Tlp(cpl.encode()).write(&mut link).unwrap();
+        }
+    });
+    let mut d = link_device(addr, &ram(), recording_irq().0);
+    let mut b = [0; 4];
+    assert!(d.memory_request(0x9000_0000, Access::Read(&mut b)));
+    assert_eq!(b, [0xff; 4]);
 }

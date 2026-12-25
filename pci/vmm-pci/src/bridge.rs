@@ -33,6 +33,14 @@ impl Bridge {
         self.aer.detect(&mut self.cfg, error, None)
     }
 
+    /// §2.7.2.1: the port received a poisoned TLP of `header` from below.
+    pub(super) fn poisoned(&mut self, header: [u32; 4]) {
+        let parity = spec::STATUS_DETECTED_PARITY_ERROR;
+        self.cfg.update(spec::SECONDARY_STATUS, parity, true);
+        self.aer
+            .detect(&mut self.cfg, Error::PoisonedTlpReceived, Some(header));
+    }
+
     /// §6.12.5: the port completed the request with CA if `completed`.
     pub(super) fn acs_violation(&mut self, header: [u32; 4], completed: bool) {
         let abort = spec::STATUS_SIGNALED_TARGET_ABORT;

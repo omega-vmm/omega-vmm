@@ -14,7 +14,7 @@ pub mod root;
 pub mod routing;
 pub mod switch;
 
-pub use aer::{ErrorMessage, Severity};
+pub use aer::ErrorMessage;
 pub use bus::Bus;
 pub use count::{Count, Counter, Durations, Histogram, Value};
 pub use pci_irq::{Access, Irq, Msis, recording_irq};

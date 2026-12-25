@@ -4,10 +4,10 @@
 
 use super::Bdf;
 use super::config_space::{ConfigSpace, PortType};
-use pci_spec::aer::{Error, cor, uncor};
+use pci_spec::aer::{Error, Severity, cor, uncor};
 use pci_spec::{
     self as spec, BRIDGE_CONTROL, BRIDGE_SERR, CMD_SERR, COMMAND, SECONDARY_STATUS,
-    STATUS_SIGNALED_TARGET_ABORT, STATUS_SYSTEM_ERROR, aer, pcie,
+    STATUS_DETECTED_PARITY_ERROR, STATUS_SIGNALED_TARGET_ABORT, STATUS_SYSTEM_ERROR, aer, pcie,
 };
 
 /// An `ERR_COR`, `ERR_NONFATAL` or `ERR_FATAL` Message, from the function
@@ -16,13 +16,6 @@ use pci_spec::{
 pub struct ErrorMessage {
     pub severity: Severity,
     pub source: Bdf,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
-    Correctable,
-    NonFatal,
-    Fatal,
 }
 
 /// Every uncorrectable error of `Error`.
@@ -124,7 +117,7 @@ impl Aer {
         cfg.w1c(COMMAND, STATUS_SYSTEM_ERROR);
         cfg.w1c(
             SECONDARY_STATUS,
-            STATUS_SYSTEM_ERROR | STATUS_SIGNALED_TARGET_ABORT,
+            STATUS_SYSTEM_ERROR | STATUS_SIGNALED_TARGET_ABORT | STATUS_DETECTED_PARITY_ERROR,
         );
         if root {
             cfg.reg(cap + aer::ROOT_COMMAND, 0, 0x7);

@@ -121,6 +121,11 @@ impl Routing {
         }
     }
 
+    /// The ID of the port above `link`.
+    pub fn port(&self, link: &Arc<DownstreamPort>) -> Option<&str> {
+        self.root_ports.iter().find_map(|p| p.above(link))
+    }
+
     /// The device a request the Root Complex sends down for `addr` reaches.
     pub fn downstream(&self, addr: u64) -> Option<Arc<DownstreamPort>> {
         self.root_ports.iter().find_map(|p| p.down(addr))
@@ -138,6 +143,17 @@ impl Node {
             Self::Port { below, .. } => below.as_ref().is_some_and(|b| b.has(link)),
             Self::Switch { ports, .. } => ports.iter().any(|p| p.has(link)),
             Self::Link(l) => Arc::ptr_eq(l, link),
+        }
+    }
+
+    fn above(&self, link: &Arc<DownstreamPort>) -> Option<&str> {
+        match self {
+            Self::Port { id, below, .. } => match below.as_deref()? {
+                Self::Link(l) => Arc::ptr_eq(l, link).then_some(id),
+                below @ (Self::Port { .. } | Self::Switch { .. }) => below.above(link),
+            },
+            Self::Switch { ports, .. } => ports.iter().find_map(|p| p.above(link)),
+            Self::Link(_) => None,
         }
     }
 

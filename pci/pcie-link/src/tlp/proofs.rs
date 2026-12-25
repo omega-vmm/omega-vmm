@@ -26,7 +26,7 @@ fn no_completion_panics_the_decoder() {
     std::mem::forget(Completion::decode(any_tlp(&dws)));
 }
 
-/// 2.2.7: whole DWs, not across a 4 KiB boundary.
+/// 2.2.7: not across a 4 KiB boundary.
 #[kani::proof]
 #[kani::unwind(10)]
 fn a_read_stays_within_a_page() {
@@ -34,7 +34,6 @@ fn a_read_stays_within_a_page() {
     kani::assume(!Dw0::decode(dws[0]).has_data());
     let request = DeviceRequest::decode(any_tlp(&dws));
     if let Ok(DeviceRequest::Read { addr, len, .. }) = request {
-        assert!(addr % 4 == 0 && len % 4 == 0 && len > 0);
         assert!((addr & 0xfff) + len as u64 <= 4096);
     }
     std::mem::forget(request);

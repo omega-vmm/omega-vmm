@@ -1,4 +1,4 @@
-use crate::host::complete;
+use crate::host::{complete, refuse};
 use crate::tlp::{self, Completion, DeviceRequest, Request};
 use crate::{Addr, Host, Message, ROOT, Stream};
 use log::{debug, warn};
@@ -67,6 +67,7 @@ impl State {
         let cpl = match self.partial.remove(&cpl.tag) {
             Some(mut first) if cpl.status == first.status => {
                 first.data.extend(cpl.data);
+                first.poisoned |= cpl.poisoned;
                 first
             }
             _ => cpl,
@@ -234,7 +235,12 @@ fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
         };
         if tlp::is_completion(&tlp) {
             match Completion::decode(&tlp) {
-                Ok(cpl) if cpl.requester == ROOT => shared.update(|s| s.receive(cpl)),
+                Ok(cpl) if cpl.requester == ROOT => {
+                    if cpl.poisoned {
+                        host.poisoned(&tlp);
+                    }
+                    shared.update(|s| s.receive(cpl));
+                }
                 Ok(cpl) => host.route_completion(cpl),
                 Err(e) => warn!("dropped: {e}"),
             }
@@ -246,10 +252,7 @@ fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
                 continue;
             }
             Ok(req) => complete(&mut host, &req),
-            Err(e) => {
-                warn!("dropped: {e}");
-                continue;
-            }
+            Err(e) => refuse(&mut host, &e),
         };
         if let Err(e) = cpls
             .into_iter()

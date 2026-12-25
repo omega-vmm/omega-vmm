@@ -701,6 +701,30 @@ fn an_acs_violation_is_logged_as_section_6_12_5_says() {
     assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
 }
 
+#[test]
+fn a_poisoned_tlp_is_logged_where_it_came_in() {
+    let (irq, _) = recording_irq();
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+        .unwrap();
+    let root = Bdf::new(0, 1, 0);
+    report_errors(&mut rc, root, pcie::NONFATAL_ERR);
+    let header = [0x4000_4001, 0x0100_000f, 0x2000, 0];
+    rc.port("rp0").unwrap().poisoned(header);
+    rc.route_errors();
+    let status = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    assert_eq!(status, aer::uncor::POISONED_TLP_RECEIVED);
+    let logged = [0, 4, 8, 12].map(|i| read(&mut rc, root, AER + aer::HEADER_LOG + i));
+    assert_eq!(logged, header);
+    let received = read(&mut rc, root, AER + aer::ROOT_STATUS);
+    assert_eq!(received, aer::ROOT_UNCOR | aer::ROOT_NONFATAL);
+    let parity = spec::STATUS_DETECTED_PARITY_ERROR;
+    assert_ne!(read(&mut rc, root, spec::SECONDARY_STATUS) & parity, 0);
+    write(&mut rc, root, spec::SECONDARY_STATUS, parity);
+    let cleared = read(&mut rc, root, spec::SECONDARY_STATUS);
+    assert_eq!(cleared & parity, 0, "RW1C");
+}
+
 /// Whether the ports above forward the requests of a device that claims
 /// nothing.
 #[derive(Debug)]

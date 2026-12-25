@@ -222,6 +222,14 @@ impl Port {
         self.bridge.acs_violation(header, completed);
     }
 
+    /// The device sent a poisoned TLP of `header`. The Root Complex's
+    /// `route_errors` delivers the message this sends.
+    pub fn poisoned(&mut self, header: [u32; 4]) {
+        info!("{}: poisoned TLP", self.id);
+        self.count(Error::PoisonedTlpReceived);
+        self.bridge.poisoned(header);
+    }
+
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
         self.link = None;
