@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use clap::builder::BoolishValueParser;
 use omega_vmm::OnReset;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,7 +40,7 @@ struct Args {
         long,
         value_name = "FILE",
         conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "shared_memory", "cpus",
-                              "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
+                              "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
     /// A bzImage.
@@ -68,6 +69,10 @@ struct Args {
         default_value_t = DEFAULT_CPUS
     )]
     cpus: Cpus,
+    /// Let the guest run KVM guests of its own, or keep it from them; if not
+    /// given, it can where the host's KVM allows it.
+    #[arg(long, value_name = "on|off", value_parser = BoolishValueParser::new())]
+    nested: Option<bool>,
     /// A NUMA node, node n the nth: its vCPUs, as in cpus=0-3:8-11, its
     /// memory, and its distance to each node, 10 to itself; 20 to others
     /// if not given. A root port with numa=N puts what is below it on
@@ -119,6 +124,7 @@ impl Args {
             memory,
             shared_memory: self.shared_memory,
             cpus: self.cpus,
+            nested: self.nested,
             numa: self.numa,
             iommu: self.iommu,
             pci: self.devices.assemble()?,

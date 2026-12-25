@@ -6,7 +6,8 @@
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
 use e2e_guest::{
-    bench, check, nvidia, nvme, power_button, reboot, topology, virtio_blk, virtio_net, vsock,
+    bench, check, nested, nvidia, nvme, power_button, reboot, topology, virtio_blk, virtio_net,
+    vsock,
 };
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
@@ -38,6 +39,12 @@ enum Test {
         vendor: String,
         #[arg(long)]
         device: String,
+    },
+    /// Guests of this guest, in omega-vmm, the second with this guest's
+    /// virtio-blk; then step `nested`.
+    Nested {
+        #[command(flatten)]
+        disk: Disk,
     },
     /// virtio-blk, also through VFIO and the IOMMU.
     VirtioBlk {
@@ -77,6 +84,7 @@ fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
         Test::Nvidia { vendor, device } => nvidia::run(&vendor, &device),
+        Test::Nested { disk } => nested::run(&disk),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Topology { shape, distance } => topology::run(&shape, distance),

@@ -40,6 +40,10 @@ e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, metrics,
 	target/release/e2e reboot
 	target/release/e2e stop
 
+nested-e2e: vmm guest ## Test guests of a guest, with a device passed through; the host's KVM must allow nesting
+	tools/mknested.sh build/nested.cpio
+	target/release/e2e nested
+
 bench: vmm guest ## Measure the VMM's virtio devices, beside those of the omega-vmm at BASE
 	TMPDIR=/dev/shm target/release/e2e bench $(if $(BASE),--base $(BASE))
 
@@ -65,4 +69,4 @@ clean: ## Remove build outputs (keeps downloads)
 distclean: clean ## Also remove build/; keeps the download cache
 	rm -rf build
 
-.PHONY: help lint test fuzz prove vmm fetch fetch-ubuntu guest e2e bench ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean
+.PHONY: help lint test fuzz prove vmm fetch fetch-ubuntu guest e2e nested-e2e bench ubuntu ubuntu-e2e nvidia vfio-e2e check clean distclean

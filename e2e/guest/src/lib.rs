@@ -7,6 +7,7 @@ pub mod bench;
 pub mod check;
 pub mod disk;
 pub mod mem;
+pub mod nested;
 pub mod nvidia;
 pub mod nvme;
 pub mod pci;

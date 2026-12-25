@@ -72,6 +72,9 @@ pub mod step {
     /// `power`: the host presses the power button.
     pub const POWER: &str = "power";
 
+    /// `nested`: the host reads the metrics.
+    pub const NESTED: &str = "nested";
+
     /// `stop`: the host sends SIGTERM to the VMM.
     pub const STOP: &str = "stop";
 

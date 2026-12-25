@@ -15,6 +15,9 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
   ACPI.
 - **CPUs and memory**: sockets, dies, cores and threads; NUMA nodes with
   their distances.
+- **Nested virtualization**: a guest runs KVM guests of its own, and
+  passes them its devices, where the host's KVM allows it; `--nested on`
+  insists, and `--nested off` keeps the guest from it.
 - **Devices**: a 16550 serial port; virtio-net on a tap, multi-queue,
   with checksum and segmentation offloads; virtio-blk on io_uring,
   multi-queue; virtio-vsock on Unix sockets; virtio-console;
@@ -82,6 +85,7 @@ make test                  # the hierarchy, IOMMUs, devices, conformance; no VM
 make fuzz                  # what a guest or a linked device controls, with cargo-fuzz
 make prove                 # proofs of the bit-level PCI Express code, with Kani
 make e2e                   # CPU topology and NUMA, the VMM's virtio devices
+make nested-e2e            # guests of a guest, with a device passed through
 make bench BASE=omega-vmm  # how fast the virtio devices are, beside another build's
 make ubuntu-e2e            # Ubuntu's cloud image, checked by cloud-init
 sudo tools/vfio-bind.sh 0000:01:00.0

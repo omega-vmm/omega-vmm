@@ -1,4 +1,5 @@
 use crate::boot;
+use crate::cpuid;
 use crate::kvm_stats::KvmStats;
 use crate::layout;
 use crate::metrics::{Metrics, Running};
@@ -6,8 +7,7 @@ use crate::topology::Topology;
 use crate::vcpu_exits::{Access, Device, ExitDurations};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
-    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config,
-    kvm_userspace_memory_region,
+    CpuId, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use log::{debug, warn};
@@ -43,7 +43,7 @@ pub(crate) struct Vm {
     fd: Arc<RwLock<VmFd>>,
     /// Those registered, each with its GSI.
     irqfds: Vec<(EventFd, u32)>,
-    /// What KVM can offer a vCPU.
+    /// A vCPU's, but for its topology.
     cpuid: CpuId,
     pub mem: GuestMemoryMmap,
     pub mmio64: Range<u64>,
@@ -51,18 +51,15 @@ pub(crate) struct Vm {
 
 impl Vm {
     /// With `size` bytes of RAM, `shared` if a device's `dma::Mapper` is to
-    /// map it.
-    pub(crate) fn new(size: u64, shared: bool) -> Result<Self> {
+    /// map it; `nested` as in `cpuid::supported`.
+    pub(crate) fn new(size: u64, shared: bool, nested: Option<bool>) -> Result<Self> {
         let kvm = Kvm::new().map_err(|e| match e.errno() {
             libc::ENOENT => anyhow!("no /dev/kvm: is KVM enabled?"),
             libc::EACCES => anyhow!("no access to /dev/kvm: add yourself to the kvm group"),
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
-        let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
-        let address_sizes = (cpuid.as_slice().iter())
-            .find(|e| e.function == 0x8000_0008)
-            .context("KVM does not say how wide physical addresses are")?;
-        let mmio64 = layout::mmio64(address_sizes.eax & 0xff);
+        let cpuid = cpuid::supported(&kvm, nested)?;
+        let mmio64 = layout::mmio64(cpuid::physical_address_bits(&cpuid)?);
         let ram = layout::ram(size);
         ensure!(
             ram.iter().all(|r| r.end <= mmio64.start),

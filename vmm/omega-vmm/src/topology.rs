@@ -16,7 +16,6 @@ const SMT: u32 = 1;
 const CORE: u32 = 2;
 const DIE: u32 = 5;
 const HTT: u32 = 1 << 28;
-const HYPERVISOR: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Topology {
@@ -82,8 +81,7 @@ impl Topology {
             | u32::from(thread)
     }
 
-    /// Makes the host's CPUID describe vCPU `n` in this topology, and a
-    /// guest of a hypervisor.
+    /// Makes the host's CPUID describe vCPU `n` in this topology.
     pub(crate) fn set_cpuid(&self, cpuid: &mut CpuId, n: u8) -> Result<()> {
         let apic = u32::from(self.apic_id(n));
         let c = self.cpus;
@@ -108,7 +106,6 @@ impl Topology {
                 1 => {
                     let ids = field(self.package_shift()).min(0xfe) + 1;
                     e.ebx = e.ebx & 0xffff | ids << 16 | apic << 24;
-                    e.ecx |= HYPERVISOR;
                     e.edx |= HTT;
                 }
                 4 if e.eax & 0x1f != 0 => {

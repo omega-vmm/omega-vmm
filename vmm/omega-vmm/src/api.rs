@@ -208,6 +208,7 @@ mod tests {
             memory: Size(1 << 30),
             shared_memory: false,
             cpus: "2".parse().unwrap(),
+            nested: None,
             numa: Vec::new(),
             iommu: Iommu::Virtio,
             pci: Vec::new(),

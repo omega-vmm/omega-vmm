@@ -7,7 +7,7 @@ mod bench;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{PAIRS, POWER, STOP, VSOCK};
+use e2e_protocol::step::{NESTED, PAIRS, POWER, STOP, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use e2e_runner::{Image, Run, run_ok};
 use pci_host::pattern;
@@ -52,6 +52,10 @@ enum Test {
     Reboot,
     /// SIGTERM to a running VMM, which must exit and leave no socket behind.
     Stop,
+    /// Guests of a guest, from build/nested.cpio, which check a virtio-blk of
+    /// their VMM's, and then the guest's own, passed through, each behind an
+    /// IOMMU; and `--nested off`. The host's KVM must allow nesting.
+    Nested,
     /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
     /// kernel and initrd, its root file system on virtio-blk, and
     /// cloud-init, from a seed disk, checking what it booted from.
@@ -76,6 +80,7 @@ fn main() -> ExitCode {
         Test::Power => power(),
         Test::Reboot => reboot(),
         Test::Stop => stop(),
+        Test::Nested => nested(),
         Test::Ubuntu => ubuntu(),
         Test::Bench { runs, base } => bench::run(runs, base),
     };
@@ -360,6 +365,46 @@ fn stop() -> Result<u8> {
         Line::Ok("SIGTERM stops the VM and removes its sockets")
     );
     Ok(0)
+}
+
+fn nested() -> Result<u8> {
+    const SERIAL: &str = "vmm0";
+    const SECTORS: u64 = 4096;
+    let mut image = image()?;
+    image.initramfs.push(build().join("nested.cpio"));
+    let run = Run::new(image, &build().join("nested"))?;
+    let hidden = "! grep -qwE 'svm|vmx' /proc/cpuinfo";
+    let status = (run.boot_as(Some("off"), hidden, &["--nested", "off"])?).wait()?;
+    if status != 0 {
+        println!("{}", Line::Fail("--nested off leaves the guest SVM or VMX"));
+        return Ok(status);
+    }
+    println!("{}", Line::Ok("--nested off hides SVM and VMX"));
+
+    let disk = run.tmp.join("disk.img");
+    File::create(&disk)?.set_len(SECTORS << 9)?;
+    let api = run.socket("api")?;
+    let mut vm = run.boot(
+        &format!("e2e-guest nested --serial {SERIAL} --sectors {SECTORS}"),
+        &[
+            "--nested",
+            "on",
+            "--cpus",
+            "2",
+            "--memory",
+            "2G",
+            "--root-port",
+            "id=rp0,iommu=on",
+            "--disk",
+            &format!("path={},serial={SERIAL},bus=rp0", disk.display()),
+            "--api-socket",
+            &api,
+        ],
+    )?;
+    let counted = vm.step(Some(NESTED))
+        && check_metrics(&missing_metrics(&api, &["kvm_vcpu_nested_run_total{"])?);
+    let status = vm.wait()?;
+    Ok(if counted { status } else { 1 })
 }
 
 /// Whether a seccomp filter holds every thread of process `pid`.

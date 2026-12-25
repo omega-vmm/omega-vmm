@@ -54,6 +54,10 @@ pub struct Vm {
     pub shared_memory: bool,
     #[serde(default = "default_cpus")]
     pub cpus: Cpus,
+    /// Whether the guest can run KVM guests of its own; if not given, where
+    /// the host's KVM allows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<bool>,
     /// The NUMA nodes, node n at index n; none is one node with every CPU
     /// and all memory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
