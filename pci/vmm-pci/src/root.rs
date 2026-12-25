@@ -121,6 +121,7 @@ impl RootComplex {
 
     fn config_request(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
         let mut access = access.truncate(4 - usize::from(reg & 3));
+        let write = access.is_write();
         let root = (self.roots.iter_mut())
             .filter_map(|r| Some((r.number?, &mut r.bus)))
             .take_while(|&(number, _)| number <= bdf.bus)
@@ -129,6 +130,11 @@ impl RootComplex {
             .is_some_and(|(number, bus)| bus.config_request(number, bdf, reg, access.reborrow()));
         if !claimed {
             access.unclaimed();
+        }
+        if write {
+            self.roots
+                .iter_mut()
+                .for_each(|r| r.bus.set_forwarded(true));
         }
     }
 

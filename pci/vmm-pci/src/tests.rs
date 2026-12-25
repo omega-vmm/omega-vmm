@@ -700,3 +700,47 @@ fn an_acs_violation_is_logged_as_section_6_12_5_says() {
     assert_eq!(violate(&mut rc, false), 0);
     assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
 }
+
+/// Whether the ports above forward the requests of a device that claims
+/// nothing.
+#[derive(Debug)]
+struct Forwarded(Arc<AtomicBool>);
+
+impl PciDevice for Forwarded {
+    fn config_request(&mut self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
+        false
+    }
+
+    fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
+        false
+    }
+
+    fn set_forwarded(&mut self, forwarded: bool) {
+        self.0.store(forwarded, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn requests_are_forwarded_if_every_port_above_is_a_bus_master() {
+    let (irq, _) = recording_irq();
+    let forwarded = Arc::new(AtomicBool::new(true));
+    let mut sw = Switch::new("sw0", 1, 2, &irq);
+    let dev = Box::new(Forwarded(Arc::clone(&forwarded)));
+    PciDevice::port(&mut sw, "sw0.0").unwrap().insert(dev);
+    let mut rp = Port::root("rp0", 1, irq, false);
+    rp.insert(Box::new(sw));
+    let mut rc = RootComplex::new(ECAM);
+    rc.add(0, Box::new(rp)).unwrap();
+    rc.number_buses().unwrap();
+    let ports = [Bdf::new(0, 1, 0), Bdf::new(1, 0, 0), Bdf::new(2, 0, 0)];
+    for (n, port) in ports.into_iter().enumerate() {
+        write(&mut rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
+        assert_eq!(forwarded.load(Ordering::Relaxed), n == 2, "{port} on");
+    }
+    for port in ports {
+        write(&mut rc, port, spec::COMMAND, 0);
+        assert!(!forwarded.load(Ordering::Relaxed), "{port} off");
+        write(&mut rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
+        assert!(forwarded.load(Ordering::Relaxed));
+    }
+}

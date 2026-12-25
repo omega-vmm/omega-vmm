@@ -203,6 +203,8 @@ pub struct VirtioPci {
     dev: Box<dyn VirtioDevice>,
     mem: dma::Memory,
     workers: Workers,
+    /// The ports above forward its requests.
+    forwarded: bool,
 }
 
 impl VirtioPci {
@@ -279,8 +281,10 @@ impl VirtioPci {
             dev,
             mem: dma::memory(ram),
             workers: Workers::new(seccomp),
+            forwarded: true,
         };
         d.reset_device();
+        d.sync_bus_master();
         Ok(d)
     }
 
@@ -301,6 +305,22 @@ impl VirtioPci {
             })
             .collect();
         self.irq.reset();
+    }
+
+    /// Has the device make memory requests, which its MSI-X messages are
+    /// too, only as a bus master below bus masters (PCI Express Base
+    /// 7.5.1.1.3). What it has to do meanwhile waits.
+    fn sync_bus_master(&mut self) {
+        let control = self.cfg.u32(self.msix_cap);
+        let master = self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0;
+        if master && self.forwarded {
+            self.irq.0.msix.lock().unwrap().set_control(control);
+            self.workers.resume();
+        } else {
+            self.workers.pause();
+            let held = control | spec::msix::FUNCTION_MASK;
+            self.irq.0.msix.lock().unwrap().set_control(held);
+        }
     }
 
     fn device_features(&self) -> u64 {
@@ -561,8 +581,7 @@ impl PciDevice for VirtioPci {
             self.pci_cfg_access(true);
         }
         if write {
-            let ctl = self.cfg.u32(self.msix_cap);
-            self.irq.0.msix.lock().unwrap().set_control(ctl);
+            self.sync_bus_master();
         }
         true
     }
@@ -579,6 +598,14 @@ impl PciDevice for VirtioPci {
         self.reset_device();
         self.cfg.reset();
         self.irq.0.msix.lock().unwrap().reset();
+        self.sync_bus_master();
+    }
+
+    fn set_forwarded(&mut self, forwarded: bool) {
+        if self.forwarded != forwarded {
+            self.forwarded = forwarded;
+            self.sync_bus_master();
+        }
     }
 
     fn counts(&self, out: &mut Vec<Count>) {

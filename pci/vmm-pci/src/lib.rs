@@ -96,6 +96,9 @@ pub trait PciDevice: Send + fmt::Debug {
     fn iommu(&self) -> bool {
         false
     }
+    /// Says whether the ports above forward requests from this device: each
+    /// is a bus master.
+    fn set_forwarded(&mut self, _forwarded: bool) {}
     /// What this device is to the routing of requests and completions from
     /// below the root ports; None if it routes none, as by default.
     fn routing(&self) -> Option<routing::Node> {

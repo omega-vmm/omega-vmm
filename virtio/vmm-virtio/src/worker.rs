@@ -24,6 +24,8 @@ pub(crate) trait Handler: Send + 'static {
     fn rest(&mut self) -> bool {
         true
     }
+    /// Waits for the I/O in flight to guest memory, and completes it.
+    fn finish(&mut self) {}
     /// Nothing to do until something outside changes.
     fn idle(&self) -> bool;
 }
@@ -57,6 +59,9 @@ impl Poll {
 
 enum Ctl {
     Stop,
+    /// Leave guest memory alone until `Resume`; answered once it does.
+    Pause(Sender<()>),
+    Resume,
     #[cfg_attr(not(test), expect(dead_code, reason = "tests wait for workers"))]
     Settle(Sender<()>),
 }
@@ -67,14 +72,16 @@ const WAKE: u64 = u64::MAX;
 #[derive(Debug)]
 pub struct Workers {
     seccomp: Seccomp,
-    workers: Vec<Worker>,
+    running: Vec<Worker>,
+    paused: bool,
 }
 
 impl Workers {
     pub(crate) const fn new(seccomp: Seccomp) -> Self {
         Self {
             seccomp,
-            workers: Vec::new(),
+            running: Vec::new(),
+            paused: false,
         }
     }
 
@@ -84,19 +91,39 @@ impl Workers {
         name: String,
         handler: impl Handler,
     ) -> io::Result<()> {
-        let worker = Worker::spawn(self.seccomp, work, name, handler)?;
-        self.workers.push(worker);
+        let worker = Worker::spawn(self.seccomp, work, name, handler, self.paused)?;
+        self.running.push(worker);
         Ok(())
     }
 
     pub(crate) fn stop(&mut self) {
-        self.workers.clear();
+        self.running.clear();
+    }
+
+    /// Has the workers, and those spawned from now on, leave guest memory
+    /// alone; returns once they do.
+    pub(crate) fn pause(&mut self) {
+        if !self.paused {
+            self.paused = true;
+            let pausing: Vec<_> = self.running.iter().map(Worker::pause).collect();
+            for paused in pausing {
+                // An error if the worker has ended.
+                _ = paused.recv();
+            }
+        }
+    }
+
+    pub(crate) fn resume(&mut self) {
+        if self.paused {
+            self.paused = false;
+            self.running.iter().for_each(|w| w.send(Ctl::Resume));
+        }
     }
 
     /// Waits until every worker is idle.
     #[cfg(test)]
     pub(crate) fn settle(&self) {
-        self.workers.iter().for_each(Worker::settle);
+        self.running.iter().for_each(Worker::settle);
     }
 }
 
@@ -114,6 +141,7 @@ impl Worker {
         work: Thread,
         name: String,
         mut handler: impl Handler,
+        paused: bool,
     ) -> io::Result<Self> {
         let poll = Poll(Epoll::new()?);
         let wake = EventFd::new(EFD_NONBLOCK)?;
@@ -125,7 +153,7 @@ impl Worker {
             let ok = seccomp.confine(work);
             let failed = ok.is_err();
             drop(confined.send(ok));
-            if !failed {
+            if !failed && (!paused || resumed(&rx)) {
                 run(&mut handler, &poll, &woken, &rx);
             }
         })?;
@@ -137,21 +165,32 @@ impl Worker {
         })
     }
 
+    fn send(&self, ctl: Ctl) {
+        // An error if the worker has ended.
+        drop(self.ctl.send(ctl));
+        drop(self.wake.write(1));
+    }
+
+    /// Received from once the worker has paused.
+    fn pause(&self) -> Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Ctl::Pause(tx));
+        rx
+    }
+
     /// Waits until the handler is idle.
     #[cfg(test)]
     fn settle(&self) {
         let (tx, rx) = mpsc::channel();
-        if self.ctl.send(Ctl::Settle(tx)).is_ok() && self.wake.write(1).is_ok() {
-            rx.recv_timeout(Duration::from_secs(10))
-                .expect("the worker settles");
-        }
+        self.send(Ctl::Settle(tx));
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the worker settles");
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        drop(self.ctl.send(Ctl::Stop));
-        drop(self.wake.write(1));
+        self.send(Ctl::Stop);
         if let Some(t) = self.thread.take() {
             drop(t.join());
         }
@@ -200,6 +239,17 @@ impl Polling {
     }
 }
 
+/// Waits, paused, for `Resume`; false if told to stop instead.
+fn resumed(ctl: &Receiver<Ctl>) -> bool {
+    loop {
+        match ctl.recv() {
+            Ok(Ctl::Resume) => return true,
+            Ok(Ctl::Stop) | Err(_) => return false,
+            Ok(Ctl::Pause(done) | Ctl::Settle(done)) => _ = done.send(()),
+        }
+    }
+}
+
 fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<Ctl>) {
     handler.start(poll);
     let mut events = [EpollEvent::default(); 64];
@@ -236,6 +286,14 @@ fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<C
             for c in ctl.try_iter() {
                 match c {
                     Ctl::Stop => return,
+                    Ctl::Pause(done) => {
+                        handler.finish();
+                        _ = done.send(());
+                        if !resumed(ctl) {
+                            return;
+                        }
+                    }
+                    Ctl::Resume => {}
                     Ctl::Settle(done) => settled.push(done),
                 }
             }

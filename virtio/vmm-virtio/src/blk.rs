@@ -497,6 +497,10 @@ impl Requests {
         self.moderation.interrupted();
         self.vq.guard(Virtqueue::signal);
     }
+
+    fn in_flight(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
 }
 
 impl Drop for Requests {
@@ -504,7 +508,7 @@ impl Drop for Requests {
     /// memory and the disk alone, and the ring is empty for the next worker.
     fn drop(&mut self) {
         let ring = &mut self.ring.lock().unwrap().0;
-        while self.slots.iter().any(Option::is_some) {
+        while self.in_flight() {
             if let Err(e) = ring.submit_and_wait(1)
                 && e.kind() != io::ErrorKind::Interrupted
             {
@@ -660,8 +664,24 @@ impl Handler for Requests {
         self.vq.rest()
     }
 
+    fn finish(&mut self) {
+        while self.in_flight() {
+            let waited = self.ring.lock().unwrap().0.submit_and_wait(1);
+            if let Err(e) = waited
+                && e.kind() != io::ErrorKind::Interrupted
+            {
+                return warn!("io_uring: {e}");
+            }
+            let done = self.complete();
+            self.moderation.complete(done, Instant::now());
+        }
+        if self.moderation.held > 0 {
+            self.signal();
+        }
+    }
+
     fn idle(&self) -> bool {
-        self.moderation.held == 0 && self.slots.iter().all(Option::is_none) && !self.vq.kicked()
+        self.moderation.held == 0 && !self.in_flight() && !self.vq.kicked()
     }
 }
 

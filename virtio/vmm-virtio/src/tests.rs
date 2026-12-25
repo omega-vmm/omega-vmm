@@ -6,8 +6,9 @@ use super::{
     net::FEATURES as NET, net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
 };
 use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
+use pci_spec::{CMD_MEM, COMMAND};
 use std::fs::File;
-use std::io::Write;
+use std::io::{PipeWriter, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
@@ -127,6 +128,9 @@ impl Function for Bench {
         for i in (0..4).filter(|i| be & 1 << i != 0) {
             let access = Access::Write(&bytes[i..=i]);
             self.dev.config_request(FN0, reg + i as u16, access);
+        }
+        if self.settles {
+            self.dev.settle();
         }
     }
 
@@ -431,8 +435,9 @@ mod blk_device {
     virtio_host::virtio_blk_tests!(on_disk(disk_bench));
 
     /// Once an unmapping returns, no request reaches what it unmapped.
-    #[test]
-    fn an_unmapping_waits_for_requests_in_flight() {
+    /// A device in the middle of a read into the buffer, which waits for
+    /// a write to the pipe.
+    fn reading() -> (Driver<Bench>, Buf, PipeWriter) {
         let config = BlkConfig {
             path: "pipe".into(),
             readonly: true,
@@ -440,15 +445,12 @@ mod blk_device {
             queues: 1,
             serial: String::new(),
         };
-        // A read waits for the test to write.
         let (file, disk) = std::io::pipe().unwrap();
         let file = File::from(OwnedFd::from(file));
         let blk = Blk::with(config, file, SECTOR as u64).unwrap();
         let mut bench = Bench::new(Box::new(blk));
         bench.settles = false;
         let mut d = Driver::ready(bench, REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX));
-        // Closed before the device waits for the read, if the test fails.
-        let mut disk = disk;
         let buf = d.buffer(SECTOR, true);
         let bufs = [d.header(VIRTIO_BLK_T_IN, 0), buf, d.status_buf()];
         d.add(0, &bufs);
@@ -457,7 +459,14 @@ mod blk_device {
         while d.mem(taken, 2) != [1, 0] {
             std::thread::yield_now();
         }
+        (d, buf, disk)
+    }
 
+    #[test]
+    fn an_unmapping_waits_for_requests_in_flight() {
+        let (mut d, buf, disk) = reading();
+        // Closed before the device waits for the read, if the test fails.
+        let mut disk = disk;
         let requester = d.dev.requester();
         let (tx, unmapped) = mpsc::channel();
         std::thread::spawn(move || {
@@ -469,6 +478,22 @@ mod blk_device {
         disk.write_all(&[7; SECTOR]).unwrap();
         unmapped.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(d.mem(buf.addr, SECTOR), [7; SECTOR]);
+    }
+
+    /// 7.5.1.1.3: once Bus Master Enable reads as clear, no request of the
+    /// device's is still to come.
+    #[test]
+    fn clearing_bus_master_enable_waits_for_requests_in_flight() {
+        let (mut d, buf, mut disk) = reading();
+        let written = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            disk.write_all(&[7; SECTOR]).unwrap();
+        });
+        d.dev.cfg_write(COMMAND, 0x3, CMD_MEM);
+        assert_eq!(d.mem(buf.addr, SECTOR), [7; SECTOR]);
+        assert!(d.take_used(0).is_some());
+        assert_eq!(d.dev.take_msis(), [1]);
+        written.join().unwrap();
     }
 
     #[test]

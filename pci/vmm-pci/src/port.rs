@@ -370,6 +370,13 @@ impl PciDevice for Port {
         }
     }
 
+    fn set_forwarded(&mut self, forwarded: bool) {
+        let forwarded = forwarded && self.bridge.bus_master();
+        if let Some(dev) = &mut self.link {
+            dev.set_forwarded(forwarded);
+        }
+    }
+
     fn iommu(&self) -> bool {
         self.iommu
     }

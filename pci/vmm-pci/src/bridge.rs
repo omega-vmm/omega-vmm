@@ -114,8 +114,13 @@ impl Bridge {
         routing::Bridge {
             windows: self.windows(),
             buses: self.buses(),
-            bus_master: self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0,
+            bus_master: self.bus_master(),
         }
+    }
+
+    /// Whether it forwards requests from below.
+    pub(super) fn bus_master(&self) -> bool {
+        self.cfg.u32(spec::COMMAND) & spec::CMD_BUS_MASTER != 0
     }
 
     /// A register of the PCI Express Capability.

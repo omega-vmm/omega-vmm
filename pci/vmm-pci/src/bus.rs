@@ -66,6 +66,10 @@ impl<D: PciDevice + ?Sized> Bus<D> {
         }
     }
 
+    pub fn set_forwarded(&mut self, forwarded: bool) {
+        self.0.iter_mut().for_each(|d| d.set_forwarded(forwarded));
+    }
+
     pub fn route_errors(&mut self, number: u8, out: &mut Vec<ErrorMessage>) {
         for (n, d) in self.0.iter_mut().enumerate() {
             d.route_errors(Bdf::new(number, n as u8, 0), out);

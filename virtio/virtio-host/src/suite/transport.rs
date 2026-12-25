@@ -5,7 +5,7 @@ use super::{LIVE, NONE, Virtio};
 use crate::Driver;
 use crate::driver::ACK_DRIVER;
 use pci_host::{BAR0, Function, PAGE, iova};
-use pci_spec::{EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
+use pci_spec::{CMD_BUS_MASTER, CMD_MEM, COMMAND, EXT_CAP_SRIOV, EXT_CAPS, ID, SUBSYSTEM};
 use virtio_bindings::virtio_config::{
     VIRTIO_CONFIG_S_ACKNOWLEDGE, VIRTIO_CONFIG_S_DRIVER, VIRTIO_CONFIG_S_DRIVER_OK,
     VIRTIO_CONFIG_S_FEATURES_OK, VIRTIO_CONFIG_S_NEEDS_RESET, VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
@@ -419,6 +419,27 @@ pub fn a_masked_vector_holds_its_message<F: Function>(dev: &Virtio<F>) {
     assert!(!d.pending(v));
 }
 
+/// PCI, which 4.1.1 holds the device to: without Bus Master Enable, it
+/// makes no memory request.
+///
+/// So it uses no buffer and sends no message; what it was asked for
+/// meanwhile it does once it is a bus master again.
+pub fn nothing_without_bus_master<F: Function>(dev: &Virtio<F>) {
+    let q = dev.nop_queue;
+    let mut d = dev.ready(8);
+    dev.assert_nop(&mut d);
+    d.dev.take_msis();
+    d.dev.cfg_write(COMMAND, 0x3, CMD_MEM);
+    let (head, len) = dev.add_nop(&mut d);
+    d.kick(q);
+    assert_eq!(d.take_used(q), None);
+    assert_eq!(d.dev.take_msis(), NONE);
+    assert_eq!(d.status(), LIVE);
+    d.dev.cfg_write(COMMAND, 0x3, CMD_MEM | CMD_BUS_MASTER);
+    assert_eq!(d.take_used(q), Some((u32::from(head), len)));
+    assert_eq!(d.dev.take_msis(), [u32::from(q) + 1]);
+}
+
 /// 4.1.4.5.1: with MSI-X off, the device sets the queue interrupt bit of
 /// `ISR status` for a used buffer notification, and the configuration
 /// interrupt bit for a configuration change; a read clears them.
@@ -590,6 +611,7 @@ macro_rules! virtio_transport_tests {
                 events_map_to_any_vector,
                 used_buffer_notifications_take_the_queue_vector,
                 a_masked_vector_holds_its_message,
+                nothing_without_bus_master,
                 isr_status_without_msix,
                 needs_reset_notifies_the_configuration_vector,
                 nothing_before_driver_ok,

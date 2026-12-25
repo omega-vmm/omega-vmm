@@ -103,6 +103,11 @@ impl PciDevice for Switch {
         self.ports.counts(out);
     }
 
+    fn set_forwarded(&mut self, forwarded: bool) {
+        self.ports
+            .set_forwarded(forwarded && self.upstream.bus_master());
+    }
+
     fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
         let mut received = Vec::new();
         if let Some(bus) = self.upstream.secondary() {
