@@ -417,6 +417,13 @@ fn ports_report_where_they_are() {
 }
 
 #[test]
+fn without_a_port_there_is_one_bus() {
+    let mut rc = RootComplex::new(ECAM);
+    rc.number_buses().unwrap();
+    assert_eq!(rc.host_bridges(), [(0, 0..=0)]);
+}
+
+#[test]
 fn a_second_host_bridge_numbers_its_buses_after_the_first() {
     let (irq, _) = recording_irq();
     let mut rc = RootComplex::new(ECAM);
@@ -430,8 +437,8 @@ fn a_second_host_bridge_numbers_its_buses_after_the_first() {
 
     assert_eq!(
         rc.host_bridges(),
-        [(0, 0..=16), (1, 17..=255)],
-        "rp0 reserves 1 to 16"
+        [(0, 0..=16), (1, 17..=33)],
+        "rp0 reserves 1 to 16, and rp1 18 to 33"
     );
     assert_eq!(read(&mut rc, Bdf::new(17, 0, 0), 0), ids(ROOT_PORT));
     assert_eq!(
