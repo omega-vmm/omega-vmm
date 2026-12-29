@@ -1,0 +1,18 @@
+[package]
+name = "seccomp"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+seccompiler = "0.5.0"
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+kvm-bindings = "0.14.2"
+
+[lints]
+workspace = true

@@ -4,16 +4,16 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use pci_fabric::config_space::PortType;
+use pci_fabric::port::Port;
+use pci_fabric::root::RootComplex;
+use pci_fabric::switch::Switch;
+use pci_fabric::{Access, Irq, PciDevice};
 use pci_spec::aer::Error;
+use seccomp::Seccomp;
 use std::io;
+use virtio_device::{Console, VirtioPci};
 use vm_memory::GuestMemoryMmap;
-use vmm_pci::config_space::PortType;
-use vmm_pci::port::Port;
-use vmm_pci::root::RootComplex;
-use vmm_pci::switch::Switch;
-use vmm_pci::{Access, Irq, PciDevice};
-use vmm_seccomp::Seccomp;
-use vmm_virtio::{Console, VirtioPci};
 
 const ECAM: u64 = 0xe000_0000;
 const PORTS: [&str; 4] = ["rp0", "rp1", "sw0.0", "sw0.1"];

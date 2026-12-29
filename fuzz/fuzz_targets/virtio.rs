@@ -4,23 +4,25 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use pci_fabric::config_space::PortType;
+use pci_fabric::dma;
+use pci_fabric::{Access, Bdf, ConfigRequest, Irq, PciDevice};
+use seccomp::Seccomp;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
+use virtio_device::{
+    Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
+};
 use virtio_spec::platform::REQUIRED;
 use virtio_spec::transport::common::{
     DEVICE_STATUS, DRIVER_FEATURE, DRIVER_FEATURE_SELECT, QUEUE_DESC, QUEUE_DEVICE, QUEUE_DRIVER,
     QUEUE_ENABLE, QUEUE_SELECT, QUEUE_SIZE,
 };
 use vm_memory::{Bytes, GuestAddress};
-use vmm_pci::config_space::PortType;
-use vmm_pci::dma;
-use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
-use vmm_seccomp::Seccomp;
-use vmm_virtio::{Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
 
 const RAM: u64 = 0x2_0000;
 const BAR: u64 = 0x4000_0000;
