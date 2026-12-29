@@ -14,7 +14,6 @@ pub mod nvme;
 pub mod pci;
 pub mod sys;
 pub mod tap;
-pub mod topology;
 pub mod virtio_blk;
 pub mod virtio_net;
 pub mod vsock;

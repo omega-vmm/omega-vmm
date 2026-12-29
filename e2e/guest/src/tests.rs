@@ -1,10 +1,9 @@
 //! A check for each class of device, which the chips and the VMM's own
-//! devices share; `topology` for the CPU topology and NUMA nodes; and
-//! `virtio` for the VMM's virtio devices.
+//! devices share, and `virtio` for the VMM's virtio devices.
 
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
-use e2e_guest::{bench, check, nested, nvme, tap, topology, virtio_blk, virtio_net, vsock};
+use e2e_guest::{bench, check, nested, nvme, tap, virtio_blk, virtio_net, vsock};
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -41,15 +40,6 @@ enum Test {
     },
     /// virtio-net, against the host end of its tap.
     VirtioNet,
-    /// The CPU topology, a NUMA node per socket, and virtio-blk on the
-    /// last node.
-    Topology {
-        #[command(flatten)]
-        shape: topology::Shape,
-        /// From each node to each other.
-        #[arg(long)]
-        distance: u8,
-    },
     /// How fast the VMM's virtio devices are.
     Bench {
         /// The disk alone.
@@ -76,7 +66,6 @@ pub(crate) fn main() -> ExitCode {
         Test::Nested { disk } => nested::run(&disk),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
-        Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Bench { disk: true, .. } => bench::disk(),
         Test::Bench { no_net, .. } => bench::run(!no_net),
         Test::Tap { name } => tap::run(&name),

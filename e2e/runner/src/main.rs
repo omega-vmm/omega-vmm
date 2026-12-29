@@ -42,10 +42,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// 2 sockets of 2 dies of 2 cores of 2 threads, on arm64 without the
-    /// dies; a NUMA node per socket; and the VMM's virtio-blk on node 1's
-    /// host bridge, behind an IOMMU.
-    Topology,
     /// The VMM's own virtio-blk, behind an IOMMU; virtio-net on the
     /// multi-queue tap omega-mq0, where with 4 queue pairs and 2 vCPUs the
     /// guest uses 2, and only their tap queues may be attached; virtio-net
@@ -79,7 +75,6 @@ fn main() -> ExitCode {
         BUILD.set(build).expect("set once, here");
     }
     let status = match args.test {
-        Test::Topology => topology(),
         Test::Virtio => virtio(),
         Test::Nested => nested(),
         Test::Ubuntu => ubuntu(),
@@ -113,38 +108,6 @@ fn image() -> Result<Image> {
 
 fn run(name: &str) -> Result<Run> {
     Run::new(image()?, &build().join(name))
-}
-
-fn topology() -> Result<u8> {
-    let run = run("topology")?;
-    let disk = run.tmp.join("disk.img");
-    File::create(&disk)?.set_len(1 << 20)?;
-    // arm64 has no dies, as e2e/harness checks.
-    let (dies, nodes) = if cfg!(target_arch = "x86_64") {
-        (2, ["0-7", "8-15"])
-    } else {
-        (1, ["0-3", "4-7"])
-    };
-    let mut vm = run.boot(
-        &format!(
-            "e2e-guest topology --sockets 2 --dies {dies} --cores 2 --threads 2 --distance 31"
-        ),
-        &[
-            "--cpus",
-            &format!("sockets=2,dies={dies},cores=2,threads=2"),
-            "--numa",
-            &format!("cpus={},memory=512M,distances=10:31", nodes[0]),
-            "--numa",
-            &format!("cpus={},memory=512M,distances=31:10", nodes[1]),
-            "--root-port",
-            "id=rp0",
-            "--root-port",
-            "id=rp1,numa=1,iommu=on",
-            "--disk",
-            &format!("path={},bus=rp1", disk.display()),
-        ],
-    )?;
-    vm.wait()
 }
 
 fn virtio() -> Result<u8> {

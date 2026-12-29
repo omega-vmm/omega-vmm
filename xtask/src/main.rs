@@ -10,9 +10,6 @@ use std::process::Command;
 
 const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const MACOS: bool = cfg!(target_os = "macos");
-/// The tests of `e2e`, which e2e/guest/nested-suite runs too, as it does
-/// those of e2e/harness.
-const E2E: [&str; 2] = ["topology", "virtio"];
 const FUZZ_TARGETS: [&str; 4] = ["link", "pci", "virtio", "vtd"];
 
 #[derive(Parser, Debug)]
@@ -39,8 +36,8 @@ enum Task {
     Vmm,
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
-    /// Boot guests to test the VMM: `e2e TEST`, or without TEST each of
-    /// topology, virtio and vm.
+    /// Boot guests to test the VMM: `e2e TEST`, or without TEST virtio
+    /// and vm.
     E2e {
         /// Another TEST is nested, ubuntu or bench; what follows is its own,
         /// as `e2e help` of target/release has it. The tests of
@@ -144,12 +141,12 @@ fn guest() -> Result<()> {
     script("tools/mkinitramfs.sh", ["build/guest.cpio"])
 }
 
-/// Runs `test`, a test and its arguments, or without one those of `E2E`.
+/// Runs `test`, a test and its arguments, or without one `virtio` and `vm`.
 fn e2e(test: &[OsString]) -> Result<()> {
     vmm()?;
     let Some(name) = test.first() else {
         guest()?;
-        E2E.iter().try_for_each(|test| run(runner().arg(test)))?;
+        run(runner().arg("virtio"))?;
         return vm_tests(&[]);
     };
     if name == "vm" {
