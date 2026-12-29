@@ -190,16 +190,4 @@ pub(crate) const fn registers(entry: u64) -> Registers {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_tables_identity_map() {
-        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        write_page_tables(&mem).unwrap();
-        let pd3: u64 = mem.read_obj(GuestAddress(PDPT + 24)).unwrap();
-        assert_eq!(pd3 & !0xfff, PD + 0x3000);
-        let last: u64 = mem.read_obj(GuestAddress(PD + 0x3000 + 511 * 8)).unwrap();
-        assert_eq!(last & !0xfff, 0xffe0_0000);
-    }
-}
+mod tests;
