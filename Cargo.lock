@@ -517,7 +517,6 @@ name = "machine"
 version = "0.0.0"
 dependencies = [
  "acpi_tables",
- "anyhow",
  "event",
  "flate2",
  "linux-loader",
@@ -1092,7 +1091,6 @@ dependencies = [
 name = "vm-config"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "clap",
  "pci-spec",
  "pcie-link",

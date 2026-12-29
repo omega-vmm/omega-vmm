@@ -1,5 +1,4 @@
 use crate::{CpuList, Cpus, Mac, Size};
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// Serializes each type as the string its `Display` writes, and

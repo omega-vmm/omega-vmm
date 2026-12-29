@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 use hypervisor::{Arch, Exits, Hypervisor, Memory, Vm as _};
 use log::info;
 use machine::{
-    Arch as _, Bus, Linux, Machine, Parts, SerialDevice, SerialInput, StopReason, Topology as _,
-    acpi, numa,
+    Arch as _, Bus, Linux, Machine, Parts, SerialDevice, SerialInput, Stop, StopReason,
+    Topology as _, acpi, numa,
 };
 use seccomp::Seccomp;
 use std::fs::File;
@@ -122,7 +122,10 @@ impl Vm {
             serial: uart.clone(),
             pci: Arc::clone(&fabric),
             vtd: fabric.remapping_unit(),
-            exit: exits.0.clone(),
+            stop: Stop::new({
+                let exit = exits.0.clone();
+                move |why| drop(exit.send(Ok(why)))
+            }),
         };
         let mut machine = Machine::<Arch>::new(topology, numa, mmio64.clone(), parts);
         machine.devices.extend(hypervisor.devices());

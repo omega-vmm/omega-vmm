@@ -10,12 +10,10 @@ mod vmlinux;
 
 pub use topology::{Leaf, Topology};
 
-use crate::{Arch, Linux, Map, OnPorts, PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Arch, Linux, Map, OnPorts, PlatformDevice, Region, Result, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
-use anyhow::Result;
 use power::AcpiShutdownDevice;
 use std::ops::Range;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 
@@ -73,8 +71,8 @@ impl Arch for X86_64 {
         Region::Ports(layout::COM1, serial.map(|s| -> OnPorts { s }))
     }
 
-    fn devices(exit: Sender<Result<StopReason>>) -> Vec<PlatformDevice> {
-        let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit)));
+    fn devices(stop: Stop) -> Vec<PlatformDevice> {
+        let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(stop)));
         vec![PlatformDevice {
             name: "acpi_shutdown",
             at: Some(Region::Ports(layout::ACPI_SHUTDOWN, Some(shutdown))),

@@ -4,6 +4,7 @@
 mod console;
 mod cpus;
 mod device;
+mod error;
 pub mod flags;
 mod mac;
 mod numa;
@@ -17,6 +18,7 @@ pub use cpus::Cpus;
 pub use device::{
     Device, Disk, Net, PcieLink, RootPort, Switch, Vfio, VfioUser, Vsock, Wire, port_id,
 };
+pub use error::{ConfigError, Result};
 pub use mac::Mac;
 pub use numa::{CpuList, Node};
 pub use pci_spec::aer::Error as PortError;

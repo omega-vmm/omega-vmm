@@ -1,16 +1,15 @@
 //! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+), or
 //! of the vmlinux it is made of.
 
-use super::bzimage::{self, BzImage, HEADER, INITRD_ADDR_MAX, refused};
+use super::bzimage::{self, BzImage, HEADER, INITRD_ADDR_MAX};
 use super::layout::{
     ACPI_SHUTDOWN, BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4,
     RESET_VECTOR, ZERO_PAGE,
 };
 use super::power::RESET_VALUE;
 use super::vmlinux;
-use crate::Linux;
 use crate::initramfs::Initramfs;
-use anyhow::{Context, Result, ensure};
+use crate::{KernelError, Linux, MachineError, Result};
 use linux_loader::cmdline::Cmdline;
 use linux_loader::loader::load_cmdline;
 use std::fs::File;
@@ -47,28 +46,28 @@ struct Kernel {
 }
 
 fn load_kernel(mem: &GuestMemoryMmap, path: &Path) -> Result<Kernel> {
-    let name = || path.display().to_string();
-    let loading = || format!("loading {}", path.display());
-    let mut file = File::open(path).with_context(name)?;
-    let metadata = file.metadata().with_context(name)?;
+    let unread = |e| MachineError::File(path.into(), e);
+    let refused = |e| MachineError::Kernel(path.into(), e);
+    let mut file = File::open(path).map_err(unread)?;
+    let metadata = file.metadata().map_err(unread)?;
     let mut magic = [0; vmlinux::MAGIC.len()];
     // A pipe can be read only once.
     if metadata.is_file() && metadata.len() >= magic.len() as u64 {
-        file.read_exact(&mut magic).with_context(name)?;
+        file.read_exact(&mut magic).map_err(unread)?;
     }
     if magic == vmlinux::MAGIC {
-        let kernel = vmlinux::load(mem, &mut file, HIMEM).with_context(loading)?;
+        let kernel = vmlinux::load(mem, &mut file, HIMEM).map_err(refused)?;
         return Ok(Kernel {
             header: vmlinux::setup_header(),
             entry: kernel.entry,
             end: kernel.end,
         });
     }
-    let image = std::fs::read(path).with_context(name)?;
-    let image = BzImage::parse(&image, HIMEM).with_context(loading)?;
+    let image = std::fs::read(path).map_err(unread)?;
+    let image = BzImage::parse(&image, HIMEM).map_err(refused)?;
     mem.write_slice(image.kernel, GuestAddress(image.start))
-        .map_err(|_| refused("Unable to read bzImage compressed kernel"))
-        .with_context(loading)?;
+        .map_err(|_| KernelError::BzImage("Unable to read bzImage compressed kernel"))
+        .map_err(refused)?;
     Ok(Kernel {
         header: image.header,
         entry: image.start + STARTUP_64,
@@ -87,7 +86,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
 
     let mut line = Cmdline::new(CMDLINE_MAX)?;
     line.insert_str(cmdline)?;
-    load_cmdline(mem, GuestAddress(CMDLINE), &line)?;
+    load_cmdline(mem, GuestAddress(CMDLINE), &line).map_err(MachineError::LoadCmdline)?;
 
     let mut page = [0; 0x1000];
     let mut set = |at: usize, value: &[u8]| page[at..at + value.len()].copy_from_slice(value);
@@ -105,7 +104,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
             .checked_sub(len)
             .map(|at| at & !0xfff)
             .filter(|at| *at >= kernel.end)
-            .context("initramfs does not fit in low memory")?;
+            .ok_or(MachineError::InitramfsTooHigh)?;
         initramfs.load(mem, at)?;
         set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
         set(RAMDISK_SIZE, &(len as u32).to_le_bytes());
@@ -119,7 +118,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
             .map(|r| (r.start, r.end - r.start, E820_RAM)),
     );
     e820.push((ECAM.start, ECAM.end - ECAM.start, E820_RESERVED));
-    ensure!(e820.len() <= E820_MAX);
+    assert!(e820.len() <= E820_MAX, "RAM is in few pieces");
     set(E820_ENTRIES, &[e820.len() as u8]);
     for (n, &(addr, size, type_)) in e820.iter().enumerate() {
         let at = E820_TABLE + n * E820_ENTRY;

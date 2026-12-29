@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::{ConfigError, Result};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -12,15 +12,15 @@ pub enum ConsoleOutput {
 }
 
 impl FromStr for ConsoleOutput {
-    type Err = String;
+    type Err = ConfigError;
 
-    fn from_str(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self> {
         match s {
             "tty" => Ok(Self::Tty),
             "off" => Ok(Self::Off),
             _ => match s.strip_prefix("file=") {
                 Some(path) if !path.is_empty() => Ok(Self::File(path.into())),
-                _ => Err("expected tty, file=PATH or off".into()),
+                _ => Err(ConfigError::Console),
             },
         }
     }

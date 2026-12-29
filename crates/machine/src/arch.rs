@@ -1,9 +1,7 @@
-use crate::{Linux, PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Linux, PlatformDevice, Region, Result, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
-use anyhow::Result;
 use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_config::Cpus;
 use vm_memory::GuestMemoryMmap;
@@ -42,9 +40,9 @@ pub trait Arch: Debug + Sized + 'static {
     /// Where the serial port is.
     fn serial(serial: Option<Arc<Mutex<SerialDevice>>>) -> Region;
 
-    /// The devices of this architecture alone, one of which may tell `exit`
-    /// that the guest powers off or resets.
-    fn devices(exit: Sender<Result<StopReason>>) -> Vec<PlatformDevice>;
+    /// The devices of this architecture alone, one of which may `stop` the
+    /// machine as the guest powers off or resets.
+    fn devices(stop: Stop) -> Vec<PlatformDevice>;
 }
 
 /// Where a machine's devices are, and the interrupts they have.

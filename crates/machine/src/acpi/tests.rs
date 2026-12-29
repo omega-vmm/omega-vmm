@@ -5,7 +5,7 @@ use super::*;
 use crate::golden::{check, hex};
 use crate::{Aarch64, Parts, Topology as _, X86_64};
 use std::fmt::Write;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::Bytes;
@@ -39,7 +39,7 @@ fn plain<A: Arch>(name: &'static str, cpus: &str, firmware: A::Firmware) -> Case
         serial: None,
         pci: Arc::new(Nothing),
         vtd: None,
-        exit: mpsc::channel().0,
+        stop: crate::Stop::new(|_| ()),
     };
     let boot = Boot {
         host_bridges: vec![(0, 0..=255)],

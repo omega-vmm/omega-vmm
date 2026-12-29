@@ -4,7 +4,7 @@
 //! pick another place, for KASLR.
 
 use super::bzimage::{HEADER, INITRD_ADDR_MAX};
-use anyhow::{Context, Result, ensure};
+use crate::KernelError;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -44,24 +44,29 @@ pub(super) struct Vmlinux {
 
 /// Loads the kernel in `file`, all of which must go at `lowest` or above.
 /// Its BSS is left as it is, for Linux clears that itself.
-pub(super) fn load(mem: &GuestMemoryMmap, file: &mut File, lowest: u64) -> Result<Vmlinux> {
+pub(super) fn load(
+    mem: &GuestMemoryMmap,
+    file: &mut File,
+    lowest: u64,
+) -> Result<Vmlinux, KernelError> {
     let mut header = [0; FILE_HEADER];
     file.rewind()?;
-    file.read_exact(&mut header).context("the ELF header")?;
-    ensure!(
-        header.starts_with(&MAGIC)
-            && header[CLASS] == CLASS_64
-            && header[DATA] == LITTLE_ENDIAN
-            && u16::from_le_bytes(field(&header, MACHINE)) == X86_64
-            && usize::from(u16::from_le_bytes(field(&header, PHENTSIZE))) == PROGRAM_HEADER,
-        "not an x86-64 vmlinux"
-    );
+    file.read_exact(&mut header)
+        .map_err(|e| KernelError::Header("the ELF header", e))?;
+    if !header.starts_with(&MAGIC)
+        || header[CLASS] != CLASS_64
+        || header[DATA] != LITTLE_ENDIAN
+        || u16::from_le_bytes(field(&header, MACHINE)) != X86_64
+        || usize::from(u16::from_le_bytes(field(&header, PHENTSIZE))) != PROGRAM_HEADER
+    {
+        return Err(KernelError::NotVmlinux);
+    }
     let entry = u64::from_le_bytes(field(&header, ENTRY));
     let count = usize::from(u16::from_le_bytes(field(&header, PHNUM)));
     let mut programs = vec![0; count * PROGRAM_HEADER];
     file.seek(SeekFrom::Start(u64::from_le_bytes(field(&header, PHOFF))))?;
     file.read_exact(&mut programs)
-        .context("the program headers")?;
+        .map_err(|e| KernelError::Header("the program headers", e))?;
 
     let (mut end, mut entered) = (0, false);
     for program in programs.chunks_exact(PROGRAM_HEADER) {
@@ -70,18 +75,22 @@ pub(super) fn load(mem: &GuestMemoryMmap, file: &mut File, lowest: u64) -> Resul
         }
         let [offset, start, len, size] =
             [OFFSET, PADDR, FILESZ, MEMSZ].map(|at| u64::from_le_bytes(field(program, at)));
-        ensure!(
-            start >= lowest,
-            "a segment at {start:#x}, below {lowest:#x}"
-        );
-        let segment = start..(start.checked_add(size.max(len))).context("a segment past 2^64")?;
+        if start < lowest {
+            return Err(KernelError::SegmentTooLow { start, lowest });
+        }
+        let segment = start
+            ..start
+                .checked_add(size.max(len))
+                .ok_or(KernelError::SegmentWraps)?;
         file.seek(SeekFrom::Start(offset))?;
         mem.read_exact_volatile_from(GuestAddress(start), file, len as usize)
-            .with_context(|| format!("the segment at {start:#x}, of {len:#x} bytes"))?;
+            .map_err(|source| KernelError::Segment { start, len, source })?;
         entered |= segment.contains(&entry);
         end = end.max(segment.end);
     }
-    ensure!(entered, "its entry, {entry:#x}, is in no segment");
+    if !entered {
+        return Err(KernelError::Entry(entry));
+    }
     Ok(Vmlinux { entry, end })
 }
 

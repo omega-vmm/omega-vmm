@@ -1,7 +1,7 @@
 //! What a vCPU's access reaches: a device, and what metrics call it.
 
+use crate::Result;
 use crate::device::{OnMmio, OnPorts, PlatformDevice, Region};
-use anyhow::Result;
 use log::debug;
 use std::fmt;
 use std::sync::Arc;
