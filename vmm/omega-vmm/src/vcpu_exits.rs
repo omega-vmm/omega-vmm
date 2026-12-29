@@ -106,6 +106,9 @@ pub(crate) fn write(vcpus: &[Arc<ExitDurations>], out: &mut Text) {
 }
 
 #[cfg(test)]
+mod bus_map;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::arch::layout::ECAM;
