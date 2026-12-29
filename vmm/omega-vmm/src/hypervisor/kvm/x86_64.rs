@@ -8,8 +8,8 @@ mod cpuid;
 
 use super::{Handled, Ran};
 use crate::vcpu_exits::Access;
-use anyhow::{Result, bail};
-use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config};
+use anyhow::{Result, bail, ensure};
+use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 pub(super) use vmm_machine::x86_64::X86_64 as Arch;
 use vmm_machine::x86_64::boot::registers;
@@ -18,6 +18,8 @@ use vmm_machine::{Bus, Device, Exit, Topology as _};
 use vmm_pci::Irq;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
+const IA32_MISC_ENABLE: u32 = 0x1a0;
+const FAST_STRINGS: u64 = 1 << 0;
 
 /// A vCPU's features, but for its topology.
 #[derive(Debug)]
@@ -72,12 +74,29 @@ pub(super) fn start(
         let mut cpuid = cpu.cpuid.clone();
         cpuid::set_topology(&mut cpuid, topology, n)?;
         vcpu.set_cpuid2(&cpuid)?;
+        enable_fast_strings(&vcpu)?;
         if n == 0 {
             boot::set_registers(&vcpu, &registers(entry))?;
         }
         vcpus.push(vcpu);
     }
     Ok(vcpus)
+}
+
+/// As firmware does: KVM starts with them off, and Linux on an Intel CPU then
+/// copies and clears memory without them.
+fn enable_fast_strings(vcpu: &VcpuFd) -> Result<()> {
+    let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+        index: IA32_MISC_ENABLE,
+        ..Default::default()
+    }])?;
+    ensure!(
+        vcpu.get_msrs(&mut msrs)? == 1,
+        "KVM has no IA32_MISC_ENABLE"
+    );
+    msrs.as_mut_slice()[0].data |= FAST_STRINGS;
+    ensure!(vcpu.set_msrs(&msrs)? == 1, "KVM keeps IA32_MISC_ENABLE");
+    Ok(())
 }
 
 pub(super) fn signal_msi(vm: &VmFd, addr: u64, data: u32) -> Result<()> {

@@ -5,11 +5,12 @@ use anyhow::{Context, Result, ensure};
 use kvm_bindings::{
     CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2,
 };
-use kvm_ioctls::Kvm;
+use kvm_ioctls::{Cap, Kvm};
 use vmm_machine::x86_64::{Leaf, Topology};
 
 /// Leaf 1's ECX.
 const VMX: u32 = 1 << 5;
+const TSC_DEADLINE: u32 = 1 << 24;
 const HYPERVISOR: u32 = 1 << 31;
 /// Leaf 0x80000001's ECX.
 const SVM: u32 = 1 << 2;
@@ -20,9 +21,16 @@ const SVM_FEATURES: u32 = 0x8000_000a;
 /// run KVM guests, which it otherwise can where the host allows it.
 pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+    // KVM may have the timer and leave it out of its CPUID. A guest without
+    // it waits to measure how fast the local APIC's own timer is.
+    let deadline = if kvm.check_extension(Cap::TscDeadlineTimer) {
+        TSC_DEADLINE
+    } else {
+        0
+    };
     for e in cpuid.as_mut_slice() {
         if e.function == 1 {
-            e.ecx |= HYPERVISOR;
+            e.ecx |= HYPERVISOR | deadline;
         }
     }
     match nested {
