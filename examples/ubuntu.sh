@@ -4,7 +4,7 @@
 # password ubuntu. Ctrl-A x quits, and the copy is thrown away.
 # More arguments go to omega-vmm:
 #   examples/ubuntu.sh --net tap=omega-tap0
-#   examples/ubuntu.sh --net socket=/tmp/net.sock    # as README.md says
+#   examples/ubuntu.sh --net socket=/tmp/net.sock    # as docs/networking.md says
 set -eu
 cd "$(dirname "$0")/.."
 PATH=$PWD/target/release:$PATH
