@@ -544,6 +544,7 @@ version = "0.0.0"
 name = "pcie-link"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "log",
  "pci-spec",
  "serde",

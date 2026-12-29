@@ -11,6 +11,8 @@
 pub mod ats;
 mod downstream_port;
 mod host;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod tlp;
 
 pub use downstream_port::DownstreamPort;
@@ -245,6 +247,9 @@ impl Stream {
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Unix(s) => macos::read(s, buf),
+            #[cfg(not(target_os = "macos"))]
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
         }
@@ -270,6 +275,9 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     fn pair() -> (Stream, Stream) {
         let (a, b) = UnixStream::pair().unwrap();
@@ -286,6 +294,39 @@ mod tests {
         assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Tlp(tlp)));
         assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Reset));
         assert_eq!(Message::read(&mut rx).unwrap(), None);
+    }
+
+    /// Whenever it comes: many times, each a little later into the read.
+    #[test]
+    fn a_shutdown_ends_a_read_at_either_end() {
+        for n in 0..20_000_u32 {
+            let (mut a, far) = pair();
+            // In turn, the reader's own end, as when a port drops, and the
+            // far one.
+            let end = if n % 2 == 0 {
+                a.try_clone().unwrap()
+            } else {
+                far.try_clone().unwrap()
+            };
+            let reading = Arc::new(AtomicBool::new(false));
+            let (tx, ended) = mpsc::channel();
+            let reader = std::thread::spawn({
+                let reading = Arc::clone(&reading);
+                move || {
+                    reading.store(true, Ordering::Release);
+                    let read = a.read(&mut [0; 4]);
+                    tx.send(read.unwrap()).unwrap();
+                }
+            });
+            while !reading.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            (0..n % 1000).for_each(|_| std::hint::spin_loop());
+            end.shutdown().unwrap();
+            let read = ended.recv_timeout(Duration::from_secs(5));
+            assert_eq!(read, Ok(0), "time {n}");
+            reader.join().unwrap();
+        }
     }
 
     #[test]
