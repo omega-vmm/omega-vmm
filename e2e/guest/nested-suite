@@ -9,7 +9,7 @@ for t in /nested/tests/*; do
     echo "e2e: ok   unit tests of ${t##*/}"
 done
 e2e-guest tap omega-mq0
-for t in topology virtio power reboot stop refuse; do
+for t in topology virtio clock power reboot stop refuse; do
     # Behind a prefix, for the lines to be the guest's own only here.
     e2e --build /nested $t 2>&1 | sed 's/^/nested: /'
     echo "e2e: ok   $t, in a nested guest"

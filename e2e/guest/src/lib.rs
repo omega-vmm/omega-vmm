@@ -7,6 +7,7 @@
 
 pub mod bench;
 pub mod check;
+pub mod clock;
 pub mod disk;
 pub mod mem;
 pub mod nested;

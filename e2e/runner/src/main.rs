@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The multi-queue tap of tools/tap-pair.sh.
 const TAP: &str = "omega-mq0";
@@ -56,6 +56,8 @@ enum Test {
     /// The metrics of a guest of 2 vCPUs, then `omega-remote shutdown`, which
     /// presses the power button.
     Power,
+    /// The guest's date as it boots, which must be the host's.
+    Clock,
     /// 4 vCPUs whose guest reboots, having marked its disk, which it finds
     /// marked: behind each IOMMU.
     Reboot,
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
         Test::Topology => topology(),
         Test::Virtio => virtio(),
         Test::Power => power(),
+        Test::Clock => clock(),
         Test::Reboot => reboot(),
         Test::Refuse => refuse(),
         Test::Stop => stop(),
@@ -421,6 +424,13 @@ fn check_metrics(missing: &[&str]) -> bool {
         println!("{}", Line::Fail(format!("no metrics {missing:?}")));
     }
     missing.is_empty()
+}
+
+fn clock() -> Result<u8> {
+    let run = run("clock")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let test = format!("e2e-guest clock --host {now}");
+    run.boot(&test, &["--root-port", "id=rp0"])?.wait()
 }
 
 fn reboot() -> Result<u8> {

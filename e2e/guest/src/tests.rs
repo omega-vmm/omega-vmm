@@ -5,7 +5,7 @@
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
 use e2e_guest::{
-    bench, check, nested, nvidia, nvme, power_button, reboot, tap, topology, virtio_blk,
+    bench, check, clock, nested, nvidia, nvme, power_button, reboot, tap, topology, virtio_blk,
     virtio_net, vsock,
 };
 use e2e_protocol::{Line, step};
@@ -63,6 +63,12 @@ enum Test {
     },
     /// Marks /dev/vda and reboots, or checks that it is marked.
     Reboot,
+    /// The date, against the host's.
+    Clock {
+        /// The host's, in seconds since 1970.
+        #[arg(long)]
+        host: u64,
+    },
     /// Step `power`, then the power button's key.
     PowerButton,
     /// How fast the VMM's virtio devices are.
@@ -94,6 +100,7 @@ pub(crate) fn main() -> ExitCode {
         Test::VirtioNet => virtio_net::run(),
         Test::Topology { shape, distance } => topology::run(&shape, distance),
         Test::Reboot => reboot::run(),
+        Test::Clock { host } => clock::run(host),
         Test::PowerButton => power_button::run(),
         Test::Bench { disk: true, .. } => bench::disk(),
         Test::Bench { no_net, .. } => bench::run(!no_net),
