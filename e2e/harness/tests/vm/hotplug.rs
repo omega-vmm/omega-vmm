@@ -1,16 +1,13 @@
 //! Devices that come and go while the guest runs.
 
 use anyhow::{Result, ensure};
-use e2e_harness::Vm;
+use e2e_harness::{TempFile, Vm};
 
 /// Its switch's port 1 is device 1 on the bus below the upstream port.
 #[test]
 fn a_disk_below_a_switch_works_until_unplugged() -> Result<()> {
+    let image = TempFile::new(b"hello", 1 << 20)?;
     let vm = Vm::boot("--root-port id=rp0 --switch id=sw0,bus=rp0,ports=2")?;
-    let mut image = b"hello".to_vec();
-    image.resize(1 << 20, 0);
-    let image = vm.file("hot.img", &image)?;
-
     vm.remote(&format!("plug sw0.1 --disk path={image},serial=hot"))?;
     let disk = vm.eventually(|| vm.disk("hot"));
     assert_eq!(vm.exec(&format!("head -c 5 /dev/{disk}"))?, "hello");

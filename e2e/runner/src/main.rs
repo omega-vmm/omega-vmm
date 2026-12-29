@@ -9,9 +9,9 @@ mod polled;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{NESTED, PAIRS, POWER, STOP, VSOCK};
+use e2e_protocol::step::{NESTED, PAIRS, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
-use e2e_runner::{IOMMUS, Image, Run, run_ok};
+use e2e_runner::{Image, Run};
 use pci_host::pattern;
 use polled::Polled;
 use std::fs::{self, File};
@@ -19,10 +19,10 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The multi-queue tap of tools/tap-pair.sh.
 const TAP: &str = "omega-mq0";
@@ -52,19 +52,6 @@ enum Test {
     /// on a socket, the one there is without taps, on macOS; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
-    /// The metrics of a guest of 2 vCPUs, then `omega-remote shutdown`, which
-    /// presses the power button.
-    Power,
-    /// The guest's date as it boots, which must be the host's.
-    Clock,
-    /// 4 vCPUs whose guest reboots, having marked its disk, which it finds
-    /// marked: behind each IOMMU.
-    Reboot,
-    /// What this host lacks, asked for: omega-vmm must say so, and exit.
-    /// Nothing on x86-64 Linux.
-    Refuse,
-    /// SIGTERM to a running VMM, which must exit and leave no socket behind.
-    Stop,
     /// Guests of a guest, from build/nested.cpio, which check a virtio-blk of
     /// their VMM's, and then the guest's own, passed through, each behind an
     /// IOMMU; and `--nested off`. On arm64 the guest then runs the other
@@ -94,11 +81,6 @@ fn main() -> ExitCode {
     let status = match args.test {
         Test::Topology => topology(),
         Test::Virtio => virtio(),
-        Test::Power => power(),
-        Test::Clock => clock(),
-        Test::Reboot => reboot(),
-        Test::Refuse => refuse(),
-        Test::Stop => stop(),
         Test::Nested => nested(),
         Test::Ubuntu => ubuntu(),
         Test::Bench { runs, base } => bench::run(runs, base),
@@ -137,7 +119,7 @@ fn topology() -> Result<u8> {
     let run = run("topology")?;
     let disk = run.tmp.join("disk.img");
     File::create(&disk)?.set_len(1 << 20)?;
-    // arm64 has no dies, as `refuse` checks.
+    // arm64 has no dies, as e2e/harness checks.
     let (dies, nodes) = if cfg!(target_arch = "x86_64") {
         (2, ["0-7", "8-15"])
     } else {
@@ -163,47 +145,6 @@ fn topology() -> Result<u8> {
         ],
     )?;
     vm.wait()
-}
-
-/// What this host or its guests lack, by the arguments that ask for it and
-/// what omega-vmm says.
-fn lacking() -> Vec<(&'static [&'static str], &'static str)> {
-    let mut lacking: Vec<(&[&str], &str)> = Vec::new();
-    if cfg!(target_arch = "aarch64") {
-        // Linux 6.8 takes no die from the PPTT, which tells it the topology.
-        lacking.push((&["--cpus", "dies=2"], "use sockets=N"));
-        lacking.push((&["--iommu", "intel"], "is for x86-64 guests"));
-    }
-    if !LINUX {
-        lacking.extend([
-            (&["--shared-memory"][..], "need Linux"),
-            (&["--vfio", "device=0000:01:00.0"], "need Linux"),
-            (&["--vfio-user", "socket=/nonexistent"], "need Linux"),
-            (&["--net", "tap=tap0"], "has no taps"),
-            (&["--seccomp", "on"], "no system call filters"),
-            (&["--seccomp", "log"], "no system call filters"),
-        ]);
-    }
-    lacking
-}
-
-fn refuse() -> Result<u8> {
-    let run = run("refuse")?;
-    let mut status = 0;
-    for (args, why) in lacking() {
-        // Accepted, it would boot, and exit 0.
-        let out = run.vmm("true").arg("--no-reboot").args(args).output()?;
-        let said = String::from_utf8_lossy(&out.stderr);
-        let args = args.join(" ");
-        if !out.status.success() && said.contains(why) {
-            println!("{}", Line::Ok(format!("{args} is refused")));
-        } else {
-            let why = format!("{args}: {}, and no {why:?} in {said:?}", out.status);
-            println!("{}", Line::Fail(why));
-            status = 1;
-        }
-    }
-    Ok(status)
 }
 
 fn virtio() -> Result<u8> {
@@ -322,54 +263,6 @@ fn tap_queues() -> Result<usize> {
     Ok(names.filter(|n| n.starts_with("rx-")).count())
 }
 
-fn power() -> Result<u8> {
-    let run = run("power")?;
-    let api = run.socket("api")?;
-    let args = ["--cpus", "2", "--root-port", "id=rp0", "--api-socket", &api];
-    let mut vm = run.boot("e2e-guest power-button", &args)?;
-    let mut missing = Vec::new();
-    if vm.step(Some(POWER)) {
-        let remote = std::env::current_exe()?.with_file_name("omega-remote");
-        let remote = |args: &[&str]| {
-            run_ok(
-                Command::new(&remote)
-                    .args(["--api-socket", &api])
-                    .args(args),
-            )
-        };
-        remote(&["inject-error", "rp0", "bad-tlp"])?;
-        let mut samples = vec![
-            r#"{reason="mmio",device="pci_config",access="read"}"#,
-            r#"pcie_port_errors_total{port="rp0",error="bad-tlp"} 1"#,
-            // arm64 has no I/O ports.
-            if cfg!(target_arch = "x86_64") {
-                r#"{reason="io",device="serial",access="write"}"#
-            } else {
-                r#"{reason="mmio",device="serial",access="write"}"#
-            },
-        ];
-        if LINUX {
-            samples.extend([
-                r#"kvm_vcpu_exits_total{vcpu="0"}"#,
-                r#"kvm_vcpu_exits_total{vcpu="1"}"#,
-                r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
-            ]);
-        }
-        if LINUX {
-            // What the KVM of each counts for itself.
-            samples.push(if cfg!(target_arch = "x86_64") {
-                "kvm_vm_pages_4k "
-            } else {
-                r#"kvm_vcpu_mmio_exit_user_total{vcpu="0"}"#
-            });
-        }
-        missing = missing_metrics(&api, &samples)?;
-        remote(&["shutdown"])?;
-    }
-    let status = vm.wait()?;
-    Ok(if check_metrics(&missing) { status } else { 1 })
-}
-
 /// Which of `samples` the API at `socket` has no metric like, or only 0.
 fn missing_metrics<'a>(socket: &str, samples: &[&'a str]) -> Result<Vec<&'a str>> {
     let mut stream = UnixStream::connect(socket).context(socket.to_owned())?;
@@ -394,67 +287,6 @@ fn check_metrics(missing: &[&str]) -> bool {
         println!("{}", Line::Fail(format!("no metrics {missing:?}")));
     }
     missing.is_empty()
-}
-
-fn clock() -> Result<u8> {
-    let run = run("clock")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let test = format!("e2e-guest clock --host {now}");
-    run.boot(&test, &["--root-port", "id=rp0"])?.wait()
-}
-
-fn reboot() -> Result<u8> {
-    let run = run("reboot")?;
-    for &iommu in IOMMUS {
-        let disk = run.tmp.join(format!("{iommu}.img"));
-        File::create(&disk)?.set_len(1 << 20)?;
-        let mut vmm = run.vmm("e2e-guest reboot");
-        vmm.args([
-            "--cpus",
-            "4",
-            "--iommu",
-            iommu,
-            "--root-port",
-            "id=rp0,iommu=on",
-            "--api-socket",
-            &run.socket(iommu)?,
-        ])
-        .arg(format!("--disk=path={},bus=rp0", disk.display()));
-        let status = run.start_as(Some(iommu), vmm)?.wait()?;
-        if status != 0 {
-            return Ok(status);
-        }
-    }
-    Ok(0)
-}
-
-fn stop() -> Result<u8> {
-    let run = run("stop")?;
-    let (api, vsock) = (run.socket("api")?, run.socket("vsock")?);
-    let mut vm = run.boot(
-        &format!("echo {}; sleep 120", Line::Step(STOP)),
-        &[
-            "--api-socket",
-            &api,
-            "--vsock",
-            &format!("cid={CID},socket={vsock}"),
-        ],
-    )?;
-    ensure!(vm.step(Some(STOP)), "the guest did not boot");
-    let kill = Command::new("kill")
-        .arg(vm.child.id().to_string())
-        .status()?;
-    ensure!(kill.success(), "kill: {kill}");
-    let status = vm.child.wait()?;
-    ensure!(status.success(), "omega-vmm: {status}");
-    for socket in [api, vsock] {
-        ensure!(!Path::new(&socket).exists(), "{socket} is left");
-    }
-    println!(
-        "{}",
-        Line::Ok("SIGTERM stops the VM and removes its sockets")
-    );
-    Ok(0)
 }
 
 fn nested() -> Result<u8> {

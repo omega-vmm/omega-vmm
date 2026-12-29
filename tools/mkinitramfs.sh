@@ -9,7 +9,7 @@ source "$top/tools/common.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
-mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
+mkdir -p "$root"/{bin,dev,proc,sys,tmp,lib/modules}
 cp "$top/build/bin/busybox" "$root/bin/busybox"
 bin=$(build_guest e2e-agent e2e-guest)
 cp "$bin"/{e2e-agent,e2e-guest} "$root/bin/"
