@@ -32,8 +32,9 @@ use vmm_seccomp::Seccomp;
 use vmm_virtio::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 
 /// The most queues a disk has unless more are asked for: each has a thread
-/// and descriptors of its own.
-const DISK_QUEUES: u8 = 16;
+/// and descriptors of its own. On macOS it has 4 threads, and a guest of 10
+/// vCPUs, each reading 4 KiB at a time, gets the most from 2 queues.
+const DISK_QUEUES: u8 = if cfg!(target_os = "macos") { 2 } else { 16 };
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
