@@ -20,9 +20,9 @@
 //! Errors are `{"error": "<why>"}`.
 
 use crate::device_manager::{DeviceManager, Error};
+use crate::devices::line::Line;
 use crate::metrics::Metrics;
 use anyhow::{Result, anyhow};
-use event::eventfd::EventFd;
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -42,8 +42,8 @@ pub(crate) struct Vmm {
     pub device_manager: Arc<DeviceManager>,
     /// As it was started.
     pub vm: Vm,
-    /// Presses the button when written.
-    pub power_button: EventFd,
+    /// Presses the button when raised.
+    pub power_button: Line,
     pub metrics: Arc<Metrics>,
 }
 
@@ -122,13 +122,11 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
                 ..vmm.vm.clone()
             }),
         )),
-        ("POST", ["v1", "vm", "power-button"]) => match vmm.power_button.write(1) {
-            Ok(()) => {
-                info!("power button pressed");
-                Ok((202, json!({})))
-            }
-            Err(e) => return error(500, e),
-        },
+        ("POST", ["v1", "vm", "power-button"]) => {
+            vmm.power_button.raise();
+            info!("power button pressed");
+            Ok((202, json!({})))
+        }
         ("GET", ["v1", "ports"]) => Ok((200, json(device_manager.ports()))),
         ("GET", ["v1", "ports", id]) => device_manager.port(id).map(|p| (200, json(p))),
         ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
@@ -171,9 +169,9 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use event::eventfd::EFD_NONBLOCK;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
     use std::time::Duration;
     use vm_memory::GuestAddress;
     use vmm_api::config::{Iommu, RootPort, Size, State};
@@ -216,7 +214,7 @@ mod tests {
         Vmm {
             device_manager,
             vm,
-            power_button: EventFd::new(EFD_NONBLOCK).unwrap(),
+            power_button: Line::new(|| {}),
             metrics: Arc::default(),
         }
     }
@@ -275,11 +273,15 @@ mod tests {
 
     #[test]
     fn the_power_button() {
-        let vmm = setup();
+        let (tx, pressed) = mpsc::channel();
+        let vmm = Vmm {
+            power_button: Line::new(move || tx.send(()).unwrap()),
+            ..setup()
+        };
         assert_eq!(handle(&vmm, "GET", "/v1/vm/power-button", "").0, 405);
-        assert!(vmm.power_button.read().is_err(), "not pressed");
+        assert!(pressed.try_recv().is_err(), "not pressed");
         assert_eq!(handle(&vmm, "POST", "/v1/vm/power-button", "").0, 202);
-        assert_eq!(vmm.power_button.read().unwrap(), 1);
+        assert_eq!(pressed.try_iter().count(), 1);
     }
 
     #[test]

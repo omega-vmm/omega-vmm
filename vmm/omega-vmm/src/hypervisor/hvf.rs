@@ -8,7 +8,6 @@
 
 mod ffi;
 mod host;
-mod lines;
 mod power;
 mod syndrome;
 mod vcpu;
@@ -18,12 +17,12 @@ use crate::arch::acpi::{Conduit, Firmware};
 use crate::arch::layout::{self, FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use crate::arch::mmio64;
 use crate::arch::topology::Topology;
+use crate::devices::line::Line;
 use crate::metrics::{Metrics, Running, Text};
 use crate::vcpu_exits::{Device as Accessed, ExitDurations};
 use anyhow::{Result, bail, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
-use lines::Lines;
 use log::warn;
 use power::{Power, Start};
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,7 +79,6 @@ struct Machine(bool);
 pub(crate) struct Vm {
     /// Made anew when the guest resets, as interrupts may still come.
     machine: Arc<RwLock<Machine>>,
-    lines: Arc<Lines>,
     doorbells: Doorbells,
     bad_msis: Arc<Failures>,
     ipa_bits: u32,
@@ -134,23 +132,8 @@ impl Vm {
             mmio64.start >> 30
         );
         let mem = guest_ram::private(&ram)?;
-        let machine = Arc::new(RwLock::new(Machine(false)));
-        let lines = Lines::new({
-            let machine = Arc::clone(&machine);
-            move |irq| {
-                let machine = machine.read().unwrap();
-                if machine.0 {
-                    // SAFETY: it takes any number, and there is a VM.
-                    let result = unsafe { ffi::hv_gic_set_spi(irq, true) };
-                    if let Err(e) = check(result, "raising an interrupt") {
-                        warn!("{e}");
-                    }
-                }
-            }
-        })?;
         let vm = Self {
-            machine,
-            lines,
+            machine: Arc::new(RwLock::new(Machine(false))),
             doorbells: Arc::default(),
             bad_msis: Arc::default(),
             ipa_bits,
@@ -263,9 +246,21 @@ impl Vm {
         })
     }
 
-    /// Signals interrupt `irq`, an edge, whenever `line` is written.
-    pub(crate) fn register_irqfd(&self, line: &EventFd, irq: u32) -> Result<()> {
-        self.lines.add(line, irq)
+    /// Interrupt `irq`. Only a reset, which no vCPU is there for, keeps one
+    /// that raises it waiting.
+    #[expect(clippy::unnecessary_wraps, reason = "another hypervisor can fail")]
+    pub(crate) fn line(&self, irq: u32) -> Result<Line> {
+        let machine = Arc::clone(&self.machine);
+        Ok(Line::new(move || {
+            let machine = machine.read().unwrap();
+            if machine.0 {
+                // SAFETY: it takes any number, and there is a VM.
+                let result = unsafe { ffi::hv_gic_set_spi(irq, true) };
+                if let Err(e) = check(result, "raising an interrupt") {
+                    warn!("{e}");
+                }
+            }
+        }))
     }
 
     /// Runs the vCPUs until one fails or a device sends on `exit`, and stops

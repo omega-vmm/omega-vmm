@@ -22,7 +22,6 @@ use arch::topology::Topology;
 use arch::{boot, platform};
 use device_manager::DeviceManager;
 use devices::serial::{SerialDevice, SerialInput};
-use event::eventfd::{EFD_NONBLOCK, EventFd};
 use hypervisor::{Exit, Vm as Hypervisor};
 use log::{info, warn};
 use metrics::Metrics;
@@ -88,9 +87,8 @@ pub fn run(
     let mut uart = None;
 
     if let Some((out, tty)) = output(&consoles.serial)? {
-        let irqfd = EventFd::new(EFD_NONBLOCK)?;
-        vm.register_irqfd(&irqfd, COM1_IRQ)?;
-        let serial = Arc::new(Mutex::new(SerialDevice::new(irqfd, out)?));
+        let serial = SerialDevice::new(vm.line(COM1_IRQ)?, out)?;
+        let serial = Arc::new(Mutex::new(serial));
         uart = Some(Arc::clone(&serial));
         platform::register_serial(&mut io, Arc::clone(&serial))?;
         if tty {
@@ -107,12 +105,10 @@ pub fn run(
     device_manager.boot(config.pci.clone(), config.iommu)?;
     let metrics = api_socket.map(|_| Arc::<Metrics>::default());
     if let (Some(path), Some(metrics)) = (api_socket, &metrics) {
-        let power_button = EventFd::new(EFD_NONBLOCK)?;
-        vm.register_irqfd(&power_button, POWER_BUTTON_IRQ)?;
         let vmm = api::Vmm {
             device_manager: Arc::clone(&device_manager),
             vm: config.clone(),
-            power_button,
+            power_button: vm.line(POWER_BUTTON_IRQ)?,
             metrics: Arc::clone(metrics),
         };
         api::serve(path, vmm)?;

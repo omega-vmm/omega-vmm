@@ -1,5 +1,6 @@
 //! The platform devices outside the PCI hierarchy.
 
+pub(crate) mod line;
 pub(crate) mod serial;
 
 use std::ops::Range;

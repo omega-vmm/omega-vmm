@@ -15,10 +15,11 @@ use super::{Exit, Exits, Failures, foremost, mmio_read, mmio_write};
 use crate::arch::acpi::Firmware;
 use crate::arch::topology::Topology;
 use crate::arch::{layout, mmio64};
+use crate::devices::line::Line;
 use crate::metrics::{Metrics, Running};
 use crate::vcpu_exits::{Access, Device, ExitDurations};
 use anyhow::{Context, Result, anyhow, ensure};
-use event::eventfd::EventFd;
+use event::eventfd::{EFD_NONBLOCK, EventFd};
 use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use libc::c_int;
@@ -71,8 +72,8 @@ pub(crate) struct Vm {
     kvm: Kvm,
     /// Replaced when the guest resets.
     machine: Arc<RwLock<Machine>>,
-    /// Those registered, each with its GSI.
-    irqfds: Mutex<Vec<(EventFd, u32)>>,
+    /// The lines', each with its GSI.
+    irqfds: Mutex<Vec<(Arc<EventFd>, u32)>>,
     bad_msis: Arc<Failures>,
     bad_doorbells: Arc<Failures>,
     cpu: arch::Cpu,
@@ -179,13 +180,16 @@ impl Vm {
         })
     }
 
-    /// Signals interrupt `irq`, an edge, whenever `irqfd` is written.
-    pub(crate) fn register_irqfd(&self, irqfd: &EventFd, irq: u32) -> Result<()> {
+    /// Interrupt `irq` as an irqfd, which a reset gives the new VM.
+    pub(crate) fn line(&self, irq: u32) -> Result<Line> {
         let gsi = arch::gsi(irq);
-        (self.machine.read().unwrap().fd).register_irqfd(irqfd, gsi)?;
-        let irqfd = irqfd.try_clone()?;
-        self.irqfds.lock().unwrap().push((irqfd, gsi));
-        Ok(())
+        let irqfd = Arc::new(EventFd::new(EFD_NONBLOCK)?);
+        (self.machine.read().unwrap().fd).register_irqfd(&irqfd, gsi)?;
+        self.irqfds.lock().unwrap().push((Arc::clone(&irqfd), gsi));
+        Ok(Line::new(move || {
+            // It fails only when KVM has yet to take more than it can count.
+            drop(irqfd.write(1));
+        }))
     }
 
     /// Runs the vCPUs until one fails or a device sends on `exit`, and stops

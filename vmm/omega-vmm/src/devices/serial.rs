@@ -1,4 +1,6 @@
+use super::line::Line;
 use event::eventfd::EventFd;
+use std::convert::Infallible;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use vm_superio::serial::SerialEvents;
@@ -11,17 +13,13 @@ const MCR: u8 = 4;
 const MCR_OUT2: u8 = 0x08;
 const SCR: u8 = 7;
 
-/// A 16550A UART, its interrupt an irqfd.
-pub(crate) struct SerialDevice(Serial<EventFdTrigger, InputEvents, Box<dyn Write + Send>>);
+/// A 16550A UART.
+pub(crate) struct SerialDevice(Serial<LineTrigger, InputEvents, Box<dyn Write + Send>>);
 
 impl SerialDevice {
-    pub(crate) fn new(irqfd: EventFd, out: Box<dyn Write + Send>) -> io::Result<Self> {
+    pub(crate) fn new(line: Line, out: Box<dyn Write + Send>) -> io::Result<Self> {
         let events = InputEvents(Arc::new(EventFd::new(0)?));
-        Ok(Self(Serial::with_events(
-            EventFdTrigger(irqfd),
-            events,
-            out,
-        )))
+        Ok(Self(Serial::with_events(LineTrigger(line), events, out)))
     }
 
     /// Each register is a byte.
@@ -48,13 +46,14 @@ impl SerialDevice {
 }
 
 #[derive(Debug)]
-pub(crate) struct EventFdTrigger(EventFd);
+pub(crate) struct LineTrigger(Line);
 
-impl Trigger for EventFdTrigger {
-    type E = io::Error;
+impl Trigger for LineTrigger {
+    type E = Infallible;
 
-    fn trigger(&self) -> io::Result<()> {
-        self.0.write(1)
+    fn trigger(&self) -> Result<(), Infallible> {
+        self.0.raise();
+        Ok(())
     }
 }
 
