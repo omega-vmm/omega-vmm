@@ -13,7 +13,7 @@ use super::{pieces, read, readable};
 use event::epoll::EventSet;
 use log::{debug, warn};
 use pcie_link::remove_stale_socket;
-use socket2::{Domain, SockAddr, Socket, Type};
+use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -726,16 +726,12 @@ impl Host {
 /// Connects to the Unix socket at `path`, or fails if its program has yet to
 /// accept as many connections as it lets wait.
 pub(super) fn connect(path: &str) -> io::Result<UnixStream> {
-    #[cfg(target_os = "linux")]
-    let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
-    #[cfg(target_os = "macos")]
-    let socket = {
-        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        socket
-    };
-    socket.connect(&SockAddr::unix(path)?)?;
-    Ok(OwnedFd::from(socket).into())
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    let stream = UnixStream::from(OwnedFd::from(socket));
+    // Not socket2's, whose system call the worker may not make on Linux.
+    stream.set_nonblocking(true)?;
+    SockRef::from(&stream).connect(&SockAddr::unix(path)?)?;
+    Ok(stream)
 }
 
 /// `CONNECT <port>`.
