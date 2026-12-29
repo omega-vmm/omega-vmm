@@ -19,8 +19,8 @@ mod vtd;
 pub mod x86_64;
 
 pub use aarch64::Aarch64;
-pub use bus::{Bus, Labels, Place};
-pub use device::{Device, OnMmio, OnPorts, Parts, Region};
+pub use bus::{Bus, Labels, Target};
+pub use device::{OnMmio, OnPorts, Parts, PlatformDevice, Region};
 pub use line::Line;
 pub use serial::{SerialDevice, SerialInput};
 pub use x86_64::X86_64;
@@ -32,7 +32,7 @@ use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use vm_config::{Cpus, Vm};
+use vm_config::Cpus;
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
 
@@ -51,7 +51,7 @@ pub trait Arch: Debug + Sized + 'static {
     /// Loads `vm`'s kernel, initramfs and command line, with what else Linux
     /// is told as it starts, such as of ACPI's `rsdp`; returns where the boot
     /// CPU is to enter it.
-    fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64>;
+    fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64>;
 
     /// Whether a device that does DMA must say it is coherent.
     const SAY_COHERENT: bool;
@@ -73,7 +73,7 @@ pub trait Arch: Debug + Sized + 'static {
 
     /// The devices of this architecture alone, one of which may tell `exit`
     /// that the guest powers off or resets.
-    fn devices(exit: Sender<Result<Exit>>) -> Vec<Device>;
+    fn devices(exit: Sender<Result<StopReason>>) -> Vec<PlatformDevice>;
 }
 
 /// Where a machine's devices are, and the interrupts they have.
@@ -104,7 +104,7 @@ pub struct Machine<A: Arch> {
     /// The window of 64-bit MMIO.
     pub mmio64: Range<u64>,
     /// In the order that the DSDT has them.
-    pub devices: Vec<Device>,
+    pub devices: Vec<PlatformDevice>,
 }
 
 impl<A: Arch> Machine<A> {
@@ -127,7 +127,12 @@ impl<A: Arch> Machine<A> {
 
     /// Writes ACPI's tables and loads `vm`'s kernel, as each time it boots;
     /// returns where the boot CPU is to enter it.
-    pub fn load(&self, mem: &GuestMemoryMmap, vm: &Vm, boot: acpi::Boot<A>) -> Result<u64> {
+    pub fn load(
+        &self,
+        mem: &GuestMemoryMmap,
+        vm: &vm_config::Vm,
+        boot: acpi::Boot<A>,
+    ) -> Result<u64> {
         let rsdp = acpi::write(mem, self, boot)?;
         A::load(mem, vm, rsdp)
     }
@@ -152,7 +157,7 @@ pub trait Topology: Copy + Debug + Send + Sync {
 
 /// Why the guest has the machine stop, or who else does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit {
+pub enum StopReason {
     Shutdown,
     Reset,
     /// By the user: a signal, or Ctrl-A x.

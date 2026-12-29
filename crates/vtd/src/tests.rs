@@ -2,7 +2,7 @@ mod model;
 
 use super::*;
 use pci::dma;
-use pci::{Msis, recording_irq};
+use pci::{Msis, recording_msi_sender};
 use std::sync::Mutex;
 use vm_memory::Permissions;
 
@@ -40,8 +40,8 @@ impl Vm {
 
     fn with(caching: bool) -> Self {
         let ram = guest_ram::shared(std::slice::from_ref(&(0..RAM))).unwrap();
-        let (irq, msis) = recording_irq();
-        let unit = RemappingUnit::new(ram.clone(), irq, caching);
+        let (msi_sender, msis) = recording_msi_sender();
+        let unit = RemappingUnit::new(ram.clone(), msi_sender, caching);
         let dma = dma::memory(&ram);
         unit.sync(vec![(Bdf::from_id(SID), Arc::clone(dma.iommu()))]);
         let vm = Self {

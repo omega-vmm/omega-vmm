@@ -1,4 +1,4 @@
-use crate::Exit;
+use crate::StopReason;
 use std::sync::mpsc::Sender;
 use vm_device::MutDevicePio;
 use vm_device::bus::{PioAddress, PioAddressOffset};
@@ -14,11 +14,11 @@ const RESET: PioAddressOffset = 2;
 /// ACPI: entering S5 powers the VM off.
 #[derive(Debug)]
 pub(super) struct AcpiShutdownDevice {
-    exit: Sender<anyhow::Result<Exit>>,
+    exit: Sender<anyhow::Result<StopReason>>,
 }
 
 impl AcpiShutdownDevice {
-    pub(super) const fn new(exit: Sender<anyhow::Result<Exit>>) -> Self {
+    pub(super) const fn new(exit: Sender<anyhow::Result<StopReason>>) -> Self {
         Self { exit }
     }
 }
@@ -30,8 +30,8 @@ impl MutDevicePio for AcpiShutdownDevice {
 
     fn pio_write(&mut self, _base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
         let exit = match (offset, data) {
-            (SLEEP_CONTROL, &[v]) if v & SLP_EN != 0 && v >> 2 & 7 == S5 => Exit::Shutdown,
-            (RESET, &[RESET_VALUE]) => Exit::Reset,
+            (SLEEP_CONTROL, &[v]) if v & SLP_EN != 0 && v >> 2 & 7 == S5 => StopReason::Shutdown,
+            (RESET, &[RESET_VALUE]) => StopReason::Reset,
             _ => return,
         };
         drop(self.exit.send(Ok(exit)));

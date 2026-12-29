@@ -1,5 +1,5 @@
 use crate::prometheus::Text;
-use machine::{Bus, Labels, Place};
+use machine::{Bus, Labels, Target};
 use metrics::{Durations, Histogram};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,7 @@ pub(crate) enum Access {
     Write,
 }
 
-/// How long a vCPU's exits to the VMM kept it from the guest, by the place
+/// How long a vCPU's exits to the VMM kept it from the guest, by the target
 /// on the bus and the access.
 #[derive(Debug)]
 pub(crate) struct ExitDurations(Vec<[Histogram; 2]>);
@@ -23,17 +23,17 @@ impl ExitDurations {
     }
 
     /// By the vCPU's own thread.
-    pub(crate) fn record(&self, place: Place, access: Access, duration: Duration) {
-        self.0[place.index()][access as usize].record(duration);
+    pub(crate) fn record(&self, target: Target, access: Access, duration: Duration) {
+        self.0[target.index()][access as usize].record(duration);
     }
 }
 
 /// Writes the durations of all the vCPUs together: a histogram for each
 /// would be most of the metrics, and KVM itself counts each one's exits.
-/// `places` are the bus's.
-pub(crate) fn write(places: &[Labels], vcpus: &[Arc<ExitDurations>], out: &mut Text) {
+/// `targets` are the bus's.
+pub(crate) fn write(targets: &[Labels], vcpus: &[Arc<ExitDurations>], out: &mut Text) {
     out.metric(NAME, "histogram");
-    for (n, Labels { reason, device }) in places.iter().enumerate() {
+    for (n, Labels { reason, device }) in targets.iter().enumerate() {
         for (access, label) in [(Access::Read, "read"), (Access::Write, "write")] {
             let labels = format!(r#"reason="{reason}",device="{device}",access="{label}""#);
             let parts = vcpus.iter().map(|v| &v.0[n][access as usize]);
@@ -57,7 +57,7 @@ mod tests {
         let bus = Bus::new(&[]).unwrap();
         let vcpus: Vec<_> = (0..2).map(|_| Arc::new(ExitDurations::new(&bus))).collect();
         for vcpu in &vcpus {
-            vcpu.record(Place::NO_PORT, Access::Write, Duration::from_micros(3));
+            vcpu.record(Target::NO_PORT, Access::Write, Duration::from_micros(3));
         }
         let mut out = Text::default();
         write(bus.labels(), &vcpus, &mut out);

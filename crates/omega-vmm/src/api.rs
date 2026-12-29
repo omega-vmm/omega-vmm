@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
-use vm_config::{Device, PortError, Vm};
+use vm_config::PortError;
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;
@@ -41,7 +41,7 @@ const BODY_MAX: u64 = 1 << 20;
 pub(crate) struct Vmm {
     pub device_manager: Arc<DeviceManager>,
     /// As it was started.
-    pub vm: Vm,
+    pub vm: vm_config::Vm,
     /// Presses the button when raised.
     pub power_button: Line,
     pub metrics: Arc<Metrics>,
@@ -117,7 +117,7 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
     let reply = match (method, path.as_slice()) {
         ("GET", ["v1", "vm"]) => Ok((
             200,
-            json(Vm {
+            json(vm_config::Vm {
                 pci: device_manager.config(),
                 ..vmm.vm.clone()
             }),
@@ -130,7 +130,7 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
         ("GET", ["v1", "ports"]) => Ok((200, json(device_manager.ports()))),
         ("GET", ["v1", "ports", id]) => device_manager.port(id).map(|p| (200, json(p))),
         ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
-        ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<Device>(body)
+        ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<vm_config::Device>(body)
             .map_err(|e| Error::Invalid(e.into()))
             .and_then(|dev| device_manager.plug(id, dev))
             .map(|p| (201, json(p))),
@@ -169,11 +169,11 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{self, Host};
+    use crate::host::{self, Features};
     use crate::hypervisor::Arch;
     use machine::Arch as _;
     use omega_remote::request;
-    use pci::{IoEvents, recording_irq};
+    use pci::recording_msi_sender;
     use seccomp::Seccomp;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
@@ -186,19 +186,19 @@ mod tests {
         setup_on(host::HERE)
     }
 
-    fn setup_on(host: Host) -> Vmm {
+    fn setup_on(host: Features) -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let device_manager = DeviceManager::new(
             host,
             Arch::MAP,
-            recording_irq().0,
+            recording_msi_sender().0,
             mem,
-            IoEvents::new(|_, _| {}),
+            Arc::new(()),
             Seccomp::On,
             1,
         );
         let rp = |id: &str| {
-            Device::RootPort(RootPort {
+            vm_config::Device::RootPort(RootPort {
                 id: id.into(),
                 iommu: false,
                 numa: 0,
@@ -207,7 +207,7 @@ mod tests {
         };
         let pci = vec![rp("rp0"), rp("rp1")];
         device_manager.boot(pci, Iommu::Virtio).unwrap();
-        let vm = Vm {
+        let vm = vm_config::Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
             cmdline: "console=ttyS0".into(),
@@ -324,7 +324,7 @@ mod tests {
         let user = json!({"type": "vfio_user", "socket": "/none.sock"});
         let below = json!({"type": "switch", "id": "sw0", "ports": [user]});
         let tap = json!({"type": "net", "tap": "none"});
-        let (linux, macos) = (Host::linux::<Arch>(), Host::macos::<Arch>());
+        let (linux, macos) = (Features::linux::<Arch>(), Features::macos::<Arch>());
         for (host, device, why) in [
             (linux, &user, format!("vfio-user /none.sock: {SHARE}")),
             (linux, &below, format!("switch sw0: {SHARE}")),

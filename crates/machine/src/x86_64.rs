@@ -10,14 +10,13 @@ mod vmlinux;
 
 pub use topology::{Leaf, Topology};
 
-use crate::{Arch, Device, Exit, Map, OnPorts, Region, SerialDevice};
+use crate::{Arch, Map, OnPorts, PlatformDevice, Region, SerialDevice, StopReason};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
 use power::AcpiShutdownDevice;
 use std::ops::Range;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use vm_config::Vm;
 use vm_memory::GuestMemoryMmap;
 
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +45,7 @@ impl Arch for X86_64 {
         layout::ram(size)
     }
 
-    fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+    fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
         boot::load(mem, vm, rsdp)
     }
 
@@ -73,9 +72,9 @@ impl Arch for X86_64 {
         Region::Ports(layout::COM1, serial.map(|s| -> OnPorts { s }))
     }
 
-    fn devices(exit: Sender<Result<Exit>>) -> Vec<Device> {
+    fn devices(exit: Sender<Result<StopReason>>) -> Vec<PlatformDevice> {
         let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit)));
-        vec![Device {
+        vec![PlatformDevice {
             name: "acpi_shutdown",
             at: Some(Region::Ports(layout::ACPI_SHUTDOWN, Some(shutdown))),
             irq: None,

@@ -2,8 +2,8 @@
 //! for a hypervisor whose GIC has none.
 
 use super::layout::{MSI_FRAME, MSI_IRQS};
-use crate::device::{Device, Region};
-use pci::Irq;
+use crate::device::{PlatformDevice, Region};
+use pci::MsiSender;
 use std::sync::Arc;
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
@@ -15,11 +15,14 @@ const MSI_SETSPI_NS: u64 = 0x040;
 /// Where a device writes its messages, each the number of an SPI.
 pub const MSI_DOORBELL: u64 = MSI_FRAME.start + MSI_SETSPI_NS;
 
-/// The frame, whose messages `irq` delivers.
-pub fn msi_frame(irq: Irq) -> Device {
-    Device {
+/// The frame, whose messages `msi_sender` delivers.
+pub fn msi_frame(msi_sender: MsiSender) -> PlatformDevice {
+    PlatformDevice {
         name: "msi_frame",
-        at: Some(Region::Mmio(MSI_FRAME, Some(Arc::new(MsiFrame(irq))))),
+        at: Some(Region::Mmio(
+            MSI_FRAME,
+            Some(Arc::new(MsiFrame(msi_sender))),
+        )),
         // The MADT tells of it.
         irq: None,
         aml: None,
@@ -27,7 +30,7 @@ pub fn msi_frame(irq: Irq) -> Device {
 }
 
 /// The frame for the guest's driver: devices' writes come as messages.
-struct MsiFrame(Irq);
+struct MsiFrame(MsiSender);
 
 impl DeviceMmio for MsiFrame {
     fn mmio_read(&self, _: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {
@@ -43,7 +46,7 @@ impl DeviceMmio for MsiFrame {
 
     fn mmio_write(&self, base: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
         if let (MSI_SETSPI_NS, Ok(data)) = (offset, data.try_into()) {
-            self.0.msi(base.0 + offset, u32::from_le_bytes(data));
+            self.0.send(base.0 + offset, u32::from_le_bytes(data));
         }
     }
 }
@@ -51,12 +54,12 @@ impl DeviceMmio for MsiFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pci::recording_irq;
+    use pci::recording_msi_sender;
 
     #[test]
     fn the_msi_frame_says_which_are_msis() {
-        let (irq, sent) = recording_irq();
-        let frame = MsiFrame(irq);
+        let (msi_sender, sent) = recording_msi_sender();
+        let frame = MsiFrame(msi_sender);
         let base = MmioAddress(MSI_FRAME.start);
         let mut typer = [0; 4];
         frame.mmio_read(base, MSI_TYPER, &mut typer);

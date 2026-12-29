@@ -13,7 +13,7 @@ mod tables;
 
 use log::warn;
 use pci::dma::Requester;
-use pci::{Bdf, Irq};
+use pci::{Bdf, MsiSender};
 use pci_spec::ats;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -112,17 +112,17 @@ impl Event {
         masked | pending
     }
 
-    fn set_control(&mut self, value: u32, irq: &Irq) {
+    fn set_control(&mut self, value: u32, msi_sender: &MsiSender) {
         self.unmasked = value & IM == 0;
         if self.unmasked && self.pending {
             self.pending = false;
-            irq.msi(self.addr, self.data);
+            msi_sender.send(self.addr, self.data);
         }
     }
 
-    fn raise(&mut self, irq: &Irq) {
+    fn raise(&mut self, msi_sender: &MsiSender) {
         if self.unmasked {
-            irq.msi(self.addr, self.data);
+            msi_sender.send(self.addr, self.data);
         } else {
             self.pending = true;
         }
@@ -136,7 +136,7 @@ pub struct RemappingUnit(Mutex<State>);
 #[derive(Debug)]
 struct State {
     ram: GuestMemoryMmap,
-    irq: Irq,
+    msi_sender: MsiSender,
     caching: bool,
     status: u32,
     root_table: u64,
@@ -158,18 +158,18 @@ struct State {
 
 impl RemappingUnit {
     /// With translation off; its tables are in `ram`, and its events go to
-    /// `irq`. A function with a `dma::Mapper` needs `caching`, Caching Mode,
+    /// `msi_sender`. A function with a `dma::Mapper` needs `caching`, Caching Mode,
     /// to hear of mappings before it uses them; it costs an invalidation for
     /// each page mapped.
-    pub fn new(ram: GuestMemoryMmap, irq: Irq, caching: bool) -> Self {
-        Self(Mutex::new(State::new(ram, irq, caching)))
+    pub fn new(ram: GuestMemoryMmap, msi_sender: MsiSender, caching: bool) -> Self {
+        Self(Mutex::new(State::new(ram, msi_sender, caching)))
     }
 
     /// As at power on: translation off, of the same functions.
     pub fn reset(&self) {
         let mut s = self.0.lock().unwrap();
         let functions = std::mem::take(&mut s.functions);
-        *s = State::new(s.ram.clone(), s.irq.clone(), s.caching);
+        *s = State::new(s.ram.clone(), s.msi_sender.clone(), s.caching);
         s.functions = functions;
         s.invalidate_contexts();
     }
@@ -216,10 +216,10 @@ impl RemappingUnit {
 }
 
 impl State {
-    fn new(ram: GuestMemoryMmap, irq: Irq, caching: bool) -> Self {
+    fn new(ram: GuestMemoryMmap, msi_sender: MsiSender, caching: bool) -> Self {
         Self {
             ram,
-            irq,
+            msi_sender,
             caching,
             status: 0,
             root_table: 0,
@@ -284,7 +284,7 @@ impl State {
             }
             FECTL => {
                 if low {
-                    self.fault_event.set_control(lo, &self.irq);
+                    self.fault_event.set_control(lo, &self.msi_sender);
                 }
                 if high {
                     self.fault_event.data = hi;
@@ -299,7 +299,7 @@ impl State {
             ICS if high => self.completion_status &= !(hi & IWC),
             IECTL => {
                 if low {
-                    self.completion_event.set_control(lo, &self.irq);
+                    self.completion_event.set_control(lo, &self.msi_sender);
                 }
                 if high {
                     self.completion_event.data = hi;
@@ -398,7 +398,7 @@ impl State {
             let done = self.queue_tail < len && read.is_some_and(|d| self.execute(d));
             if !done {
                 self.fault_status |= IQE;
-                self.fault_event.raise(&self.irq);
+                self.fault_event.raise(&self.msi_sender);
                 return;
             }
             self.queue_head = (self.queue_head + 16) % len;
@@ -428,7 +428,7 @@ impl State {
                 }
                 if lo & 1 << 4 != 0 {
                     self.completion_status |= IWC;
-                    self.completion_event.raise(&self.irq);
+                    self.completion_event.raise(&self.msi_sender);
                 }
             }
             _ => {

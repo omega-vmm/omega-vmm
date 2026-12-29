@@ -19,7 +19,7 @@ use function::Function;
 use log::{debug, warn};
 use pci::dma::Mapper;
 use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Irq};
+use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::PciDevice;
 use pci_spec as spec;
 use pci_spec::sriov;
@@ -81,13 +81,13 @@ impl VfioDevice {
         name: String,
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
-        irq: &Irq,
+        msi_sender: &MsiSender,
         ram: &GuestMemoryMmap,
     ) -> Self {
-        let mut pf = Function::new(pf, false, irq, ram);
+        let mut pf = Function::new(pf, false, msi_sender, ram);
         let vfs: Vec<_> = vfs
             .into_iter()
-            .map(|d| Function::new(d, true, irq, ram))
+            .map(|d| Function::new(d, true, msi_sender, ram))
             .collect();
         let sriov = vfs.first().map(|vf| {
             let s = &mut pf.shadow;

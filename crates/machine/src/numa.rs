@@ -5,7 +5,6 @@
 use crate::Topology;
 use anyhow::{Result, bail, ensure};
 use std::ops::Range;
-use vm_config::{Device, Vm};
 
 /// The distance from a node to itself, and the default to another.
 const LOCAL: u8 = 10;
@@ -20,11 +19,15 @@ pub struct Node {
 
 /// The nodes of `vm`, whose vCPUs are in `topology` and RAM is `ram`;
 /// none if it gives none.
-pub fn nodes<T: Topology>(vm: &Vm, topology: T, ram: &[Range<u64>]) -> Result<Vec<Node>> {
+pub fn nodes<T: Topology>(
+    vm: &vm_config::Vm,
+    topology: T,
+    ram: &[Range<u64>],
+) -> Result<Vec<Node>> {
     let count = vm.numa.len();
     let numa = |rp: u8| usize::from(rp) < count.max(1);
     for d in &vm.pci {
-        if let Device::RootPort(rp) = d {
+        if let vm_config::Device::RootPort(rp) = d {
             ensure!(
                 numa(rp.numa),
                 "root port {}: no NUMA node {}",
@@ -116,15 +119,16 @@ pub fn nodes<T: Topology>(vm: &Vm, topology: T, ram: &[Range<u64>]) -> Result<Ve
 mod tests {
     use super::*;
     use crate::{aarch64, x86_64};
+    use vm_config::Size;
     use vm_config::flags;
-    use vm_config::{self as config, Size};
 
     /// Between two pieces of RAM, for devices.
     const HOLE: Range<u64> = 3 << 30..4 << 30;
 
-    fn vm(cpus: &str, nodes: &[&str]) -> Vm {
-        let numa: Vec<config::Node> = nodes.iter().map(|n| flags::numa_node(n).unwrap()).collect();
-        Vm {
+    fn vm(cpus: &str, nodes: &[&str]) -> vm_config::Vm {
+        let numa: Vec<vm_config::Node> =
+            nodes.iter().map(|n| flags::numa_node(n).unwrap()).collect();
+        vm_config::Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
             cmdline: String::new(),
@@ -133,12 +137,12 @@ mod tests {
             cpus: cpus.parse().unwrap(),
             nested: None,
             numa,
-            iommu: config::Iommu::Virtio,
+            iommu: vm_config::Iommu::Virtio,
             pci: Vec::new(),
         }
     }
 
-    fn nodes_of<T: Topology>(vm: &Vm) -> Result<Vec<Node>> {
+    fn nodes_of<T: Topology>(vm: &vm_config::Vm) -> Result<Vec<Node>> {
         let topology = T::new(vm.cpus)?;
         let low = vm.memory.0.min(HOLE.start);
         let high = HOLE.end..HOLE.end + vm.memory.0 - low;
@@ -177,7 +181,7 @@ mod tests {
     }
 
     fn cover<T: Topology>(llc: &str) {
-        let err = |v: Vm| nodes_of::<T>(&v).unwrap_err().to_string();
+        let err = |v: vm_config::Vm| nodes_of::<T>(&v).unwrap_err().to_string();
         assert_eq!(
             err(vm("2", &["cpus=0,memory=1G"])),
             "CPU 1 is in no NUMA node"
@@ -206,13 +210,13 @@ mod tests {
     #[test]
     fn root_ports_name_a_node() {
         let mut v = vm("1", &[]);
-        let rp = config::RootPort {
+        let rp = vm_config::RootPort {
             id: "rp0".into(),
             iommu: false,
             numa: 1,
             device: None,
         };
-        v.pci.push(Device::RootPort(rp));
+        v.pci.push(vm_config::Device::RootPort(rp));
         assert_eq!(
             nodes_of::<x86_64::Topology>(&v).unwrap_err().to_string(),
             "root port rp0: no NUMA node 1"

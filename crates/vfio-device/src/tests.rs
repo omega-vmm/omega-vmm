@@ -1,7 +1,7 @@
 use super::*;
 use pci::config_space::{ConfigSpace, PciId, PortType};
 use pci::dma::{Mapper, Mapping};
-use pci::{Msis, recording_irq};
+use pci::{Msis, recording_msi_sender};
 use pci_spec::BAR0;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -121,9 +121,9 @@ impl Mapper for FakeDma {
     }
 }
 
-fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
+fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, msi_sender: &MsiSender) -> VfioDevice {
     let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    VfioDevice::new("test".into(), pf, vfs, irq, &ram)
+    VfioDevice::new("test".into(), pf, vfs, msi_sender, &ram)
 }
 
 const fn function(n: u8) -> ConfigRequest {
@@ -166,9 +166,9 @@ fn wait_for(msis: &Msis, n: usize) -> Vec<(u64, u32)> {
 
 #[test]
 fn bars_and_msix_are_the_vmms() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let (pf, state) = fake(0xbeef);
-    let mut d = device(pf, Vec::new(), &irq);
+    let mut d = device(pf, Vec::new(), &msi_sender);
     assert_eq!(read(&mut d, PF, 0), Some(0xbeef_1234));
     assert_eq!(read(&mut d, function(1), 0), None);
 
@@ -206,9 +206,9 @@ fn bars_and_msix_are_the_vmms() {
 
 #[test]
 fn msi_vectors_follow_the_capability() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let (pf, state) = fake(0xbeef);
-    let mut d = device(pf, Vec::new(), &irq);
+    let mut d = device(pf, Vec::new(), &msi_sender);
     let cap = spec::find_cap(|reg| d.pf.dev.config_u32(reg), spec::CAP_MSI).unwrap();
     write(&mut d, cap + 4, 0xfee0_2000);
     write(&mut d, cap + 12, 0x60);
@@ -225,11 +225,11 @@ fn msi_vectors_follow_the_capability() {
 
 #[test]
 fn sriov_enables_vfs_behind_the_pf() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let (pf, pf_state) = fake(0xbeef);
     let (vf0, _) = fake(0xbef0);
     let (vf1, vf1_state) = fake(0xbef0);
-    let mut d = device(pf, vec![vf0, vf1], &irq);
+    let mut d = device(pf, vec![vf0, vf1], &msi_sender);
     let at = Bdf::new(2, 0, 0);
     let rids = |d: &VfioDevice| {
         let mut out = Vec::new();

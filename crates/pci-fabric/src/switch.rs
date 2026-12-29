@@ -4,7 +4,7 @@ use super::{Bus, DOWNSTREAM_PORT, ErrorMessage, PciDevice, UPSTREAM_PORT, routin
 use metrics::Count;
 use pci::config_space::PortType;
 use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
+use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
 use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a
@@ -17,7 +17,7 @@ pub struct Switch {
 
 impl Switch {
     /// Slot numbers are `first_slot` on.
-    pub fn new(id: &str, ports: u8, first_slot: u16, irq: &Irq) -> Self {
+    pub fn new(id: &str, ports: u8, first_slot: u16, msi_sender: &MsiSender) -> Self {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
             Box::new(Port::new(
@@ -26,7 +26,7 @@ impl Switch {
                 kind,
                 n,
                 slot,
-                irq.clone(),
+                msi_sender.clone(),
             ))
         };
         Self {

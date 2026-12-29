@@ -5,7 +5,7 @@ use super::layout::{ACPI_SHUTDOWN, IOAPIC, LAPIC};
 use super::power::{RESET_VALUE, S5};
 use super::topology::Topology;
 use crate::acpi::{OEM, TABLE, bytes};
-use crate::{Device, Topology as _};
+use crate::{PlatformDevice, Topology as _};
 use acpi_tables::aml;
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
@@ -58,7 +58,7 @@ pub(super) fn cpu_affinity(topology: Topology, cpu: u8, domain: u32) -> Vec<u8> 
 }
 
 /// The soft-off state.
-pub(super) fn soft_off(_: &Device) -> Vec<u8> {
+pub(super) fn soft_off(_: &PlatformDevice) -> Vec<u8> {
     let s5 = S5;
     bytes(&aml::Name::new(
         "_S5_".into(),

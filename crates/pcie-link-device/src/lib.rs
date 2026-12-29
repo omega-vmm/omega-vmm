@@ -6,14 +6,14 @@
 use log::warn;
 use pci::config_space::{copy_lanes, lanes};
 use pci::dma::{self, DeviceTlb, Requester};
-use pci::{Access, Bdf, ConfigRequest, Irq};
+use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::routing::{self, AcsViolation, Destination, Routing};
 use pci_fabric::{ErrorMessage, PciDevice};
 use pci_spec::aer::Severity;
 use pci_spec::ats::Translation;
 use pci_spec::{self as spec, sriov};
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
-use pcie_link::{Addr, DownstreamPort, Host, Route};
+use pcie_link::{Addr, DownstreamPort, Route, Upstream};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::RangeInclusive;
@@ -63,12 +63,12 @@ impl DeviceTlb for Atc {
 }
 
 /// What the device's requests reach.
-struct Upstream {
+struct Router {
     link: Arc<OnceLock<Weak<DownstreamPort>>>,
     routing: Arc<RwLock<Routing>>,
     functions: Arc<Functions>,
     ram: GuestMemoryMmap,
-    irq: Irq,
+    msi_sender: MsiSender,
     msi: RangeInclusive<u64>,
     errors: Arc<Mutex<Vec<ErrorMessage>>>,
     events: Box<dyn Fn(Event) + Send>,
@@ -90,7 +90,7 @@ pub enum Event {
     },
 }
 
-impl Upstream {
+impl Router {
     fn memory(&self, requester: Bdf) -> Option<dma::Memory> {
         let mem = self
             .functions
@@ -155,7 +155,7 @@ fn forward(peer: &DownstreamPort, req: &DeviceRequest) -> Route {
     }
 }
 
-impl Host for Upstream {
+impl Upstream for Router {
     fn route(&mut self, req: &DeviceRequest) -> Route {
         let Some((requester, addr, translated)) = req.memory() else {
             return Route::RootComplex;
@@ -210,7 +210,7 @@ impl Host for Upstream {
     }
 
     fn msi(&mut self, addr: u64, data: u32) {
-        self.irq.msi(addr, data);
+        self.msi_sender.send(addr, data);
     }
 
     fn translate(&mut self, requester: Bdf, addr: u64, write: bool) -> Option<Translation> {
@@ -269,7 +269,7 @@ impl LinkDevice {
     /// The device's requests for its peers route as `routing` says.
     pub fn connect(
         addr: Addr,
-        irq: Irq,
+        msi_sender: MsiSender,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
         routing: Arc<RwLock<Routing>>,
@@ -278,12 +278,12 @@ impl LinkDevice {
         let functions = Arc::new(Functions::default());
         let errors = Arc::default();
         let this = Arc::new(OnceLock::new());
-        let up = Upstream {
+        let up = Router {
             link: Arc::clone(&this),
             routing,
             functions: Arc::clone(&functions),
             ram: ram.clone(),
-            irq,
+            msi_sender,
             msi,
             errors: Arc::clone(&errors),
             events,

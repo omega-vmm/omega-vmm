@@ -6,7 +6,7 @@ mod boot;
 #[path = "x86_64/cpuid.rs"]
 mod cpuid;
 
-use super::{Handled, Ran};
+use super::{Exit, Handled};
 use crate::vcpu_exits::Access;
 use anyhow::{Result, bail, ensure};
 use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config};
@@ -14,8 +14,8 @@ use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 pub(super) use machine::x86_64::X86_64 as Arch;
 use machine::x86_64::boot::registers;
 use machine::x86_64::{Firmware, Topology};
-use machine::{Bus, Device, Exit, Topology as _};
-use pci::Irq;
+use machine::{Bus, PlatformDevice, StopReason, Topology as _};
+use pci::MsiSender;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
 const IA32_MISC_ENABLE: u32 = 0x1a0;
@@ -115,7 +115,7 @@ pub(super) const fn gsi(irq: u32) -> u32 {
 }
 
 /// None are left to the VMM.
-pub(super) fn devices(_: Irq) -> Vec<Device> {
+pub(super) fn devices(_: MsiSender) -> Vec<PlatformDevice> {
     Vec::new()
 }
 
@@ -124,10 +124,10 @@ pub(super) fn devices(_: Irq) -> Vec<Device> {
     reason = "KVM has exits of every architecture"
 )]
 pub(super) fn handle(exit: VcpuExit<'_>, bus: &Bus) -> Result<Handled> {
-    Ok(Handled::Ran(match exit {
-        VcpuExit::IoIn(port, data) => Ran::Access(bus.read_port(port, data), Access::Read),
-        VcpuExit::IoOut(port, data) => Ran::Access(bus.write_port(port, data), Access::Write),
-        VcpuExit::Shutdown => Ran::Stop(Exit::Reset),
+    Ok(Handled::Exit(match exit {
+        VcpuExit::IoIn(port, data) => Exit::Access(bus.read_port(port, data), Access::Read),
+        VcpuExit::IoOut(port, data) => Exit::Access(bus.write_port(port, data), Access::Write),
+        VcpuExit::Shutdown => Exit::Stop(StopReason::Reset),
         exit => bail!("unhandled vCPU exit {exit:?}"),
     }))
 }

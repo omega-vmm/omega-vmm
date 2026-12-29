@@ -17,7 +17,8 @@ use device_manager::DeviceManager;
 use hypervisor::{Arch, Hypervisor, Memory, Vm as _};
 use log::{info, warn};
 use machine::{
-    Arch as _, Bus, Exit, Machine, Parts, SerialDevice, SerialInput, Topology as _, acpi, numa,
+    Arch as _, Bus, Machine, Parts, SerialDevice, SerialInput, StopReason, Topology as _, acpi,
+    numa,
 };
 use prometheus::Metrics;
 use seccomp::Seccomp;
@@ -27,7 +28,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
 use virtio_device::Console;
-use vm_config::{ConsoleOutput, Device, Vm};
+use vm_config::ConsoleOutput;
 
 /// Where the guest's serial port and virtio console go.
 #[derive(Debug)]
@@ -49,7 +50,7 @@ pub enum OnReset {
 /// the exit status for omega-vmm: 1 if the guest reset and `on_reset` is to
 /// exit, else 0.
 pub fn run(
-    config: &Vm,
+    config: &vm_config::Vm,
     consoles: &Consoles,
     api_socket: Option<&Path>,
     on_reset: OnReset,
@@ -64,15 +65,15 @@ pub fn run(
     signals::stop_vm(exit.0.clone())?;
     let topology = <Arch as machine::Arch>::Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, topology, &Arch::ram(config.memory.0))?;
-    let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
+    let shared = config.shared_memory || config.pci.iter().any(vm_config::Device::maps_memory);
     let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let Memory { ram, mmio64 } = vm.memory();
     let device_manager = DeviceManager::new(
         host::HERE,
         Arch::MAP,
-        vm.irq(),
+        vm.msi_sender(),
         ram.clone(),
-        vm.io_events(),
+        vm.doorbells(),
         seccomp,
         topology.count(),
     );
@@ -142,7 +143,7 @@ pub fn run(
     };
     seccomp.confine_process()?;
     let mut stopped = boot();
-    while on_reset == OnReset::Reboot && matches!(stopped, Ok(Exit::Reset)) {
+    while on_reset == OnReset::Reboot && matches!(stopped, Ok(StopReason::Reset)) {
         stopped = reboot();
     }
     drop(stdin);
@@ -162,17 +163,17 @@ impl Drop for Devices {
     }
 }
 
-fn exit_status(exit: Exit) -> u8 {
+fn exit_status(exit: StopReason) -> u8 {
     match exit {
-        Exit::Shutdown => {
+        StopReason::Shutdown => {
             info!("the guest powered off");
             0
         }
-        Exit::Stopped => {
+        StopReason::Stopped => {
             info!("stopped");
             0
         }
-        Exit::Reset => {
+        StopReason::Reset => {
             warn!("the guest reset");
             1
         }

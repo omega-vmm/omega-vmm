@@ -1,6 +1,6 @@
 //! The MSI capability's state, and the messages it sends.
 
-use crate::Irq;
+use crate::MsiSender;
 use pci_spec::msi::{ADDR_64, ENABLE, MASKABLE, MME_SHIFT};
 
 /// Message Control's Enable and Multiple Message Enable.
@@ -20,12 +20,12 @@ pub struct Msi {
     data: u32,
     mask: u32,
     pending: u32,
-    irq: Irq,
+    sender: MsiSender,
 }
 
 impl Msi {
     /// For the capability at `cap`.
-    pub const fn new(cap: u16, irq: Irq) -> Self {
+    pub const fn new(cap: u16, sender: MsiSender) -> Self {
         Self {
             cap,
             control: 0,
@@ -33,7 +33,7 @@ impl Msi {
             data: 0,
             mask: 0,
             pending: 0,
-            irq,
+            sender,
         }
     }
 
@@ -103,7 +103,7 @@ impl Msi {
         for v in (0..self.vectors()).filter(|v| ready & 1 << v != 0) {
             self.pending &= !(1 << v);
             // Software leaves the low bits of the data for the vector number.
-            self.irq.msi(self.addr, self.data | v);
+            self.sender.send(self.addr, self.data | v);
         }
     }
 }
@@ -111,7 +111,7 @@ impl Msi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording_irq;
+    use crate::recording_msi_sender;
 
     const CAP: u16 = 0x48;
 
@@ -129,8 +129,8 @@ mod tests {
 
     #[test]
     fn sends_each_allocated_vector() {
-        let (irq, sent) = recording_irq();
-        let mut msi = Msi::new(CAP, irq);
+        let (sender, sent) = recording_msi_sender();
+        let mut msi = Msi::new(CAP, sender);
         msi.trigger(0);
         msi.set_control(ENABLE | 2 << MME_SHIFT);
         msi.sync(read(0));
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn masked_vectors_pend_until_unmasked() {
-        let (irq, sent) = recording_irq();
-        let mut msi = Msi::new(CAP, irq);
+        let (sender, sent) = recording_msi_sender();
+        let mut msi = Msi::new(CAP, sender);
         msi.set_control(ENABLE | 1 << MME_SHIFT);
         msi.sync(read(0b10));
         msi.trigger(1);
@@ -155,8 +155,8 @@ mod tests {
 
     #[test]
     fn disabled_sends_nothing() {
-        let (irq, sent) = recording_irq();
-        let mut msi = Msi::new(CAP, irq);
+        let (sender, sent) = recording_msi_sender();
+        let mut msi = Msi::new(CAP, sender);
         msi.sync(read(0));
         msi.trigger(0);
         assert_eq!(msi.vectors(), 0);

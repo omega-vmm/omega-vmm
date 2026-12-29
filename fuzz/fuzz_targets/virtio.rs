@@ -6,7 +6,7 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use pci::config_space::PortType;
 use pci::dma;
-use pci::{Access, Bdf, ConfigRequest, Irq};
+use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::PciDevice;
 use seccomp::Seccomp;
 use std::fs::File;
@@ -118,7 +118,7 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
                 drop(wire.send(&vec![0; len.into()]));
             }
             let taps = vec![OwnedFd::from(tap).into()];
-            Box::new(Net::with("fuzz", [2, 0, 0, 0, 0, 1], taps, false))
+            Box::new(Net::from_files("fuzz", [2, 0, 0, 0, 0, 1], taps))
         }
         Device::Vsock => {
             LazyLock::force(&LISTENER);
@@ -137,8 +137,9 @@ fuzz_target!(|input: Input| {
     ]);
     let dev = device(&input.device, &endpoints);
     let features = dev.features() & input.features | REQUIRED;
-    let irq = Irq::new(|_, _| {});
-    let mut dev = VirtioPci::new(dev, PortType::Integrated, &ram, irq, Seccomp::Off).unwrap();
+    let msi_sender = MsiSender::new(|_, _| {});
+    let mut dev =
+        VirtioPci::new(dev, PortType::Integrated, &ram, msi_sender, Seccomp::Off).unwrap();
 
     let config = ConfigRequest::Type0 {
         bus: 0,

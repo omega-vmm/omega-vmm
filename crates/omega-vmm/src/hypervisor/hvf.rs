@@ -20,7 +20,7 @@ use log::warn;
 use machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
 use machine::{Line, Topology as _};
-use pci::{IoEvents, Irq};
+use pci::{Doorbell, Doorbells, MsiSender};
 use power::{Power, Start};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -31,7 +31,23 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 const MACOS: u32 = 15;
 
 /// The doorbells, each by its address.
-type Doorbells = Arc<RwLock<BTreeMap<u64, Arc<EventFd>>>>;
+#[derive(Debug, Default)]
+struct Registry(RwLock<BTreeMap<u64, Arc<EventFd>>>);
+
+impl Doorbells for Registry {
+    fn register(&self, doorbell: &Doorbell) {
+        let mut doorbells = self.0.write().unwrap();
+        doorbells.insert(doorbell.addr, Arc::clone(&doorbell.fd));
+    }
+
+    fn unregister(&self, doorbell: &Doorbell) {
+        let mut doorbells = self.0.write().unwrap();
+        // Another may have its address by now.
+        if (doorbells.get(&doorbell.addr)).is_some_and(|fd| Arc::ptr_eq(fd, &doorbell.fd)) {
+            doorbells.remove(&doorbell.addr);
+        }
+    }
+}
 
 /// The process's VM, if it has one.
 #[derive(Debug)]
@@ -41,7 +57,7 @@ struct Machine(bool);
 pub(crate) struct Vm {
     /// Made anew when the guest resets, as interrupts may still come.
     machine: Arc<RwLock<Machine>>,
-    doorbells: Doorbells,
+    doorbells: Arc<Registry>,
     bad_msis: Arc<Failures>,
     ipa_bits: u32,
     el2: bool,
@@ -107,9 +123,9 @@ impl super::Vm for Vm {
         }
     }
 
-    fn irq(&self) -> Irq {
+    fn msi_sender(&self) -> MsiSender {
         let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
-        Irq::new(move |addr, data| {
+        MsiSender::new(move |addr, data| {
             let machine = machine.read().unwrap();
             if machine.0 {
                 // SAFETY: it takes any message, and there is a VM.
@@ -121,19 +137,8 @@ impl super::Vm for Vm {
         })
     }
 
-    fn io_events(&self) -> IoEvents {
-        let doorbells = Arc::clone(&self.doorbells);
-        IoEvents::new(move |d, on| {
-            let mut doorbells = doorbells.write().unwrap();
-            if on {
-                doorbells.insert(d.addr, Arc::clone(&d.fd));
-            } else if doorbells
-                .get(&d.addr)
-                .is_some_and(|fd| Arc::ptr_eq(fd, &d.fd))
-            {
-                doorbells.remove(&d.addr);
-            }
-        })
+    fn doorbells(&self) -> Arc<dyn Doorbells> {
+        Arc::<Registry>::clone(&self.doorbells)
     }
 
     /// Raising it waits only for a reset, during which there are no vCPUs.

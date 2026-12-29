@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::Path;
-use vm_config::Vm;
 use vm_fdt::FdtWriter;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
@@ -65,7 +64,7 @@ fn load_kernel(mem: &GuestMemoryMmap, path: &Path, end: u64) -> Result<Range<u64
 
 /// Loads the kernel, initramfs and what they are told; returns the entry
 /// point, to enter with `FDT.start` in X0.
-pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
     let ram: Vec<Range<u64>> = mem
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
@@ -197,7 +196,7 @@ mod tests {
                 .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
                 .collect();
             let mem = GuestMemoryMmap::from_ranges(&ranges).unwrap();
-            let vm = Vm {
+            let vm = vm_config::Vm {
                 kernel: kernel.clone(),
                 initramfs,
                 cmdline: String::new(),

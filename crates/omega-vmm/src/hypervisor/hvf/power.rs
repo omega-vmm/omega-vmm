@@ -1,7 +1,7 @@
 //! PSCI, which starts and stops CPUs and the machine, and the SMC Calling
 //! Convention's calls it is found by.
 
-use machine::Exit;
+use machine::StopReason;
 use machine::aarch64::mpidr;
 use std::sync::{Condvar, Mutex};
 
@@ -49,7 +49,7 @@ enum State {
 pub(super) enum Outcome {
     Return(i64),
     Off,
-    Stop(Exit),
+    Stop(StopReason),
 }
 
 /// Which CPUs are on.
@@ -154,8 +154,8 @@ impl Power {
                 return Outcome::Off;
             }
             MIGRATE_INFO_TYPE => NO_TRUSTED_OS,
-            SYSTEM_OFF => return Outcome::Stop(Exit::Shutdown),
-            SYSTEM_RESET => return Outcome::Stop(Exit::Reset),
+            SYSTEM_OFF => return Outcome::Stop(StopReason::Shutdown),
+            SYSTEM_RESET => return Outcome::Stop(StopReason::Reset),
             FEATURES => features(arg(1) as u32),
             _ => NOT_SUPPORTED,
         })
@@ -251,7 +251,7 @@ mod tests {
             assert_eq!(call(&power, [f.into(), 0, 0, 0]), NOT_SUPPORTED);
         }
         let stop = |f: u32| power.call(0, [f.into(), 0, 0, 0]);
-        assert_eq!(stop(SYSTEM_OFF), Outcome::Stop(Exit::Shutdown));
-        assert_eq!(stop(SYSTEM_RESET), Outcome::Stop(Exit::Reset));
+        assert_eq!(stop(SYSTEM_OFF), Outcome::Stop(StopReason::Shutdown));
+        assert_eq!(stop(SYSTEM_RESET), Outcome::Stop(StopReason::Reset));
     }
 }

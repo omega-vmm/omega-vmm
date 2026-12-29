@@ -4,7 +4,7 @@ use super::switch::Switch;
 use super::{DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT};
 use metrics::Value;
 use pci::config_space::{ConfigSpace, PciId, PortType};
-use pci::recording_irq;
+use pci::recording_msi_sender;
 use pci::{Access, Bdf, ConfigRequest};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, aer, pcie};
@@ -97,11 +97,11 @@ fn ids(id: PciId) -> u32 {
 
 #[test]
 fn routes_through_a_switch() {
-    let (irq, _) = recording_irq();
-    let mut sw = Switch::new("sw0", 2, 1, &irq);
+    let (msi_sender, _) = recording_msi_sender();
+    let mut sw = Switch::new("sw0", 2, 1, &msi_sender);
     let (ep, _) = Endpoint::boxed();
     sw.port("sw0.1").unwrap().insert(ep);
-    let mut rp = Port::root("rp0", 3, irq, false);
+    let mut rp = Port::root("rp0", 3, msi_sender, false);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();
@@ -145,15 +145,15 @@ fn routes_through_a_switch() {
 
 #[test]
 fn firmware_numbers_buses_with_room_for_hot_plug() {
-    let (irq, _) = recording_irq();
-    let mut sw = Switch::new("sw0", 2, 1, &irq);
+    let (msi_sender, _) = recording_msi_sender();
+    let mut sw = Switch::new("sw0", 2, 1, &msi_sender);
     let (ep, _) = Endpoint::boxed();
     sw.port("sw0.0").unwrap().insert(ep);
-    let mut rp0 = Port::root("rp0", 3, irq.clone(), false);
+    let mut rp0 = Port::root("rp0", 3, msi_sender.clone(), false);
     rp0.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp0)).unwrap();
-    rc.add(0, Box::new(Port::root("rp1", 4, irq, false)))
+    rc.add(0, Box::new(Port::root("rp1", 4, msi_sender, false)))
         .unwrap();
     rc.number_buses().unwrap();
 
@@ -188,9 +188,9 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
 
 #[test]
 fn ari_forwarding_reaches_other_device_numbers() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     let (ep, _) = Endpoint::boxed();
     rp.insert(ep);
     rc.add(0, Box::new(rp)).unwrap();
@@ -226,9 +226,9 @@ const SLOT_EVENTS: u32 = pcie::SLOT_ABP | pcie::SLOT_PDC | pcie::SLOT_HPIE | pci
 
 #[test]
 fn hot_plug_and_attention_button_eject() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(0, Box::new(Port::root("rp0", 7, irq, false)))
+    rc.add(0, Box::new(Port::root("rp0", 7, msi_sender, false)))
         .unwrap();
     let root = Bdf::new(0, 1, 0);
     open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
@@ -303,9 +303,9 @@ fn hot_plug_and_attention_button_eject() {
 
 #[test]
 fn replacing_a_device_retrains_its_link() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Endpoint::boxed().0);
     rc.add(0, Box::new(rp)).unwrap();
     let root = Bdf::new(0, 1, 0);
@@ -347,9 +347,9 @@ fn replacing_a_device_retrains_its_link() {
 
 #[test]
 fn secondary_bus_reset_resets_the_link() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     let (ep, resets) = Endpoint::boxed();
     rp.insert(ep);
     rc.add(0, Box::new(rp)).unwrap();
@@ -361,8 +361,8 @@ fn secondary_bus_reset_resets_the_link() {
 
 #[test]
 fn unplugging_a_powered_off_slot_empties_it() {
-    let (irq, msis) = recording_irq();
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let (msi_sender, msis) = recording_msi_sender();
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Endpoint::boxed().0);
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();
@@ -379,10 +379,10 @@ fn unplugging_a_powered_off_slot_empties_it() {
 
 #[test]
 fn ports_report_where_they_are() {
-    let (irq, _) = recording_irq();
-    let mut sw = Switch::new("sw0", 2, 2, &irq);
+    let (msi_sender, _) = recording_msi_sender();
+    let mut sw = Switch::new("sw0", 2, 2, &msi_sender);
     sw.port("sw0.0").unwrap().insert(Endpoint::boxed().0);
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();
@@ -425,11 +425,11 @@ fn without_a_port_there_is_one_bus() {
 
 #[test]
 fn a_second_host_bridge_numbers_its_buses_after_the_first() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(0, Box::new(Port::root("rp0", 1, irq.clone(), false)))
+    rc.add(0, Box::new(Port::root("rp0", 1, msi_sender.clone(), false)))
         .unwrap();
-    let mut rp1 = Port::root("rp1", 2, irq, false);
+    let mut rp1 = Port::root("rp1", 2, msi_sender, false);
     let (ep, _) = Endpoint::boxed();
     rp1.insert(ep);
     assert_eq!(rc.add(1, Box::new(rp1)).unwrap(), 0);
@@ -478,9 +478,9 @@ impl PciDevice for Vanishing {
 
 #[test]
 fn a_device_gone_from_its_slot_is_a_surprise_removal() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let gone = Arc::new(AtomicBool::new(false));
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Box::new(Vanishing(Arc::clone(&gone))));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();
@@ -547,9 +547,9 @@ fn report_errors(rc: &mut RootComplex, f: Bdf, enables: u32) {
 
 #[test]
 fn errors_cross_a_switch_to_the_root_port() {
-    let (irq, msis) = recording_irq();
-    let mut rp = Port::root("rp0", 3, irq.clone(), false);
-    rp.insert(Box::new(Switch::new("sw0", 2, 1, &irq)));
+    let (msi_sender, msis) = recording_msi_sender();
+    let mut rp = Port::root("rp0", 3, msi_sender.clone(), false);
+    rp.insert(Box::new(Switch::new("sw0", 2, 1, &msi_sender)));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();
     rc.number_buses().unwrap();
@@ -594,9 +594,9 @@ fn errors_cross_a_switch_to_the_root_port() {
 
 #[test]
 fn a_root_port_logs_its_own_uncorrectable_errors() {
-    let (irq, msis) = recording_irq();
+    let (msi_sender, msis) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+    rc.add(0, Box::new(Port::root("rp0", 1, msi_sender, false)))
         .unwrap();
     let root = Bdf::new(0, 1, 0);
     enable_error_interrupts(&mut rc, root);
@@ -633,9 +633,9 @@ fn a_root_port_logs_its_own_uncorrectable_errors() {
 
 #[test]
 fn an_acs_violation_is_logged_as_section_6_12_5_says() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+    rc.add(0, Box::new(Port::root("rp0", 1, msi_sender, false)))
         .unwrap();
     let root = Bdf::new(0, 1, 0);
     let header = [0x0000_0001, 0x0300_07ff, 0xc010_0000, 0];
@@ -710,9 +710,9 @@ fn an_acs_violation_is_logged_as_section_6_12_5_says() {
 
 #[test]
 fn a_poisoned_tlp_is_logged_where_it_came_in() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let mut rc = RootComplex::new(ECAM);
-    rc.add(0, Box::new(Port::root("rp0", 1, irq, false)))
+    rc.add(0, Box::new(Port::root("rp0", 1, msi_sender, false)))
         .unwrap();
     let root = Bdf::new(0, 1, 0);
     report_errors(&mut rc, root, pcie::NONFATAL_ERR);
@@ -753,12 +753,12 @@ impl PciDevice for Forwarded {
 
 #[test]
 fn requests_are_forwarded_if_every_port_above_is_a_bus_master() {
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let forwarded = Arc::new(AtomicBool::new(true));
-    let mut sw = Switch::new("sw0", 1, 2, &irq);
+    let mut sw = Switch::new("sw0", 1, 2, &msi_sender);
     let dev = Box::new(Forwarded(Arc::clone(&forwarded)));
     PciDevice::port(&mut sw, "sw0.0").unwrap().insert(dev);
-    let mut rp = Port::root("rp0", 1, irq, false);
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Box::new(sw));
     let mut rc = RootComplex::new(ECAM);
     rc.add(0, Box::new(rp)).unwrap();

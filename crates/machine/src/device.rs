@@ -4,7 +4,7 @@
 use crate::acpi;
 use crate::serial::SerialDevice;
 use crate::vtd::Vtd;
-use crate::{Arch, Exit};
+use crate::{Arch, StopReason};
 use std::fmt;
 use std::ops::Range;
 use std::sync::mpsc::Sender;
@@ -16,7 +16,7 @@ use vtd::RemappingUnit;
 /// guest reaches that. The buses, what metrics call an access, and the DSDT
 /// are all made of these.
 #[derive(Debug)]
-pub struct Device {
+pub struct PlatformDevice {
     /// What metrics call it, by which devices may go together.
     pub name: &'static str,
     /// None for one with no registers.
@@ -54,12 +54,12 @@ pub struct Parts<P> {
     pub pci: Arc<P>,
     pub vtd: Option<Arc<RemappingUnit>>,
     /// Told when the guest powers off or resets, where a device does that.
-    pub exit: Sender<anyhow::Result<Exit>>,
+    pub exit: Sender<anyhow::Result<StopReason>>,
 }
 
 /// The devices of every machine, and those of `A`'s own, in the order that
 /// the DSDT has them.
-pub(crate) fn devices<A, P>(mmio64: &Range<u64>, parts: Parts<P>) -> Vec<Device>
+pub(crate) fn devices<A, P>(mmio64: &Range<u64>, parts: Parts<P>) -> Vec<PlatformDevice>
 where
     A: Arch,
     P: DeviceMmio + DevicePio + Send + Sync + 'static,
@@ -72,19 +72,19 @@ where
         exit,
     } = parts;
     let mut devices = vec![
-        Device {
+        PlatformDevice {
             aml: Some(acpi::ecam),
             ..pci_memory("pci_config", map.ecam, &pci)
         },
         pci_memory("pci_memory", map.mmio32, &pci),
         pci_memory("pci_memory", mmio64.clone(), &pci),
-        Device {
+        PlatformDevice {
             name: "serial",
             at: Some(A::serial(serial)),
             irq: Some(map.serial_irq),
             aml: Some(acpi::serial),
         },
-        Device {
+        PlatformDevice {
             name: "power_button",
             at: None,
             irq: Some(map.power_button_irq),
@@ -92,13 +92,13 @@ where
         },
     ];
     // The host bridges tell of these two, and the DMAR table of a unit.
-    devices.extend(map.pci_config_io.map(|range| Device {
+    devices.extend(map.pci_config_io.map(|range| PlatformDevice {
         name: "pci_config",
         at: Some(Region::Ports(range, Some(pci))),
         irq: None,
         aml: None,
     }));
-    devices.extend((map.vtd.zip(vtd)).map(|(range, unit)| Device {
+    devices.extend((map.vtd.zip(vtd)).map(|(range, unit)| PlatformDevice {
         name: "vtd",
         at: Some(Region::Mmio(range, Some(Arc::new(Vtd(unit))))),
         irq: None,
@@ -108,11 +108,11 @@ where
     devices
 }
 
-fn pci_memory<P>(name: &'static str, range: Range<u64>, pci: &Arc<P>) -> Device
+fn pci_memory<P>(name: &'static str, range: Range<u64>, pci: &Arc<P>) -> PlatformDevice
 where
     P: DeviceMmio + Send + Sync + 'static,
 {
-    Device {
+    PlatformDevice {
         name,
         at: Some(Region::Mmio(range, Some(Arc::<P>::clone(pci)))),
         irq: None,

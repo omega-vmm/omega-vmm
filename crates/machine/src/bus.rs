@@ -1,6 +1,6 @@
 //! What a vCPU's access reaches: a device, and what metrics call it.
 
-use crate::device::{Device, OnMmio, OnPorts, Region};
+use crate::device::{OnMmio, OnPorts, PlatformDevice, Region};
 use anyhow::Result;
 use log::debug;
 use std::fmt;
@@ -10,9 +10,9 @@ use vm_device::bus::{MmioAddress, MmioBus, MmioRange, PioAddress, PioBus, PioRan
 /// What an access is to, as metrics tell them apart: a number below
 /// `Bus::labels`'s length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Place(usize);
+pub struct Target(usize);
 
-impl Place {
+impl Target {
     /// No device's.
     pub const NO_PORT: Self = Self(0);
     pub const NO_MEMORY: Self = Self(1);
@@ -23,7 +23,7 @@ impl Place {
     }
 }
 
-/// Why accesses to a place exit, and the device they are to.
+/// Why accesses to a target exit, and the device they are to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Labels {
     pub reason: &'static str,
@@ -32,13 +32,13 @@ pub struct Labels {
 
 /// The ports and MMIO of a machine.
 pub struct Bus {
-    ports: PioBus<(Place, OnPorts)>,
-    mmio: MmioBus<(Place, OnMmio)>,
+    ports: PioBus<(Target, OnPorts)>,
+    mmio: MmioBus<(Target, OnMmio)>,
     labels: Vec<Labels>,
 }
 
 impl Bus {
-    pub fn new(devices: &[Device]) -> Result<Self> {
+    pub fn new(devices: &[PlatformDevice]) -> Result<Self> {
         let none = |reason| Labels {
             reason,
             device: "none",
@@ -46,20 +46,20 @@ impl Bus {
         let mut bus = Self {
             ports: PioBus::new(),
             mmio: MmioBus::new(),
-            // As `Place` numbers them.
+            // As `Target` numbers them.
             labels: vec![none(PORTS), none(MMIO)],
         };
-        for Device { name, at, .. } in devices {
+        for PlatformDevice { name, at, .. } in devices {
             match at {
                 Some(Region::Ports(range, Some(device))) => {
-                    let place = bus.place(PORTS, name);
+                    let target = bus.target(PORTS, name);
                     let range = PioRange::new(PioAddress(range.start), range.end - range.start)?;
-                    bus.ports.register(range, (place, Arc::clone(device)))?;
+                    bus.ports.register(range, (target, Arc::clone(device)))?;
                 }
                 Some(Region::Mmio(range, Some(device))) => {
-                    let place = bus.place(MMIO, name);
+                    let target = bus.target(MMIO, name);
                     let range = MmioRange::new(MmioAddress(range.start), range.end - range.start)?;
-                    bus.mmio.register(range, (place, Arc::clone(device)))?;
+                    bus.mmio.register(range, (target, Arc::clone(device)))?;
                 }
                 Some(Region::Ports(_, None) | Region::Mmio(_, None)) | None => {}
             }
@@ -67,11 +67,11 @@ impl Bus {
         Ok(bus)
     }
 
-    /// The place with these labels, which devices may share.
-    fn place(&mut self, reason: &'static str, device: &'static str) -> Place {
+    /// The target with these labels, which devices may share.
+    fn target(&mut self, reason: &'static str, device: &'static str) -> Target {
         let labels = Labels { reason, device };
         let known = self.labels.iter().position(|l| *l == labels);
-        Place(known.unwrap_or_else(|| {
+        Target(known.unwrap_or_else(|| {
             self.labels.push(labels);
             self.labels.len() - 1
         }))
@@ -83,54 +83,54 @@ impl Bus {
     }
 
     /// Reads `addr`, all ones if there is no device.
-    pub fn read(&self, addr: u64, data: &mut [u8]) -> Place {
+    pub fn read(&self, addr: u64, data: &mut [u8]) -> Target {
         let addr = MmioAddress(addr);
-        if let Ok((range, (place, device))) = self.mmio.check_access(addr, data.len()) {
+        if let Ok((range, (target, device))) = self.mmio.check_access(addr, data.len()) {
             device.mmio_read(range.base(), addr - range.base(), data);
-            *place
+            *target
         } else {
             data.fill(0xff);
-            Place::NO_MEMORY
+            Target::NO_MEMORY
         }
     }
 
-    pub fn write(&self, addr: u64, data: &[u8]) -> Place {
+    pub fn write(&self, addr: u64, data: &[u8]) -> Target {
         let at = MmioAddress(addr);
-        if let Ok((range, (place, device))) = self.mmio.check_access(at, data.len()) {
+        if let Ok((range, (target, device))) = self.mmio.check_access(at, data.len()) {
             device.mmio_write(range.base(), at - range.base(), data);
-            *place
+            *target
         } else {
             debug!("unhandled write {addr:#x} {data:x?}");
-            Place::NO_MEMORY
+            Target::NO_MEMORY
         }
     }
 
     /// Whose `addr` is.
-    pub fn at(&self, addr: u64) -> Place {
+    pub fn at(&self, addr: u64) -> Target {
         let device = self.mmio.device(MmioAddress(addr));
-        device.map_or(Place::NO_MEMORY, |(_, (place, _))| *place)
+        device.map_or(Target::NO_MEMORY, |(_, (target, _))| *target)
     }
 
     /// Reads `port`, all ones if there is no device.
-    pub fn read_port(&self, port: u16, data: &mut [u8]) -> Place {
+    pub fn read_port(&self, port: u16, data: &mut [u8]) -> Target {
         let port = PioAddress(port);
-        if let Ok((range, (place, device))) = self.ports.check_access(port, data.len()) {
+        if let Ok((range, (target, device))) = self.ports.check_access(port, data.len()) {
             device.pio_read(range.base(), port - range.base(), data);
-            *place
+            *target
         } else {
             data.fill(0xff);
-            Place::NO_PORT
+            Target::NO_PORT
         }
     }
 
-    pub fn write_port(&self, port: u16, data: &[u8]) -> Place {
+    pub fn write_port(&self, port: u16, data: &[u8]) -> Target {
         let at = PioAddress(port);
-        if let Ok((range, (place, device))) = self.ports.check_access(at, data.len()) {
+        if let Ok((range, (target, device))) = self.ports.check_access(at, data.len()) {
             device.pio_write(range.base(), at - range.base(), data);
-            *place
+            *target
         } else {
             debug!("unhandled out {port:#x} {data:x?}");
-            Place::NO_PORT
+            Target::NO_PORT
         }
     }
 }
@@ -178,8 +178,8 @@ mod tests {
         }
     }
 
-    fn device(name: &'static str, at: Region) -> Device {
-        Device {
+    fn device(name: &'static str, at: Region) -> PlatformDevice {
+        PlatformDevice {
             name,
             at: Some(at),
             irq: None,
@@ -187,7 +187,7 @@ mod tests {
         }
     }
 
-    fn mmio(name: &'static str, range: Range<u64>, echo: &Arc<Echo>) -> Device {
+    fn mmio(name: &'static str, range: Range<u64>, echo: &Arc<Echo>) -> PlatformDevice {
         device(name, Region::Mmio(range, Some(Arc::<Echo>::clone(echo))))
     }
 
@@ -203,36 +203,36 @@ mod tests {
             device("off", Region::Mmio(0x8000..0x9000, None)),
         ])
         .unwrap();
-        let labels = |place: Place| {
-            let Labels { reason, device } = bus.labels()[place.index()];
+        let labels = |target: Target| {
+            let Labels { reason, device } = bus.labels()[target.index()];
             (reason, device)
         };
         let read = |addr, len| {
             let mut data = vec![0; len];
-            let place = bus.read(addr, &mut data);
-            (labels(place), data[0])
+            let target = bus.read(addr, &mut data);
+            (labels(target), data[0])
         };
         assert_eq!(read(0x1004, 4), (("mmio", "a"), 4));
         assert_eq!(read(0x100a, 2), (("mmio", "b"), 2));
-        assert_eq!(bus.at(0x1000), bus.at(0x4fff), "one name, one place");
+        assert_eq!(bus.at(0x1000), bus.at(0x4fff), "one name, one target");
         // Past the end, though it starts in a device; none; and one that is
         // told of but not there.
         for (addr, len) in [(0x1004, 8), (0x3000, 1), (0x8000, 1)] {
             assert_eq!(read(addr, len), (("mmio", "none"), 0xff));
         }
-        assert_eq!(bus.at(0x8000), Place::NO_MEMORY);
+        assert_eq!(bus.at(0x8000), Target::NO_MEMORY);
 
         let mut data = [0];
         assert_eq!(labels(bus.read_port(0x13, &mut data)), ("io", "a"));
         assert_eq!(data, [3]);
-        assert_eq!(bus.read_port(0x18, &mut data), Place::NO_PORT);
+        assert_eq!(bus.read_port(0x18, &mut data), Target::NO_PORT);
         assert_eq!(data, [0xff]);
-        assert_eq!(labels(Place::NO_PORT), ("io", "none"));
+        assert_eq!(labels(Target::NO_PORT), ("io", "none"));
 
         assert_eq!(bus.write(0x1002, &[1, 2]), bus.at(0x1002));
-        assert_eq!(bus.write(0x1007, &[1, 2]), Place::NO_MEMORY);
+        assert_eq!(bus.write(0x1007, &[1, 2]), Target::NO_MEMORY);
         assert_eq!(labels(bus.write_port(0x11, &[3])), ("io", "a"));
-        assert_eq!(bus.write_port(0x20, &[3]), Place::NO_PORT);
+        assert_eq!(bus.write_port(0x20, &[3]), Target::NO_PORT);
         let written = echo.0.lock().unwrap();
         assert_eq!(*written, [(2, vec![1, 2]), (1, vec![3])]);
     }

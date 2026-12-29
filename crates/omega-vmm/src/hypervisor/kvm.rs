@@ -9,7 +9,8 @@ mod arch;
 mod arch;
 mod stats;
 
-use super::{Failures, Memory, Ran};
+use super::vcpu::{self, Exit};
+use super::{Failures, Memory};
 use crate::prometheus::Statistics;
 use crate::vcpu_exits::Access;
 use anyhow::{Context, Result, anyhow};
@@ -18,8 +19,8 @@ use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use libc::c_int;
 use log::{debug, warn};
-use machine::{Bus, Device, Line, Place};
-use pci::{IoEvents, Irq};
+use machine::{Bus, Line, PlatformDevice, Target};
+use pci::{Doorbell, Doorbells, MsiSender};
 use stats::KvmStats;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
@@ -39,7 +40,7 @@ type Firmware = <arch::Arch as machine::Arch>::Firmware;
 
 /// What an exit that not every architecture has comes to.
 enum Handled {
-    Ran(Ran),
+    Exit(Exit),
     /// An exception, which this has the vCPU take.
     #[cfg_attr(
         target_arch = "x86_64",
@@ -56,7 +57,6 @@ pub(crate) struct Vm {
     /// The lines', each with its GSI.
     irqfds: Mutex<Vec<(Arc<EventFd>, u32)>>,
     bad_msis: Arc<Failures>,
-    bad_doorbells: Arc<Failures>,
     cpu: arch::Cpu,
     topology: Topology,
     memory: Memory,
@@ -81,7 +81,6 @@ impl super::Vm for Vm {
             machine: Arc::new(RwLock::new(machine)),
             irqfds: Mutex::default(),
             bad_msis: Arc::default(),
-            bad_doorbells: Arc::default(),
             cpu,
             topology,
             memory,
@@ -96,9 +95,9 @@ impl super::Vm for Vm {
         arch::firmware(&self.cpu, &self.machine.read().unwrap().vcpus)
     }
 
-    fn irq(&self) -> Irq {
+    fn msi_sender(&self) -> MsiSender {
         let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
-        Irq::new(move |addr, data| {
+        MsiSender::new(move |addr, data| {
             let result = arch::signal_msi(&machine.read().unwrap().fd, addr, data);
             if let Err(e) = result {
                 bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
@@ -106,25 +105,14 @@ impl super::Vm for Vm {
         })
     }
 
-    fn devices(&self) -> Vec<Device> {
-        arch::devices(self.irq())
+    fn devices(&self) -> Vec<PlatformDevice> {
+        arch::devices(self.msi_sender())
     }
 
-    /// As ioeventfds: a write signals one without leaving the kernel.
-    fn io_events(&self) -> IoEvents {
-        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_doorbells));
-        IoEvents::new(move |d, on| {
-            let addr = IoEventAddress::Mmio(d.addr);
-            let machine = machine.read().unwrap();
-            let result = if on {
-                machine.fd.register_ioevent(&d.fd, &addr, NoDatamatch)
-            } else {
-                machine.fd.unregister_ioevent(&d.fd, &addr, NoDatamatch)
-            };
-            drop(machine);
-            if let Err(e) = result {
-                bad.log(format_args!("doorbell at {:#x}: {e}", d.addr));
-            }
+    fn doorbells(&self) -> Arc<dyn Doorbells> {
+        Arc::new(IoEventFds {
+            machine: Arc::clone(&self.machine),
+            bad: Failures::default(),
         })
     }
 
@@ -175,6 +163,44 @@ impl super::Vm for Vm {
     }
 }
 
+/// Doorbells as ioeventfds: a write signals one without leaving the kernel.
+#[derive(Debug)]
+struct IoEventFds {
+    machine: Arc<RwLock<Machine>>,
+    bad: Failures,
+}
+
+impl IoEventFds {
+    fn check(&self, doorbell: &Doorbell, result: Result<(), kvm_ioctls::Error>) {
+        if let Err(e) = result {
+            self.bad
+                .log(format_args!("doorbell at {:#x}: {e}", doorbell.addr));
+        }
+    }
+}
+
+impl Doorbells for IoEventFds {
+    fn register(&self, doorbell: &Doorbell) {
+        let addr = IoEventAddress::Mmio(doorbell.addr);
+        let machine = self.machine.read().unwrap();
+        let result = machine
+            .fd
+            .register_ioevent(&doorbell.fd, &addr, NoDatamatch);
+        drop(machine);
+        self.check(doorbell, result);
+    }
+
+    fn unregister(&self, doorbell: &Doorbell) {
+        let addr = IoEventAddress::Mmio(doorbell.addr);
+        let machine = self.machine.read().unwrap();
+        let result = machine
+            .fd
+            .unregister_ioevent(&doorbell.fd, &addr, NoDatamatch);
+        drop(machine);
+        self.check(doorbell, result);
+    }
+}
+
 /// Has the signal that stops a vCPU interrupt `KVM_RUN` and nothing else.
 fn interrupt_vcpus() -> io::Result<()> {
     const extern "C" fn ignore(_: c_int) {}
@@ -211,7 +237,7 @@ fn create(
 #[derive(Debug)]
 pub(crate) struct Vcpu(VcpuFd);
 
-impl super::Vcpu for Vcpu {
+impl vcpu::Vcpu for Vcpu {
     type Seed = VcpuFd;
     type Kicker = ();
 
@@ -221,22 +247,22 @@ impl super::Vcpu for Vcpu {
 
     fn kicker(&self) {}
 
-    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran> {
+    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Exit> {
         let exit = self.0.run();
         exited();
         Ok(match exit {
-            Ok(VcpuExit::MmioRead(addr, data)) => Ran::Access(bus.read(addr, data), Access::Read),
+            Ok(VcpuExit::MmioRead(addr, data)) => Exit::Access(bus.read(addr, data), Access::Read),
             Ok(VcpuExit::MmioWrite(addr, data)) => {
-                Ran::Access(bus.write(addr, data), Access::Write)
+                Exit::Access(bus.write(addr, data), Access::Write)
             }
             Ok(exit) => match arch::handle(exit, bus)? {
-                Handled::Ran(ran) => ran,
+                Handled::Exit(exit) => exit,
                 Handled::Inject(inject) => {
                     inject(&self.0)?;
-                    Ran::Access(Place::NO_MEMORY, Access::Read)
+                    Exit::Access(Target::NO_MEMORY, Access::Read)
                 }
             },
-            Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Ran::Nothing,
+            Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Exit::Nothing,
             Err(e) => return Err(e).context("KVM_RUN"),
         })
     }

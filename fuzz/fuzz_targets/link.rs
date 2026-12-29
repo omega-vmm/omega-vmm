@@ -6,11 +6,11 @@ use libfuzzer_sys::fuzz_target;
 use pci_spec::Bdf;
 use pci_spec::ats::Translation;
 use pcie_link::tlp::{self, Completion, DeviceRequest, Request};
-use pcie_link::{Host, serve};
+use pcie_link::{Upstream, serve};
 
 struct Memory;
 
-impl Host for Memory {
+impl Upstream for Memory {
     fn read(&mut self, _: Bdf, _: u64, data: &mut [u8]) -> bool {
         data.fill(0xa5);
         true

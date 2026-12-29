@@ -16,7 +16,6 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
-use vm_config::Vm;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 const E820_RAM: u32 = 1;
@@ -77,7 +76,7 @@ fn load_kernel(mem: &GuestMemoryMmap, path: &Path) -> Result<Kernel> {
 }
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
-pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
     let cmdline = vm.cmdline.as_str();
     let ram: Vec<Range<u64>> = mem
         .iter()

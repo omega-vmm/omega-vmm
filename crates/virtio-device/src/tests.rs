@@ -9,7 +9,7 @@ use metrics::Value;
 use pci::Bdf;
 use pci::config_space::PortType;
 use pci::dma::{Mapping, Requester};
-use pci::{Access, ConfigRequest, Msis, recording_irq};
+use pci::{Access, ConfigRequest, Msis, recording_msi_sender};
 use pci_fabric::PciDevice;
 use pci_spec::{CMD_MEM, COMMAND};
 use pci_testing::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
@@ -69,8 +69,15 @@ impl Bench {
     fn new(dev: Box<dyn VirtioDevice>) -> Self {
         let mem =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
-        let (irq, msis) = recording_irq();
-        let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq, Seccomp::default()).unwrap();
+        let (msi_sender, msis) = recording_msi_sender();
+        let dev = VirtioPci::new(
+            dev,
+            PortType::Integrated,
+            &mem,
+            msi_sender,
+            Seccomp::default(),
+        )
+        .unwrap();
         let bench = Self {
             dev,
             mem,
@@ -199,7 +206,7 @@ fn net_device(pairs: u8) -> (Bench, Vec<UnixDatagram>) {
             (File::from(OwnedFd::from(device_end)), far)
         })
         .unzip();
-    let mut bench = Bench::new(Box::new(Net::with("test", MAC, taps, false)));
+    let mut bench = Bench::new(Box::new(Net::from_files("test", MAC, taps)));
     bench.wire = Some(wires.remove(0));
     (bench, wires)
 }
@@ -508,7 +515,7 @@ mod socket_net_device {
         }
 
         fn device(&self) -> Bench {
-            let mut bench = Bench::new(Box::new(Net::socket(&self.path(), MAC).unwrap()));
+            let mut bench = Bench::new(Box::new(Net::connect(&self.path(), MAC).unwrap()));
             bench.wire_header = 0;
             bench
         }
@@ -595,7 +602,7 @@ mod socket_net_device {
     #[test]
     fn a_device_needs_the_other_end() {
         let dir = Dir::new();
-        let error = |path: &Path| Net::socket(path, MAC).unwrap_err().to_string();
+        let error = |path: &Path| Net::connect(path, MAC).unwrap_err().to_string();
         assert!(error(&dir.path()).contains("net.sock: "));
         assert!(dir.files().is_empty());
         let long = PathBuf::from(format!("/tmp/{}/a", "x".repeat(90)));

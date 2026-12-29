@@ -200,21 +200,21 @@ impl FrameCounts {
 
 impl Net {
     /// On the tap `name`, with a queue of it for each queue pair.
-    pub fn new(name: &str, mac: [u8; 6], pairs: usize) -> io::Result<Self> {
-        let taps = tap::open(name, pairs)?;
-        Ok(Self::with(name, mac, taps, true))
+    pub fn open_tap(name: &str, mac: [u8; 6], pairs: usize) -> io::Result<Self> {
+        let links = tap::open(name, pairs)?.into_iter().map(Link::Tap).collect();
+        Ok(Self::on(name.to_owned(), mac, links, true))
     }
 
-    /// On `taps`, a queue of a virtio tap or a socket like one for each
-    /// queue pair.
-    pub fn with(name: &str, mac: [u8; 6], taps: Vec<File>, tap: bool) -> Self {
-        let links = taps.into_iter().map(Link::Tap).collect();
-        Self::on(name.to_owned(), mac, links, tap)
+    /// On `files`, for each queue pair a socket that is like a queue of a
+    /// virtio tap.
+    pub fn from_files(name: &str, mac: [u8; 6], files: Vec<File>) -> Self {
+        let links = files.into_iter().map(Link::Tap).collect();
+        Self::on(name.to_owned(), mac, links, false)
     }
 
     /// On the Unix datagram socket at `path`, which its other end has bound,
     /// from one in the same directory.
-    pub fn socket(path: &Path, mac: [u8; 6]) -> io::Result<Self> {
+    pub fn connect(path: &Path, mac: [u8; 6]) -> io::Result<Self> {
         let (socket, own) = Socket::connect(path)?;
         let name = path.display().to_string();
         Ok(Self {

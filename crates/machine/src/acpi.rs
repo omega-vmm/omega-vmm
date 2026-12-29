@@ -6,7 +6,7 @@
 //! interrupt controller and how the guest powers off.
 
 use crate::numa::Node;
-use crate::{Arch, Device, Machine, Region};
+use crate::{Arch, Machine, PlatformDevice, Region};
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::mcfg::MCFG;
@@ -314,7 +314,7 @@ fn device(path: &str, body: Vec<&dyn Aml>) -> Vec<u8> {
 }
 
 /// Has the guest's OS leave the ECAM alone.
-pub(crate) fn ecam(d: &Device) -> Vec<u8> {
+pub(crate) fn ecam(d: &PlatformDevice) -> Vec<u8> {
     device(
         "_SB_.MRES",
         vec![
@@ -325,7 +325,7 @@ pub(crate) fn ecam(d: &Device) -> Vec<u8> {
     )
 }
 
-pub(crate) fn serial(d: &Device) -> Vec<u8> {
+pub(crate) fn serial(d: &PlatformDevice) -> Vec<u8> {
     device(
         "_SB_.COM1",
         vec![
@@ -338,7 +338,7 @@ pub(crate) fn serial(d: &Device) -> Vec<u8> {
 
 /// Hardware-reduced ACPI has no fixed power button: a Generic Event Device
 /// notifies one that is a device.
-pub(crate) fn power_button(d: &Device) -> Vec<u8> {
+pub(crate) fn power_button(d: &PlatformDevice) -> Vec<u8> {
     let button = device(
         "_SB_.PWRB",
         vec![
@@ -365,7 +365,7 @@ pub(crate) fn power_button(d: &Device) -> Vec<u8> {
 
 /// The `_CRS` of `d`: its registers, which the guest may write if `writable`,
 /// and its interrupt.
-fn resources(d: &Device, writable: bool) -> Raw {
+fn resources(d: &PlatformDevice, writable: bool) -> Raw {
     let registers = d.at.as_ref().map(|at| match at {
         Region::Mmio(r, _) => {
             let (start, len) = (r.start as u32, (r.end - r.start) as u32);

@@ -1,13 +1,14 @@
 #[cfg(target_os = "linux")]
 mod vfio;
 
-use crate::host::Host;
+use crate::host::Features;
 use anyhow::{Context, anyhow, ensure};
 use machine::{Map, acpi};
 use metrics::Count;
 use pci::config_space::PortType;
 use pci::dma::mappings_max;
-use pci::{Access, Bdf, Doorbell, IoEvents, Irq};
+use pci::{Access, Bdf, Doorbell, Doorbells, MsiSender};
+use pci_fabric::PciDevice;
 use pci_fabric::port::{self, Port};
 use pci_fabric::root::RootComplex;
 use pci_fabric::routing::Routing;
@@ -23,7 +24,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use virtio_device::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
-use vm_config::{self as config, Device, Mac, PortError, State, Status, Wire};
+use vm_config::{Mac, PortError, State, Status, Wire};
 use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
@@ -64,22 +65,29 @@ enum Iommu {
     Intel(u64, Arc<RemappingUnit>),
 }
 
+/// Where a device goes, which some kinds of device can only be one of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    RootBus,
+    Port,
+}
+
 /// The PCI Express hierarchy, and what it takes to add devices to it.
 /// It claims PCI configuration I/O ports, ECAM and the device memory
 /// windows.
 #[derive(Debug)]
 pub(crate) struct DeviceManager {
-    host: Host,
+    host: Features,
     map: Map,
     root: Mutex<RootComplex>,
     /// The root buses' devices but for those the VMM adds itself, and
     /// what was last put in each port: it may be gone since. Locked after
     /// `root`.
-    devices: Mutex<Vec<Device>>,
-    irq: Irq,
+    devices: Mutex<Vec<vm_config::Device>>,
+    msi_sender: MsiSender,
     mem: GuestMemoryMmap,
     slots: AtomicU16,
-    io_events: IoEvents,
+    registry: Arc<dyn Doorbells>,
     /// The doorbells the hypervisor signals: those the root complex can
     /// reach as configuration last left it.
     doorbells: Mutex<Vec<Doorbell>>,
@@ -100,11 +108,11 @@ impl DeviceManager {
     /// With a thread that empties the slots of devices that are gone, and
     /// has ports log and route the errors of devices on links.
     pub(crate) fn new(
-        host: Host,
+        host: Features,
         map: Map,
-        irq: Irq,
+        msi_sender: MsiSender,
         mem: GuestMemoryMmap,
-        io_events: IoEvents,
+        registry: Arc<dyn Doorbells>,
         seccomp: Seccomp,
         cpus: u8,
     ) -> Arc<Self> {
@@ -133,10 +141,10 @@ impl DeviceManager {
                 map,
                 host,
                 devices: Mutex::default(),
-                irq,
+                msi_sender,
                 mem,
                 slots: AtomicU16::new(1),
-                io_events,
+                registry,
                 doorbells: Mutex::default(),
                 iommu: OnceLock::new(),
                 routing: Arc::default(),
@@ -170,7 +178,7 @@ impl DeviceManager {
     /// Puts a virtio device the VMM makes itself in the next slot of bus 0;
     /// returns its address.
     pub(crate) fn add(&self, dev: Box<dyn VirtioDevice>) -> anyhow::Result<Bdf> {
-        let dev = self.virtio(dev, true)?;
+        let dev = self.virtio(dev, Placement::RootBus)?;
         let n = self.root.lock().unwrap().add(0, dev)?;
         Ok(Bdf::new(0, n, 0))
     }
@@ -210,10 +218,10 @@ impl DeviceManager {
         let now = root.doorbells();
         let mut was = self.doorbells.lock().unwrap();
         for d in was.iter().filter(|d| !now.contains(d)) {
-            self.io_events.set(d, false);
+            self.registry.unregister(d);
         }
         for d in now.iter().filter(|d| !was.contains(d)) {
-            self.io_events.set(d, true);
+            self.registry.register(d);
         }
         *was = now;
     }
@@ -227,16 +235,20 @@ impl DeviceManager {
     /// that node's own host bridge, the rest to bus 0, and `iommu` if a
     /// root port has one: a virtio-iommu after them. Then numbers the
     /// buses as firmware would.
-    pub(crate) fn boot(&self, mut pci: Vec<Device>, iommu: config::Iommu) -> anyhow::Result<()> {
+    pub(crate) fn boot(
+        &self,
+        mut pci: Vec<vm_config::Device>,
+        iommu: vm_config::Iommu,
+    ) -> anyhow::Result<()> {
         pci.iter_mut().for_each(give_macs);
         self.check_ids(&pci, None)?;
         let built = pci
             .iter()
-            .map(|dev| self.build(dev, true))
+            .map(|dev| self.build(dev, Placement::RootBus))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut root = self.root.lock().unwrap();
         for (dev, built) in pci.iter().zip(built) {
-            let node = if let Device::RootPort(rp) = dev {
+            let node = if let vm_config::Device::RootPort(rp) = dev {
                 rp.numa
             } else {
                 0
@@ -245,25 +257,28 @@ impl DeviceManager {
         }
         if pci
             .iter()
-            .any(|d| matches!(d, Device::RootPort(rp) if rp.iommu))
+            .any(|d| matches!(d, vm_config::Device::RootPort(rp) if rp.iommu))
         {
             let iommu = match iommu {
-                config::Iommu::Virtio => {
+                vm_config::Iommu::Virtio => {
                     let endpoints = Arc::new(Endpoints::new(
                         self.map.msi.clone(),
                         mappings_max(&self.mem),
                     ));
                     let dev = Box::new(virtio_device::Iommu::new(Arc::clone(&endpoints)));
-                    let n = root.add(0, self.virtio(dev, true)?)?;
+                    let n = root.add(0, self.virtio(dev, Placement::RootBus)?)?;
                     Iommu::Virtio {
                         at: Bdf::new(0, n, 0),
                         endpoints,
                     }
                 }
-                config::Iommu::Intel => {
+                vm_config::Iommu::Intel => {
                     let at = self.map.vtd.as_ref().context("no place for VT-d")?.start;
-                    let unit =
-                        RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared());
+                    let unit = RemappingUnit::new(
+                        self.mem.clone(),
+                        self.msi_sender.clone(),
+                        self.shared(),
+                    );
                     Iommu::Intel(at, Arc::new(unit))
                 }
             };
@@ -302,7 +317,7 @@ impl DeviceManager {
 
     /// Hot-adds `dev`, with everything below it, to a slot; in place of
     /// what is in it, if anything, as if swapped and its link retrained.
-    pub(crate) fn plug(&self, id: &str, mut dev: Device) -> Result<Status, Error> {
+    pub(crate) fn plug(&self, id: &str, mut dev: vm_config::Device) -> Result<Status, Error> {
         give_macs(&mut dev);
         let old = self.port(id)?.device;
         self.check_ids(std::slice::from_ref(&dev), old.as_ref())?;
@@ -311,7 +326,7 @@ impl DeviceManager {
             let e = anyhow!("{dev}: it maps the guest's memory, which takes --shared-memory");
             return Err(Error::Invalid(e));
         }
-        let built = self.build(&dev, false)?;
+        let built = self.build(&dev, Placement::Port)?;
         let mut root = self.root.lock().unwrap();
         let port = root.port(id).ok_or_else(|| Error::NoPort(id.into()))?;
         port.replace(built);
@@ -355,12 +370,12 @@ impl DeviceManager {
         *self.root.lock().unwrap() = RootComplex::new(self.map.ecam.clone());
     }
 
-    pub(crate) fn config(&self) -> Vec<Device> {
+    pub(crate) fn config(&self) -> Vec<vm_config::Device> {
         self.devices(&self.root.lock().unwrap().ports())
     }
 
     /// `devices`, without those gone from `ports`.
-    fn devices(&self, ports: &[port::Status]) -> Vec<Device> {
+    fn devices(&self, ports: &[port::Status]) -> Vec<vm_config::Device> {
         let empty = ports.iter().filter(|p| p.state == port::State::Empty);
         let empty: BTreeSet<&str> = empty.map(|p| &*p.id).collect();
         let mut devices = self.devices.lock().unwrap().clone();
@@ -400,14 +415,18 @@ impl DeviceManager {
         port.ok_or_else(|| Error::NoPort(id.into()))
     }
 
-    pub(crate) fn device(&self, id: &str) -> Result<Device, Error> {
+    pub(crate) fn device(&self, id: &str) -> Result<vm_config::Device, Error> {
         let device = self.port(id)?.device;
         device.ok_or_else(|| Error::Empty(id.into()))
     }
 
     /// Checks that `devices` add no port of an ID there is, but those of
     /// `replacing`, which they take the place of.
-    fn check_ids(&self, devices: &[Device], replacing: Option<&Device>) -> anyhow::Result<()> {
+    fn check_ids(
+        &self,
+        devices: &[vm_config::Device],
+        replacing: Option<&vm_config::Device>,
+    ) -> anyhow::Result<()> {
         let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
         let mut old = Vec::new();
         if let Some(dev) = replacing {
@@ -426,42 +445,54 @@ impl DeviceManager {
         Ok(())
     }
 
-    fn build(&self, dev: &Device, on_bus0: bool) -> anyhow::Result<Box<dyn pci_fabric::PciDevice>> {
+    fn build(
+        &self,
+        dev: &vm_config::Device,
+        placement: Placement,
+    ) -> anyhow::Result<Box<dyn PciDevice>> {
         Ok(match dev {
-            Device::RootPort(rp) => {
+            vm_config::Device::RootPort(rp) => {
                 ensure!(
-                    on_bus0,
+                    placement == Placement::RootBus,
                     "root port {}: a root port cannot go in a port",
                     rp.id
                 );
-                let mut port = Port::root(&rp.id, self.slots(1), self.irq.clone(), rp.iommu);
+                let mut port = Port::root(&rp.id, self.slots(1), self.msi_sender.clone(), rp.iommu);
                 if let Some(dev) = &rp.device {
-                    port.insert(self.build(dev, false)?);
+                    port.insert(self.build(dev, Placement::Port)?);
                 }
                 Box::new(port)
             }
-            Device::Switch(s) => {
-                ensure!(!on_bus0, "switch {}: a switch goes in a port", s.id);
+            vm_config::Device::Switch(s) => {
+                ensure!(
+                    placement == Placement::Port,
+                    "switch {}: a switch goes in a port",
+                    s.id
+                );
                 let n = u8::try_from(s.ports.len())
                     .ok()
                     .filter(|n| (1..=32).contains(n))
                     .ok_or_else(|| anyhow!("switch {} needs 1 to 32 ports", s.id))?;
-                let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.irq);
+                let mut sw = Switch::new(&s.id, n, self.slots(n.into()), &self.msi_sender);
                 for (i, dev) in s.ports.iter().enumerate() {
                     if let Some(dev) = dev {
-                        let port = pci_fabric::PciDevice::port(&mut sw, &config::port_id(&s.id, i));
-                        port.unwrap().insert(self.build(dev, false)?);
+                        let port = PciDevice::port(&mut sw, &vm_config::port_id(&s.id, i));
+                        port.unwrap().insert(self.build(dev, Placement::Port)?);
                     }
                 }
                 Box::new(sw)
             }
-            Device::PcieLink(l) => {
-                ensure!(!on_bus0, "PCIe link {}: a link goes in a port", l.addr);
+            vm_config::Device::PcieLink(l) => {
+                ensure!(
+                    placement == Placement::Port,
+                    "PCIe link {}: a link goes in a port",
+                    l.addr
+                );
                 let events = self.events.clone();
                 let events = Box::new(move |e| drop(events.send(e)));
                 let dev = LinkDevice::connect(
                     l.addr.clone(),
-                    self.irq.clone(),
+                    self.msi_sender.clone(),
                     &self.mem,
                     self.map.msi.clone(),
                     Arc::clone(&self.routing),
@@ -470,22 +501,24 @@ impl DeviceManager {
                 Box::new(dev)
             }
             #[cfg(target_os = "linux")]
-            Device::VfioUser(v) => vfio::over_socket(dev, v, &self.irq, &self.mem)?,
+            vm_config::Device::VfioUser(v) => {
+                vfio::over_socket(dev, v, &self.msi_sender, &self.mem)?
+            }
             #[cfg(target_os = "linux")]
-            Device::Vfio(v) => vfio::on_host(dev, v, &self.irq, &self.mem)?,
+            vm_config::Device::Vfio(v) => vfio::on_host(dev, v, &self.msi_sender, &self.mem)?,
             #[cfg(not(target_os = "linux"))]
-            Device::VfioUser(_) | Device::Vfio(_) => {
+            vm_config::Device::VfioUser(_) | vm_config::Device::Vfio(_) => {
                 return Err(anyhow!("{dev}: {}", crate::host::NO_VFIO));
             }
-            Device::Net(n) => {
+            vm_config::Device::Net(n) => {
                 let mac = n.mac.unwrap_or_else(Mac::random);
                 let net = match &n.wire {
-                    Wire::Tap(tap) => Net::new(tap, mac.0, usize::from(n.queues.get()))?,
-                    Wire::Socket(path) => Net::socket(path, mac.0)?,
+                    Wire::Tap(tap) => Net::open_tap(tap, mac.0, usize::from(n.queues.get()))?,
+                    Wire::Socket(path) => Net::connect(path, mac.0)?,
                 };
-                self.virtio(Box::new(net), on_bus0)?
+                self.virtio(Box::new(net), placement)?
             }
-            Device::Disk(d) => {
+            vm_config::Device::Disk(d) => {
                 let blk = BlkConfig {
                     path: d.path.clone(),
                     readonly: d.readonly,
@@ -493,11 +526,11 @@ impl DeviceManager {
                     queues: d.queues.map_or(self.disk_queues, NonZeroU8::get),
                     serial: d.serial.clone().unwrap_or_default(),
                 };
-                self.virtio(Box::new(Blk::new(blk)?), on_bus0)?
+                self.virtio(Box::new(Blk::new(blk)?), placement)?
             }
-            Device::Vsock(v) => {
+            vm_config::Device::Vsock(v) => {
                 let vsock = Vsock::new(v.cid, v.socket.clone())?;
-                self.virtio(Box::new(vsock), on_bus0)?
+                self.virtio(Box::new(vsock), placement)?
             }
         })
     }
@@ -505,14 +538,13 @@ impl DeviceManager {
     fn virtio(
         &self,
         dev: Box<dyn VirtioDevice>,
-        on_bus0: bool,
-    ) -> anyhow::Result<Box<dyn pci_fabric::PciDevice>> {
-        let kind = if on_bus0 {
-            PortType::Integrated
-        } else {
-            PortType::Endpoint
+        placement: Placement,
+    ) -> anyhow::Result<Box<dyn PciDevice>> {
+        let kind = match placement {
+            Placement::RootBus => PortType::Integrated,
+            Placement::Port => PortType::Endpoint,
         };
-        let pci = VirtioPci::new(dev, kind, &self.mem, self.irq.clone(), self.seccomp)?;
+        let pci = VirtioPci::new(dev, kind, &self.mem, self.msi_sender.clone(), self.seccomp)?;
         Ok(Box::new(pci))
     }
 
@@ -528,8 +560,8 @@ impl DeviceManager {
 
 /// Gives each virtio-net without a MAC address a random one, which its
 /// configuration then says.
-fn give_macs(dev: &mut Device) {
-    if let Device::Net(n) = dev {
+fn give_macs(dev: &mut vm_config::Device) {
+    if let vm_config::Device::Net(n) = dev {
         n.mac.get_or_insert_with(Mac::random);
     }
     for (_, below) in dev.ports_mut() {
@@ -540,7 +572,10 @@ fn give_macs(dev: &mut Device) {
 }
 
 /// What is in port `id`, at or below `dev`.
-fn slot<'a>(dev: &'a mut Device, id: &str) -> Option<&'a mut Option<Box<Device>>> {
+fn slot<'a>(
+    dev: &'a mut vm_config::Device,
+    id: &str,
+) -> Option<&'a mut Option<Box<vm_config::Device>>> {
     dev.ports_mut().into_iter().find_map(|(port, below)| {
         if port == id {
             Some(below)
@@ -551,7 +586,7 @@ fn slot<'a>(dev: &'a mut Device, id: &str) -> Option<&'a mut Option<Box<Device>>
 }
 
 /// Empties each port of `empty`.
-fn clear(dev: &mut Device, empty: &BTreeSet<&str>) {
+fn clear(dev: &mut vm_config::Device, empty: &BTreeSet<&str>) {
     for (id, below) in dev.ports_mut() {
         if empty.contains(&*id) {
             *below = None;
@@ -561,7 +596,7 @@ fn clear(dev: &mut Device, empty: &BTreeSet<&str>) {
     }
 }
 
-fn port_ids(dev: &Device, out: &mut Vec<String>) {
+fn port_ids(dev: &vm_config::Device, out: &mut Vec<String>) {
     for (id, below) in dev.ports() {
         out.push(id);
         if let Some(d) = below {

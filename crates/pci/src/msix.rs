@@ -1,7 +1,7 @@
 //! The MSI-X capability's state: its table and Pending Bit Array, and the
 //! messages it sends.
 
-use crate::{Access, Irq};
+use crate::{Access, MsiSender};
 use pci_spec::msix::{ENABLE, ENTRY, ENTRY_CONTROL, ENTRY_MASKED, FUNCTION_MASK};
 use std::ops::Range;
 
@@ -38,13 +38,13 @@ pub struct Msix {
     at: (Location, Location),
     enabled: bool,
     masked: bool,
-    irq: Irq,
+    sender: MsiSender,
 }
 
 impl Msix {
     /// `vectors` entries, the table and PBA where the capability puts
-    /// them, sending messages to `irq`.
-    pub fn new(vectors: u16, table: Location, pba: Location, irq: Irq) -> Self {
+    /// them, sending messages to `sender`.
+    pub fn new(vectors: u16, table: Location, pba: Location, sender: MsiSender) -> Self {
         let n = usize::from(vectors);
         let mut m = Self {
             table: vec![0; n * ENTRY],
@@ -52,7 +52,7 @@ impl Msix {
             at: (table, pba),
             enabled: false,
             masked: false,
-            irq,
+            sender,
         };
         m.reset();
         m
@@ -145,7 +145,7 @@ impl Msix {
         let word = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
         let addr = u64::from(word(4)) << 32 | u64::from(word(0));
         self.pending[v] = false;
-        self.irq.msi(addr, word(8));
+        self.sender.send(addr, word(8));
     }
 }
 
@@ -165,7 +165,7 @@ fn copy_out(src: &[u8], off: u64, data: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Msis, recording_irq};
+    use crate::{Msis, recording_msi_sender};
 
     const TABLE: Location = Location {
         bar: 2,
@@ -177,8 +177,8 @@ mod tests {
     };
 
     fn msix() -> (Msix, Msis) {
-        let (irq, msis) = recording_irq();
-        (Msix::new(4, TABLE, PBA, irq), msis)
+        let (sender, msis) = recording_msi_sender();
+        (Msix::new(4, TABLE, PBA, sender), msis)
     }
 
     fn write(m: &mut Msix, off: u64, data: &[u8]) {

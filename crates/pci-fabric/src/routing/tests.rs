@@ -1,12 +1,12 @@
 use super::*;
-use pcie_link::{Addr, Host, Stream};
+use pcie_link::{Addr, Stream, Upstream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-struct NoHost;
+struct Nothing;
 
-impl Host for NoHost {
+impl Upstream for Nothing {
     fn read(&mut self, _: Bdf, _: u64, _: &mut [u8]) -> bool {
         false
     }
@@ -27,7 +27,7 @@ fn link() -> Arc<DownstreamPort> {
     let addr = Addr::Unix(sock.clone());
     let listener = addr.listen().unwrap();
     let device = std::thread::spawn(move || listener.accept().unwrap());
-    let port = DownstreamPort::connect(&addr, Duration::ZERO, NoHost).unwrap();
+    let port = DownstreamPort::connect(&addr, Duration::ZERO, Nothing).unwrap();
     DEVICES.lock().unwrap().push(device.join().unwrap());
     drop(std::fs::remove_file(&sock));
     Arc::new(port)

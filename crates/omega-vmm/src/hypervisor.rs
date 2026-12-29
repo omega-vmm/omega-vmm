@@ -7,6 +7,7 @@ mod hvf;
 #[cfg(target_os = "linux")]
 mod kvm;
 mod run;
+mod vcpu;
 
 #[cfg(target_os = "macos")]
 pub(crate) use hvf::Vm as Hypervisor;
@@ -14,18 +15,17 @@ pub(crate) use hvf::Vm as Hypervisor;
 pub(crate) use kvm::Vm as Hypervisor;
 
 use crate::prometheus::{Metrics, Statistics};
-use crate::vcpu_exits::Access;
 use anyhow::{Result, ensure};
 use log::{debug, warn};
-use machine::{Bus, Device, Exit, Line, Place, mmio64};
-use pci::{IoEvents, Irq};
+use machine::{Bus, Line, PlatformDevice, StopReason, mmio64};
+use pci::{Doorbells, MsiSender};
 use seccomp::Seccomp;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::thread::JoinHandle;
+use vcpu::Vcpu;
 use vm_memory::GuestMemoryMmap;
 
 /// The architecture of the guests that the hypervisor runs.
@@ -34,7 +34,7 @@ type Topology<V> = <<V as Vm>::Arch as machine::Arch>::Topology;
 type Firmware<V> = <<V as Vm>::Arch as machine::Arch>::Firmware;
 
 /// What stops the VM: whatever sends first.
-pub(crate) type Exits = (Sender<Result<Exit>>, Receiver<Result<Exit>>);
+pub(crate) type Exits = (Sender<Result<StopReason>>, Receiver<Result<StopReason>>);
 
 /// A VM, its interrupt controller and its memory.
 pub(crate) trait Vm: Sized {
@@ -53,17 +53,17 @@ pub(crate) trait Vm: Sized {
     fn firmware(&self) -> Firmware<Self>;
 
     /// Delivers MSIs.
-    fn irq(&self) -> Irq;
+    fn msi_sender(&self) -> MsiSender;
 
     /// Interrupt `irq`, for a device to raise.
     fn line(&self, irq: u32) -> Result<Line>;
 
     /// Doorbells, which a vCPU's write of any width signals before any lock
     /// of the devices.
-    fn io_events(&self) -> IoEvents;
+    fn doorbells(&self) -> Arc<dyn Doorbells>;
 
     /// What the hypervisor leaves to the VMM of the devices that are its own.
-    fn devices(&self) -> Vec<Device> {
+    fn devices(&self) -> Vec<PlatformDevice> {
         Vec::new()
     }
 
@@ -85,7 +85,7 @@ pub(crate) trait Vm: Sized {
         exits: &Exits,
         seccomp: Seccomp,
         metrics: Option<&Metrics>,
-    ) -> Result<Exit> {
+    ) -> Result<StopReason> {
         let seeds = self.vcpus(entry)?;
         let statistics = metrics.map_or_else(Vec::new, |_| self.statistics(&seeds));
         run::run::<Self::Vcpu>(seeds, bus, exits, seccomp, metrics, statistics)
@@ -97,35 +97,6 @@ pub(crate) trait Vm: Sized {
 }
 
 type Seed<V> = <<V as Vm>::Vcpu as Vcpu>::Seed;
-
-/// A vCPU, which only the thread that made it uses.
-pub(crate) trait Vcpu: Sized {
-    /// What the thread makes it of.
-    type Seed: Send + 'static;
-    /// What `kick` needs of it.
-    type Kicker: Send + 'static;
-
-    fn new(seed: Self::Seed) -> Result<Self>;
-
-    fn kicker(&self) -> Self::Kicker;
-
-    /// Runs the guest until it exits, if only for a kick; calls `exited`, and
-    /// then does what the exit is for, which may be an access to `bus`.
-    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran>;
-
-    /// Has `run` return on `thread`, the vCPU's, as the VM stops. It may be
-    /// lost on one that is yet to enter the guest.
-    fn kick(kicker: &Self::Kicker, thread: &JoinHandle<()>);
-}
-
-/// What came of running a vCPU.
-#[derive(Debug)]
-pub(crate) enum Ran {
-    /// An access to a device, or to none.
-    Access(Place, Access),
-    Nothing,
-    Stop(Exit),
-}
 
 /// The guest's RAM, and the window of 64-bit MMIO above it.
 #[derive(Debug)]

@@ -1,7 +1,7 @@
 //! KVM's part for arm64: the `GICv3`, with the `GICv2m` frame that turns
 //! devices' messages into its SPIs, and CPUs that PSCI starts and stops.
 
-use super::{Handled, Ran};
+use super::{Exit, Handled};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
     KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_HAS_EL2, KVM_ARM_VCPU_POWER_OFF,
@@ -18,8 +18,8 @@ use log::warn;
 pub(super) use machine::aarch64::Aarch64 as Arch;
 use machine::aarch64::layout::{FDT, GICD, GICR, IRQS, MSI_IRQS};
 use machine::aarch64::{Conduit, Firmware, MSI_DOORBELL, Topology, msi_frame};
-use machine::{Bus, Device, Exit, Topology as _};
-use pci::Irq;
+use machine::{Bus, PlatformDevice, StopReason, Topology as _};
+use pci::MsiSender;
 use std::mem;
 
 /// Linux 6.16's `KVM_CAP_ARM_EL2`, which `kvm_bindings` has not.
@@ -202,8 +202,8 @@ pub(super) const fn gsi(irq: u32) -> u32 {
 }
 
 /// The GIC has no MSI frame.
-pub(super) fn devices(irq: Irq) -> Vec<Device> {
-    vec![msi_frame(irq)]
+pub(super) fn devices(msi_sender: MsiSender) -> Vec<PlatformDevice> {
+    vec![msi_frame(msi_sender)]
 }
 
 #[expect(
@@ -213,9 +213,11 @@ pub(super) fn devices(irq: Irq) -> Vec<Device> {
 pub(super) fn handle(exit: VcpuExit<'_>, _: &Bus) -> Result<Handled> {
     Ok(match exit {
         VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _) => {
-            Handled::Ran(Ran::Stop(Exit::Shutdown))
+            Handled::Exit(Exit::Stop(StopReason::Shutdown))
         }
-        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _) => Handled::Ran(Ran::Stop(Exit::Reset)),
+        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _) => {
+            Handled::Exit(Exit::Stop(StopReason::Reset))
+        }
         VcpuExit::Unsupported(KVM_EXIT_ARM_NISV) => Handled::Inject(abort),
         exit => bail!("unhandled vCPU exit {exit:?}"),
     })

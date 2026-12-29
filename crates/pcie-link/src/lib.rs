@@ -9,13 +9,13 @@
 #![deny(missing_docs)]
 
 mod downstream_port;
-mod host;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod tlp;
+mod upstream;
 
 pub use downstream_port::DownstreamPort;
-pub use host::{Host, Route, serve};
+pub use upstream::{Route, Upstream, serve};
 
 use pci_spec::Bdf;
 use serde::{Deserialize, Serialize};

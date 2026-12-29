@@ -50,8 +50,8 @@ fn bzimage() -> Vec<u8> {
     image
 }
 
-fn config(kernel: PathBuf, initramfs: Vec<PathBuf>, cmdline: &str) -> Vm {
-    Vm {
+fn config(kernel: PathBuf, initramfs: Vec<PathBuf>, cmdline: &str) -> vm_config::Vm {
+    vm_config::Vm {
         kernel,
         initramfs,
         cmdline: cmdline.into(),

@@ -1,6 +1,6 @@
-use crate::host::{complete, refuse};
 use crate::tlp::{self, Completion, DeviceRequest, Request};
-use crate::{Addr, Host, Message, ROOT, Stream};
+use crate::upstream::{complete, refuse};
+use crate::{Addr, Message, ROOT, Stream, Upstream};
 use log::{debug, warn};
 use pci_spec::Bdf;
 use std::collections::BTreeMap;
@@ -84,10 +84,10 @@ impl State {
 impl DownstreamPort {
     /// Connects to the device at `addr`, waiting up to `wait` for it to
     /// start listening.
-    pub fn connect<H: Host + Send + 'static>(
+    pub fn connect<H: Upstream + Send + 'static>(
         addr: &Addr,
         wait: Duration,
-        host: H,
+        upstream: H,
     ) -> io::Result<Self> {
         let deadline = Instant::now() + wait;
         let stream = loop {
@@ -111,7 +111,7 @@ impl DownstreamPort {
         });
         let reader = {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || serve(rx, &shared, host))
+            std::thread::spawn(move || serve(rx, &shared, upstream))
         };
         Ok(Self {
             shared,
@@ -219,7 +219,7 @@ impl Drop for DownstreamPort {
 
 /// Collects the device's completions and serves its requests, until the
 /// link goes down.
-fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
+fn serve<H: Upstream>(mut rx: Stream, shared: &Shared, mut upstream: H) {
     loop {
         let tlp = match Message::read(&mut rx) {
             Ok(Some(Message::Tlp(tlp))) => tlp,
@@ -237,11 +237,11 @@ fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
             match Completion::decode(&tlp) {
                 Ok(cpl) if cpl.requester == ROOT => {
                     if cpl.poisoned {
-                        host.poisoned(&tlp);
+                        upstream.poisoned(&tlp);
                     }
                     shared.update(|s| s.receive(cpl));
                 }
-                Ok(cpl) => host.route_completion(cpl),
+                Ok(cpl) => upstream.route_completion(cpl),
                 Err(e) => warn!("dropped: {e}"),
             }
             continue;
@@ -251,8 +251,8 @@ fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
                 shared.update(|s| s.invalidated |= itags);
                 continue;
             }
-            Ok(req) => complete(&mut host, &req),
-            Err(e) => refuse(&mut host, &e),
+            Ok(req) => complete(&mut upstream, &req),
+            Err(e) => refuse(&mut upstream, &e),
         };
         if let Err(e) = cpls
             .into_iter()
@@ -268,6 +268,6 @@ fn serve<H: Host>(mut rx: Stream, shared: &Shared, mut host: H) {
         closing = s.closing;
     });
     if !closing {
-        host.link_down();
+        upstream.link_down();
     }
 }
