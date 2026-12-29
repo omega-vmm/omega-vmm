@@ -103,7 +103,13 @@ struct Args {
     no_reboot: bool,
     /// Hold each thread to the system calls it needs once the guest runs,
     /// or only log others to the kernel's log.
-    #[arg(long, value_name = "on|log|off", default_value = "on")]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "on|log|off",
+        default_value_t,
+        hide_possible_values = true
+    )]
     seccomp: Seccomp,
 }
 

@@ -290,11 +290,16 @@ mod tests {
         assert_eq!(status("GET", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("PUT", "/v1/ports/rp0/device", "{"), 400);
+        let not_mapped = if cfg!(target_os = "linux") {
+            "--shared-memory"
+        } else {
+            "need Linux"
+        };
         let refused = [
             (r#"{"type": "disk", "path": "/none.img"}"#, "/none.img"),
             (
                 r#"{"type": "vfio_user", "socket": "/none.sock"}"#,
-                "--shared-memory",
+                not_mapped,
             ),
         ];
         for (device, why) in refused {

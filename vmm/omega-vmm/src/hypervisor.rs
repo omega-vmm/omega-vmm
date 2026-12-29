@@ -1,9 +1,13 @@
-//! What runs the guest: KVM on Linux. Each one's
-//! `Vm` has the same methods, and one is compiled in.
+//! What runs the guest: KVM on Linux, Hypervisor.framework on macOS. Each
+//! one's `Vm` has the same methods, and one is compiled in.
 
+#[cfg(target_os = "macos")]
+mod hvf;
 #[cfg(target_os = "linux")]
 mod kvm;
 
+#[cfg(target_os = "macos")]
+pub(crate) use hvf::{Statistics, Vm, check_host};
 #[cfg(target_os = "linux")]
 pub(crate) use kvm::{Statistics, Vm, check_host};
 
