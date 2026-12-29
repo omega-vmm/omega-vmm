@@ -87,13 +87,13 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 
 | Directory | Contents |
 | --- | --- |
-| [`vmm/`](vmm) | The VMM, its command-line client and its seccomp filters |
+| [`vmm/`](vmm) | The VMM and its command-line client |
 | [`pci/`](pci) | PCI Express hierarchy, links and interrupts |
 | [`virtio/`](virtio) | Virtio devices, and a driver and conformance suite to test them |
 | [`vfio/`](vfio) | Passthrough by VFIO and vfio-user |
 | [`iommu/`](iommu) | Intel VT-d |
 | [`nvme/`](nvme) | NVMe definitions |
-| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces |
+| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces, seccomp filters |
 | [`e2e/`](e2e), [`fuzz/`](fuzz) | End-to-end tests and fuzz targets |
 
 ## Contributing
