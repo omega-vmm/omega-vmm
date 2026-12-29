@@ -54,7 +54,7 @@ ignored:
 | Nested virtualization | SVM, VMX | EL2, where KVM has it | EL2, from M3 on |
 | seccomp filters | yes | yes | no: macOS has none |
 | KVM's statistics in the metrics | yes | yes | no |
-| Guests booted by CI | yes | no: by a Mac's nested guest | no: by hand |
+| Tested by CI | yes | all but booting guests, which a Mac's nested guest does | no: by hand, `make check` |
 
 On macOS, `--nested on` is only for guests you trust: Hypervisor.framework
 ends the whole process, `omega-vmm` with it, when such a guest's kernel

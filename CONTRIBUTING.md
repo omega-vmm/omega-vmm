@@ -3,9 +3,10 @@
 1. For a new feature, open an issue first.
 2. Keep one change to a pull request.
 3. Run `make check`: lint, unit tests and the e2e tests, which boot
-   guests and need `/dev/kvm` or a Mac. For arm64, which CI only builds
-   and unit-tests, also `make nested-e2e` on a Mac from M3 on: its guest
-   runs the tests again on arm64's KVM.
+   guests and need `/dev/kvm` or a Mac. CI only builds and unit-tests
+   arm64 Linux, and does not run on macOS: for either, run it on a Mac,
+   and from M3 on `make nested-e2e` too, whose guest runs the tests again
+   on arm64's KVM.
 4. Answer review by amending and force-pushing, so every commit passes.
 
 ## Commits
