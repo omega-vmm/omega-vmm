@@ -11,7 +11,7 @@ mod stats;
 
 pub(crate) use stats::KvmStats as Statistics;
 
-use super::{Exit, Exits, foremost, mmio_read, mmio_write};
+use super::{Exit, Exits, Failures, foremost, mmio_read, mmio_write};
 use crate::arch::acpi::Firmware;
 use crate::arch::topology::Topology;
 use crate::arch::{layout, mmio64};
@@ -73,6 +73,8 @@ pub(crate) struct Vm {
     machine: Arc<RwLock<Machine>>,
     /// Those registered, each with its GSI.
     irqfds: Mutex<Vec<(EventFd, u32)>>,
+    bad_msis: Arc<Failures>,
+    bad_doorbells: Arc<Failures>,
     cpu: arch::Cpu,
     topology: Topology,
     pub mem: GuestMemoryMmap,
@@ -113,6 +115,8 @@ impl Vm {
             kvm,
             machine: Arc::new(RwLock::new(machine)),
             irqfds: Mutex::default(),
+            bad_msis: Arc::default(),
+            bad_doorbells: Arc::default(),
             cpu,
             topology,
             mem,
@@ -142,11 +146,11 @@ impl Vm {
     }
 
     pub(crate) fn irq(&self) -> Irq {
-        let machine = Arc::clone(&self.machine);
+        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
         Irq::new(move |addr, data| {
             let result = arch::signal_msi(&machine.read().unwrap().fd, addr, data);
             if let Err(e) = result {
-                warn!("MSI {addr:#x} {data:#x}: {e}");
+                bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
             }
         })
     }
@@ -159,7 +163,7 @@ impl Vm {
     /// Doorbells as KVM ioeventfds: a write of any width to one signals
     /// its eventfd without leaving the kernel.
     pub(crate) fn io_events(&self) -> IoEvents {
-        let machine = Arc::clone(&self.machine);
+        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_doorbells));
         IoEvents::new(move |d, on| {
             let addr = IoEventAddress::Mmio(d.addr);
             let machine = machine.read().unwrap();
@@ -170,7 +174,7 @@ impl Vm {
             };
             drop(machine);
             if let Err(e) = result {
-                warn!("doorbell at {:#x}: {e}", d.addr);
+                bad.log(format_args!("doorbell at {:#x}: {e}", d.addr));
             }
         })
     }

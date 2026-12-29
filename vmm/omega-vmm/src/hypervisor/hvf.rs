@@ -13,7 +13,7 @@ mod power;
 mod syndrome;
 mod vcpu;
 
-use super::{Exit, Exits, foremost};
+use super::{Exit, Exits, Failures, foremost};
 use crate::arch::acpi::{Conduit, Firmware};
 use crate::arch::layout::{self, FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use crate::arch::mmio64;
@@ -82,6 +82,7 @@ pub(crate) struct Vm {
     machine: Arc<RwLock<Machine>>,
     lines: Arc<Lines>,
     doorbells: Doorbells,
+    bad_msis: Arc<Failures>,
     ipa_bits: u32,
     el2: bool,
     topology: Topology,
@@ -151,6 +152,7 @@ impl Vm {
             machine,
             lines,
             doorbells: Arc::default(),
+            bad_msis: Arc::default(),
             ipa_bits,
             el2,
             topology,
@@ -222,14 +224,14 @@ impl Vm {
     }
 
     pub(crate) fn irq(&self) -> Irq {
-        let machine = Arc::clone(&self.machine);
+        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
         Irq::new(move |addr, data| {
             let machine = machine.read().unwrap();
             if machine.0 {
                 // SAFETY: it takes any message, and there is a VM.
                 let result = unsafe { ffi::hv_gic_send_msi(addr, data) };
                 if let Err(e) = check(result, "sending it") {
-                    warn!("MSI {addr:#x} {data:#x}: {e}");
+                    bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
                 }
             }
         })

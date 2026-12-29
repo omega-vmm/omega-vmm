@@ -13,7 +13,9 @@ pub(crate) use kvm::{Statistics, Vm, check_host};
 
 use crate::vcpu_exits::Device;
 use anyhow::Result;
-use log::debug;
+use log::{debug, warn};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use vm_device::bus::MmioAddress;
 use vm_device::device_manager::{IoManager, MmioManager};
@@ -42,6 +44,25 @@ fn foremost(mut exit: Result<Exit>, rx: &Receiver<Result<Exit>>) -> Result<Exit>
     exit
 }
 
+/// Failures of one kind, which a guest can cause as often as it likes: the
+/// first is a warning, and the rest are not to fill the host's log.
+#[derive(Debug, Default)]
+struct Failures(AtomicBool);
+
+impl Failures {
+    fn log(&self, failure: fmt::Arguments<'_>) {
+        if self.first() {
+            warn!("{failure}; any more are for the debug log");
+        } else {
+            debug!("{failure}");
+        }
+    }
+
+    fn first(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
 /// A vCPU's read of `addr`, all ones if there is no device.
 fn mmio_read(io: &IoManager, addr: u64, data: &mut [u8]) -> Device {
     let claimed = io.mmio_read(MmioAddress(addr), data).is_ok();
@@ -58,4 +79,17 @@ fn mmio_write(io: &IoManager, addr: u64, data: &[u8]) -> Device {
         debug!("unhandled write {addr:#x} {data:x?}");
     }
     Device::at_address(addr, claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_failure_of_a_kind_is_a_warning() {
+        let (msis, doorbells) = (Failures::default(), Failures::default());
+        assert!(msis.first());
+        assert!(!msis.first());
+        assert!(doorbells.first());
+    }
 }
