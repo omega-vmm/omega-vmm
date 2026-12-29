@@ -16,10 +16,10 @@ use libc::{
     SYS_io_uring_setup, SYS_ioctl, SYS_listen, SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect,
     SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_openat, SYS_prctl, SYS_pread64, SYS_pwrite64,
     SYS_read, SYS_readv, SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall, SYS_rseq,
-    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sched_getaffinity, SYS_sched_yield,
-    SYS_seccomp, SYS_sendmmsg, SYS_sendmsg, SYS_sendto, SYS_set_robust_list, SYS_setsockopt,
-    SYS_shutdown, SYS_sigaltstack, SYS_socket, SYS_statx, SYS_tgkill, SYS_tkill, SYS_uname,
-    SYS_write, SYS_writev, TCGETS, TCSETS, TIOCGWINSZ, c_long,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_rt_sigtimedwait,
+    SYS_sched_getaffinity, SYS_sched_yield, SYS_seccomp, SYS_sendmmsg, SYS_sendmsg, SYS_sendto,
+    SYS_set_robust_list, SYS_setsockopt, SYS_shutdown, SYS_sigaltstack, SYS_socket, SYS_statx,
+    SYS_tgkill, SYS_tkill, SYS_uname, SYS_write, SYS_writev, TCGETS, TCSETS, TIOCGWINSZ, c_long,
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -165,7 +165,8 @@ const VCPU: &[Rule] = &[
 ];
 
 /// Hot-plug, the REST API and the terminal; the names of hosts that links
-/// are to; and the VM and vCPUs of each boot.
+/// are to; the VM and vCPUs of each boot; and the wait for SIGTERM, whose
+/// thread may not have got to it when the filter comes.
 const VMM: &[Rule] = &[
     ioctl(KVM_CREATE_VM),
     ioctl(KVM_CHECK_EXTENSION),
@@ -198,6 +199,7 @@ const VMM: &[Rule] = &[
     Any(SYS_listen),
     Any(SYS_lseek),
     Any(SYS_newfstatat),
+    Any(SYS_rt_sigtimedwait),
     Any(SYS_sendmmsg),
     Any(SYS_setsockopt),
     Any(SYS_socket),

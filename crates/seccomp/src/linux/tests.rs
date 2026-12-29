@@ -78,6 +78,27 @@ fn the_vmm_sets_up_devices() {
     assert!(!killed("the_vmm_sets_up_devices", Thread::Vmm, call));
 }
 
+/// The thread that waits for SIGTERM may yet have to when the filter comes.
+#[test]
+fn the_vmm_waits_for_a_signal() {
+    let call = || {
+        let mut set = std::mem::MaybeUninit::uninit();
+        // SAFETY: sigemptyset initializes the set.
+        unsafe { libc::sigemptyset(set.as_mut_ptr()) };
+        // SAFETY: the set is initialized, here and below.
+        unsafe { libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) };
+        // SAFETY: as above; no old set is asked for.
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut()) };
+        // SAFETY: raise takes no pointers.
+        unsafe { libc::raise(libc::SIGTERM) };
+        let mut signal = 0;
+        // SAFETY: as above, and sigwait writes the signal's number.
+        unsafe { libc::sigwait(set.as_ptr(), &raw mut signal) };
+        assert_eq!(signal, libc::SIGTERM);
+    };
+    assert!(!killed("the_vmm_waits_for_a_signal", Thread::Vmm, call));
+}
+
 /// A tap's worker has nothing of a socket's, nor the other way around.
 #[test]
 fn a_tap_and_a_socket_differ_in_their_calls_alone() {
