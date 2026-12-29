@@ -1,6 +1,7 @@
 //! Where a guest reaches each device, and what metrics call its exits.
 
 use crate::device_manager::DeviceManager;
+use crate::host::HERE;
 use std::ops::RangeInclusive;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ const GIB: u64 = 1 << 30;
 fn devices<A: Arch>(iommu: Iommu) -> Vec<Device> {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let (irq, io_events) = (recording_irq().0, IoEvents::new(|_, _| {}));
-    let device_manager = DeviceManager::new(A::MAP, irq, mem, io_events, Seccomp::On, false, 1);
+    let device_manager = DeviceManager::new(HERE, A::MAP, irq, mem, io_events, Seccomp::On, 1);
     let port = config::Device::RootPort(RootPort {
         id: "rp0".into(),
         iommu: true,

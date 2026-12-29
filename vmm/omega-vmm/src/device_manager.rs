@@ -1,9 +1,7 @@
-#[cfg(not(target_os = "linux"))]
-#[path = "device_manager/no_vfio.rs"]
-mod vfio;
 #[cfg(target_os = "linux")]
 mod vfio;
 
+use crate::host::Host;
 use anyhow::{Context, anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -29,11 +27,6 @@ use vmm_pcie_link::{Event, LinkDevice};
 use vmm_seccomp::Seccomp;
 use vmm_virtio::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 use vmm_vtd::RemappingUnit;
-
-/// The most queues a disk has unless more are asked for: each has a thread
-/// and descriptors of its own. On macOS it has 4 threads, and a guest of 10
-/// vCPUs, each reading 4 KiB at a time, gets the most from 2 queues.
-const DISK_QUEUES: u8 = if cfg!(target_os = "macos") { 2 } else { 16 };
 
 /// Why a port cannot be changed as asked.
 #[derive(Debug)]
@@ -75,6 +68,7 @@ enum Iommu {
 /// windows.
 #[derive(Debug)]
 pub(crate) struct DeviceManager {
+    host: Host,
     map: Map,
     root: Mutex<RootComplex>,
     /// The root buses' devices but for those the VMM adds itself, and
@@ -97,8 +91,6 @@ pub(crate) struct DeviceManager {
     events: Sender<Event>,
     /// For the devices' workers.
     seccomp: Seccomp,
-    /// A device may map guest RAM.
-    shared: bool,
     /// Of a disk whose configuration does not say.
     disk_queues: u8,
 }
@@ -107,12 +99,12 @@ impl DeviceManager {
     /// With a thread that empties the slots of devices that are gone, and
     /// has ports log and route the errors of devices on links.
     pub(crate) fn new(
+        host: Host,
         map: Map,
         irq: Irq,
         mem: GuestMemoryMmap,
         io_events: IoEvents,
         seccomp: Seccomp,
-        shared: bool,
         cpus: u8,
     ) -> Arc<Self> {
         let (events, rx) = mpsc::channel();
@@ -138,6 +130,7 @@ impl DeviceManager {
             Self {
                 root: Mutex::new(RootComplex::new(map.ecam.clone())),
                 map,
+                host,
                 devices: Mutex::default(),
                 irq,
                 mem,
@@ -148,8 +141,7 @@ impl DeviceManager {
                 routing: Arc::default(),
                 events,
                 seccomp,
-                shared,
-                disk_queues: cpus.min(DISK_QUEUES),
+                disk_queues: cpus.min(host.disk_queues),
             }
         })
     }
@@ -269,7 +261,8 @@ impl DeviceManager {
                 }
                 config::Iommu::Intel => {
                     let at = self.map.vtd.as_ref().context("no place for VT-d")?.start;
-                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared);
+                    let unit =
+                        RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared());
                     Iommu::Intel(at, Arc::new(unit))
                 }
             };
@@ -312,8 +305,9 @@ impl DeviceManager {
         give_macs(&mut dev);
         let old = self.port(id)?.device;
         self.check_ids(std::slice::from_ref(&dev), old.as_ref())?;
-        if dev.maps_memory() && self.mem.iter().any(|r| r.file_offset().is_none()) {
-            let e = anyhow!("{dev}: {}", vfio::NOT_MAPPED);
+        self.host.check(&dev)?;
+        if dev.maps_memory() && !self.shared() {
+            let e = anyhow!("{dev}: it maps the guest's memory, which takes --shared-memory");
             return Err(Error::Invalid(e));
         }
         let built = self.build(&dev, false)?;
@@ -474,8 +468,14 @@ impl DeviceManager {
                 )?;
                 Box::new(dev)
             }
+            #[cfg(target_os = "linux")]
             Device::VfioUser(v) => vfio::over_socket(dev, v, &self.irq, &self.mem)?,
+            #[cfg(target_os = "linux")]
             Device::Vfio(v) => vfio::on_host(dev, v, &self.irq, &self.mem)?,
+            #[cfg(not(target_os = "linux"))]
+            Device::VfioUser(_) | Device::Vfio(_) => {
+                return Err(anyhow!("{dev}: {}", crate::host::NO_VFIO));
+            }
             Device::Net(n) => {
                 let mac = n.mac.unwrap_or_else(Mac::random);
                 let net = match &n.wire {
@@ -513,6 +513,11 @@ impl DeviceManager {
         };
         let pci = VirtioPci::new(dev, kind, &self.mem, self.irq.clone(), self.seccomp)?;
         Ok(Box::new(pci))
+    }
+
+    /// Whether a device may map guest RAM.
+    fn shared(&self) -> bool {
+        self.mem.iter().all(|r| r.file_offset().is_some())
     }
 
     fn slots(&self, n: u16) -> u16 {

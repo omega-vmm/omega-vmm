@@ -6,9 +6,6 @@ use vmm_api::config::{self, Device};
 use vmm_pci::{Irq, PciDevice};
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 
-/// Why one cannot be plugged in, if the guest's memory is not shared.
-pub(super) const NOT_MAPPED: &str = "it maps the guest's memory, which takes --shared-memory";
-
 /// `v`, which `dev` is.
 pub(super) fn over_socket(
     dev: &Device,

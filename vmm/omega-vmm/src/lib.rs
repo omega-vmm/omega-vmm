@@ -5,6 +5,7 @@
 
 mod api;
 mod device_manager;
+mod host;
 mod hypervisor;
 mod metrics;
 mod signals;
@@ -21,7 +22,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
-use vmm_api::config::{ConsoleOutput, Device, Iommu, Vm};
+use vmm_api::config::{ConsoleOutput, Device, Vm};
 use vmm_machine::{
     Arch as _, Bus, Exit, Machine, Parts, SerialDevice, SerialInput, Topology as _, acpi, numa,
 };
@@ -58,11 +59,7 @@ pub fn run(
         !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
         "only one of the serial port and the console can be on the terminal"
     );
-    ensure!(
-        config.iommu != Iommu::Intel || Arch::MAP.vtd.is_some(),
-        "--iommu intel is for x86-64 guests; use --iommu virtio"
-    );
-    Hypervisor::check_host(config, seccomp)?;
+    host::validate(config, seccomp, host::HERE)?;
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
     let topology = <Arch as vmm_machine::Arch>::Topology::new(config.cpus)?;
@@ -71,12 +68,12 @@ pub fn run(
     let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let Memory { ram, mmio64 } = vm.memory();
     let device_manager = DeviceManager::new(
+        host::HERE,
         Arch::MAP,
         vm.irq(),
         ram.clone(),
         vm.io_events(),
         seccomp,
-        shared,
         topology.count(),
     );
     let _devices = Devices(Arc::clone(&device_manager));

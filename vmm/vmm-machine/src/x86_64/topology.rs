@@ -42,6 +42,7 @@ const fn bits(n: u8) -> u32 {
 
 impl crate::Topology for Topology {
     const LLC: &'static str = "die";
+    const DIES: bool = true;
 
     fn new(cpus: Cpus) -> Result<Self> {
         let t = Self {

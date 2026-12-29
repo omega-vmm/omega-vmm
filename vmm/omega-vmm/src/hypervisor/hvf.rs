@@ -13,7 +13,7 @@ mod syndrome;
 mod vcpu;
 
 use super::{Failures, Memory};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
 use log::warn;
@@ -22,12 +22,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use vcpu::{Seed, Shared, Vcpu};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
-use vmm_api::config::{self, Device};
 use vmm_machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use vmm_machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
 use vmm_machine::{Line, Topology as _};
 use vmm_pci::{IoEvents, Irq};
-use vmm_seccomp::Seccomp;
 
 /// The first macOS whose framework has a GIC.
 const MACOS: u32 = 15;
@@ -54,21 +52,6 @@ pub(crate) struct Vm {
 impl super::Vm for Vm {
     type Arch = Aarch64;
     type Vcpu = Vcpu;
-
-    fn check_host(vm: &config::Vm, seccomp: Seccomp) -> Result<()> {
-        ensure!(
-            seccomp == Seccomp::Off,
-            "--seccomp: macOS has no system call filters"
-        );
-        ensure!(
-            !vm.shared_memory,
-            "--shared-memory: vfio-user and VFIO devices need Linux"
-        );
-        if let Some(dev) = vm.pci.iter().find(|d| Device::maps_memory(d)) {
-            bail!("{dev}: vfio-user and VFIO devices need Linux");
-        }
-        Ok(())
-    }
 
     fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self> {
         let version = host::version()?;

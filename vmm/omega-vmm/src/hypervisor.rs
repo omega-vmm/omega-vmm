@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config;
 use vmm_machine::{Bus, Device, Exit, Line, Place, mmio64};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
@@ -41,12 +40,6 @@ pub(crate) type Exits = (Sender<Result<Exit>>, Receiver<Result<Exit>>);
 pub(crate) trait Vm: Sized {
     type Arch: vmm_machine::Arch;
     type Vcpu: Vcpu;
-
-    /// Refuses what this host cannot do for `vm`, if it can say so before it
-    /// is asked.
-    fn check_host(_vm: &config::Vm, _seccomp: Seccomp) -> Result<()> {
-        Ok(())
-    }
 
     /// With `size` bytes of RAM, `shared` if a device's `dma::Mapper` is to
     /// map it. With `nested` the guest can run guests of its own; without a

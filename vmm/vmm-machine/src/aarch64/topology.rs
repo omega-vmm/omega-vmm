@@ -2,7 +2,7 @@
 //! tells the guest. There are no dies: the PPTT can only say a die is a
 //! level between core and socket, which Linux takes for a cluster.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use vmm_api::config::Cpus;
 
 #[derive(Clone, Copy, Debug)]
@@ -12,12 +12,10 @@ pub struct Topology {
 
 impl crate::Topology for Topology {
     const LLC: &'static str = "socket";
+    const DIES: bool = false;
 
     fn new(cpus: Cpus) -> Result<Self> {
-        ensure!(
-            cpus.dies.get() == 1,
-            "{cpus}: an arm64 guest cannot be told of dies; use sockets=N"
-        );
+        debug_assert_eq!(cpus.dies.get(), 1);
         Ok(Self { cpus })
     }
 
@@ -64,11 +62,5 @@ mod tests {
         assert_eq!((t.count(), t.die(5), t.die(6)), (12, 0, 1));
         let ids = [0, 1, 15, 16, 254].map(mpidr);
         assert_eq!(ids, [0, 1, 0xf, 0x100, 0xf0e]);
-    }
-
-    #[test]
-    fn dies_are_refused() {
-        let e = Topology::new("dies=2,cores=2".parse().unwrap()).unwrap_err();
-        assert!(e.to_string().contains("use sockets=N"), "{e}");
     }
 }

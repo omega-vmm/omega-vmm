@@ -138,6 +138,10 @@ pub trait Topology: Copy + Debug + Send + Sync {
     /// What has a last-level cache of its own, as `die` counts them.
     const LLC: &'static str;
 
+    /// Whether a guest can be told of dies. If not, `new` takes one to a
+    /// socket.
+    const DIES: bool;
+
     fn new(cpus: Cpus) -> Result<Self>;
 
     fn count(self) -> u8;

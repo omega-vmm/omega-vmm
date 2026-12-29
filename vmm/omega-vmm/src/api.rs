@@ -169,6 +169,7 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{self, Host};
     use crate::hypervisor::Arch;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
@@ -182,14 +183,18 @@ mod tests {
     use vmm_seccomp::Seccomp;
 
     fn setup() -> Vmm {
+        setup_on(host::HERE)
+    }
+
+    fn setup_on(host: Host) -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let device_manager = DeviceManager::new(
+            host,
             Arch::MAP,
             recording_irq().0,
             mem,
             IoEvents::new(|_, _| {}),
             Seccomp::On,
-            true,
             1,
         );
         let rp = |id: &str| {
@@ -295,23 +300,11 @@ mod tests {
         assert_eq!(status("GET", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("DELETE", "/v1/ports/rp0/device", ""), 404);
         assert_eq!(status("PUT", "/v1/ports/rp0/device", "{"), 400);
-        let not_mapped = if cfg!(target_os = "linux") {
-            "--shared-memory"
-        } else {
-            "need Linux"
-        };
-        let refused = [
-            (r#"{"type": "disk", "path": "/none.img"}"#, "/none.img"),
-            (
-                r#"{"type": "vfio_user", "socket": "/none.sock"}"#,
-                not_mapped,
-            ),
-        ];
-        for (device, why) in refused {
-            let (code, body) = handle(&vmm, "PUT", "/v1/ports/rp0/device", device);
-            assert_eq!(code, 400);
-            assert!(body["error"].as_str().unwrap().contains(why), "{body}");
-        }
+        let disk = r#"{"type": "disk", "path": "/none.img"}"#;
+        let (code, body) = handle(&vmm, "PUT", "/v1/ports/rp0/device", disk);
+        assert_eq!(code, 400);
+        let why = body["error"].as_str().unwrap();
+        assert!(why.contains("/none.img"), "{body}");
         let rp = r#"{"type": "root_port", "id": "rp2"}"#;
         assert_eq!(status("PUT", "/v1/ports/rp0/device", rp), 400);
         assert_eq!(status("PUT", "/v1/ports/rp9/device", rp), 404);
@@ -323,6 +316,36 @@ mod tests {
         assert_eq!(status("POST", "/v1/vm", ""), 405);
         assert_eq!(status("POST", "/v1/metrics", ""), 405);
         assert_eq!(status("GET", "/v2/vm", ""), 404);
+    }
+
+    #[test]
+    fn a_device_the_host_lacks_is_not_plugged_in() {
+        const SHARE: &str = "it maps the guest's memory, which takes --shared-memory";
+        let user = json!({"type": "vfio_user", "socket": "/none.sock"});
+        let below = json!({"type": "switch", "id": "sw0", "ports": [user]});
+        let tap = json!({"type": "net", "tap": "none"});
+        let (linux, macos) = (Host::linux::<Arch>(), Host::macos::<Arch>());
+        for (host, device, why) in [
+            (linux, &user, format!("vfio-user /none.sock: {SHARE}")),
+            (linux, &below, format!("switch sw0: {SHARE}")),
+            (
+                macos,
+                &user,
+                format!("vfio-user /none.sock: {}", host::NO_VFIO),
+            ),
+            (macos, &below, format!("switch sw0: {}", host::NO_VFIO)),
+            (
+                macos,
+                &tap,
+                "macOS has no taps: give a network device a socket".to_owned(),
+            ),
+        ] {
+            let vmm = setup_on(host);
+            let url = "/v1/ports/rp0/device";
+            let answer = handle(&vmm, "PUT", url, &device.to_string());
+            assert_eq!(answer, (400, json!({"error": why})));
+            assert_eq!(handle(&vmm, "GET", url, "").0, 404, "still empty");
+        }
     }
 
     #[test]
