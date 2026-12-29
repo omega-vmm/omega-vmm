@@ -1,12 +1,14 @@
 .DEFAULT_GOAL := help
+MACOS := $(filter Darwin,$(shell uname))
 
 help: ## List targets
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
-lint: ## rustfmt and clippy
+lint: ## rustfmt and clippy; on macOS, also of what is only for Linux
 	cargo fmt --all --check
 	cargo fmt --manifest-path fuzz/Cargo.toml --check
 	cargo clippy --all-targets -- -D warnings
+	$(if $(MACOS),cargo clippy --all-targets --target aarch64-unknown-linux-musl -- -D warnings)
 
 test: ## Unit, PCI Express hierarchy and virtio conformance tests (no VM)
 	cargo test
@@ -21,8 +23,10 @@ fuzz: ## Fuzz what a guest or a linked device controls, FUZZ_SECONDS (60) a targ
 prove: ## Prove the TLP, ATS and configuration space code with Kani; needs cargo-kani
 	cargo kani -p pcie-link -p vmm-pci
 
+# macOS lets only a program with the entitlement use Hypervisor.framework.
 vmm: ## Build omega-vmm, omega-remote and the e2e runner
 	cargo build --release -p omega-vmm -p vmm-api -p e2e-runner
+	$(if $(MACOS),codesign --sign - --force --entitlements vmm/omega-vmm/omega-vmm.entitlements target/release/omega-vmm)
 
 fetch:
 	tools/fetch.sh vm
@@ -33,19 +37,20 @@ fetch-ubuntu:
 guest: fetch ## The guest image build/guest.cpio, with the e2e tests
 	tools/mkinitramfs.sh build/guest.cpio
 
-e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, metrics, shutdown, reboot and SIGTERM
+e2e: vmm guest ## Test CPU topology and NUMA, the VMM's virtio devices, metrics, shutdown, reboot, SIGTERM and refusals
 	target/release/e2e topology
 	target/release/e2e virtio
 	target/release/e2e power
 	target/release/e2e reboot
 	target/release/e2e stop
+	target/release/e2e refuse
 
-nested-e2e: vmm guest ## Test guests of a guest, with a device passed through; the host's KVM must allow nesting
+nested-e2e: vmm guest ## Test guests of a guest, with a device passed through; the host must allow nesting: a Mac from M3 on does
 	tools/mknested.sh build/nested.cpio
 	target/release/e2e nested
 
 bench: vmm guest ## Measure the VMM's virtio devices, beside those of the omega-vmm at BASE
-	TMPDIR=/dev/shm target/release/e2e bench $(if $(BASE),--base $(BASE))
+	$(if $(MACOS),,TMPDIR=/dev/shm) target/release/e2e bench $(if $(BASE),--base $(BASE))
 
 ubuntu: vmm fetch-ubuntu ## Boot Ubuntu's cloud image from virtio-blk and give its console (examples/ubuntu.sh)
 	examples/ubuntu.sh
