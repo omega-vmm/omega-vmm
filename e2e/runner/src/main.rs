@@ -4,6 +4,7 @@
 
 mod bench;
 mod peer;
+mod polled;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -12,6 +13,7 @@ use e2e_protocol::step::{NESTED, PAIRS, POWER, STOP, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
 use e2e_runner::{IOMMUS, Image, Run, run_ok};
 use pci_host::pattern;
+use polled::Polled;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -246,7 +248,7 @@ fn virtio() -> Result<u8> {
     let echo = UnixListener::bind(format!("{vsock}_{ECHO}"))?;
     thread::spawn(move || -> io::Result<()> {
         let (stream, _) = echo.accept()?;
-        io::copy(&mut &stream, &mut &stream)?;
+        io::copy(&mut Polled(&stream), &mut &stream)?;
         stream.shutdown(Shutdown::Write)
     });
     let net = if LINUX {
@@ -564,7 +566,7 @@ fn echo_from_guest(socket: &str) -> Result<()> {
     let mut reply = Vec::new();
     let mut b = [0];
     while b[0] != b'\n' {
-        (&stream).read_exact(&mut b).context("the device's reply")?;
+        (Polled(&stream).read_exact(&mut b)).context("the device's reply")?;
         reply.push(b[0]);
     }
     let reply = String::from_utf8_lossy(&reply);
@@ -577,7 +579,7 @@ fn echo_from_guest(socket: &str) -> Result<()> {
         writer.shutdown(Shutdown::Write)
     });
     let mut back = Vec::new();
-    (&stream)
+    Polled(&stream)
         .read_to_end(&mut back)
         .context("reading the echo")?;
     sending.join().expect("the writer")?;

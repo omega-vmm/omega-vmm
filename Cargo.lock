@@ -251,6 +251,7 @@ dependencies = [
  "anyhow",
  "clap",
  "e2e-protocol",
+ "libc",
  "pci-host",
 ]
 
