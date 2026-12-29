@@ -52,30 +52,79 @@ impl Drop for Stdin {
 }
 
 fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<Exit>>) {
-    const CTRL_A: u8 = 1;
     let mut buf = [0; 256];
-    let mut escape = false;
+    let mut keys = Keys::default();
     loop {
         let n = match io::stdin().read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let mut data = &buf[..n];
-        if tty {
-            if escape && data[0] == b'x' {
-                drop(exit.send(Ok(Exit::Stopped)));
+        if !tty {
+            if input.write_all(&buf[..n]).is_err() {
                 return;
             }
-            if escape && input.write_all(&[CTRL_A]).is_err() {
-                return;
-            }
-            escape = data.ends_with(&[CTRL_A]);
-            if escape {
-                data = &data[..n - 1];
-            }
+            continue;
         }
-        if input.write_all(data).is_err() {
+        let (data, stop) = keys.typed(&buf[..n]);
+        if input.write_all(&data).is_err() {
             return;
         }
+        if stop {
+            drop(exit.send(Ok(Exit::Stopped)));
+            return;
+        }
+    }
+}
+
+/// What is typed at a terminal, of which one read may have any number of
+/// keys: a slow connection brings several at once.
+#[derive(Debug, Default)]
+struct Keys {
+    /// Ctrl-A was the last.
+    escape: bool,
+}
+
+impl Keys {
+    /// What of `keys` is the guest's, and whether they stop the VM.
+    fn typed(&mut self, keys: &[u8]) -> (Vec<u8>, bool) {
+        const CTRL_A: u8 = 1;
+        let mut data = Vec::with_capacity(keys.len() + 1);
+        for &key in keys {
+            match (std::mem::take(&mut self.escape), key) {
+                (true, b'x') => return (data, true),
+                (true, CTRL_A) => data.push(CTRL_A),
+                (true, key) => data.extend([CTRL_A, key]),
+                (false, CTRL_A) => self.escape = true,
+                (false, key) => data.push(key),
+            }
+        }
+        (data, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_a_x_stops_the_vm_however_it_is_read() {
+        let typed = |reads: &[&[u8]]| {
+            let mut keys = Keys::default();
+            let mut data = Vec::new();
+            for read in reads {
+                let (more, stop) = keys.typed(read);
+                data.extend(more);
+                if stop {
+                    return (data, true);
+                }
+            }
+            (data, false)
+        };
+        assert_eq!(typed(&[b"\x01", b"x"]), (vec![], true));
+        assert_eq!(typed(&[b"ls\x01xls"]), (b"ls".to_vec(), true));
+        assert_eq!(typed(&[b"x\x01", b"b"]), (b"x\x01b".to_vec(), false));
+        // Ctrl-A Ctrl-A is one of them, and escapes nothing.
+        assert_eq!(typed(&[b"\x01\x01x"]), (b"\x01x".to_vec(), false));
+        assert_eq!(typed(&[b"\x01", b"\x01", b"x"]), (b"\x01x".to_vec(), false));
     }
 }
