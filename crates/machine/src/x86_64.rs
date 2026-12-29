@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 
+/// The x86-64 architecture.
 #[derive(Clone, Copy, Debug)]
 pub struct X86_64;
 

@@ -56,6 +56,7 @@ const LISTENER: u64 = 2;
 /// Connection n's token is `CONNECTIONS + n`.
 const CONNECTIONS: u64 = 3;
 
+/// A virtio socket device.
 pub struct Vsock {
     cid: u32,
     socket: PathBuf,

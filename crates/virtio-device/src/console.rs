@@ -20,6 +20,7 @@ const CHUNK: u64 = 4096;
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
+/// A virtio console of one port.
 pub struct Console {
     input: Option<Arc<PipeReader>>,
     out: Output,

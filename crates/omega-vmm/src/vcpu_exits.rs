@@ -6,6 +6,7 @@ use std::time::Duration;
 
 const NAME: &str = "vmm_vcpu_exit_duration_seconds";
 
+/// Whether a vCPU read or wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
     Read,

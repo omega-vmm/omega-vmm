@@ -10,6 +10,7 @@ use std::ops::Range;
 const LOCAL: u8 = 10;
 const REMOTE: u8 = 20;
 
+/// A NUMA node: its vCPUs, its memory and its distance to the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub cpus: Vec<u8>,

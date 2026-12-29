@@ -15,6 +15,7 @@ pub struct Routing {
     root_ports: Vec<Node>,
 }
 
+/// A device that routes requests from below: a port, a switch or a link.
 #[derive(Clone, Debug)]
 pub enum Node {
     /// A Root Port or a Switch Downstream Port.
@@ -35,6 +36,7 @@ pub enum Node {
     Link(Arc<DownstreamPort>),
 }
 
+/// The requests and buses that a bridge forwards.
 #[derive(Clone, Debug)]
 pub struct Bridge {
     /// The memory windows, empty if Memory Space is off.
@@ -44,6 +46,7 @@ pub struct Bridge {
     pub bus_master: bool,
 }
 
+/// Where a request from below goes.
 #[derive(Clone, Debug)]
 pub enum Destination {
     /// The Root Complex, which translates untranslated requests if `iommu`.

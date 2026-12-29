@@ -2,12 +2,15 @@
 //! message signalled.
 
 #[cfg(target_arch = "aarch64")]
-#[path = "kvm/aarch64.rs"]
-mod arch;
-#[cfg(target_arch = "x86_64")]
-#[path = "kvm/x86_64.rs"]
-mod arch;
+mod aarch64;
 mod stats;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+#[cfg(target_arch = "aarch64")]
+use aarch64 as arch;
+#[cfg(target_arch = "x86_64")]
+use x86_64 as arch;
 
 use super::vcpu::{self, Exit};
 use super::{Failures, Memory};
@@ -49,6 +52,7 @@ enum Handled {
     Inject(fn(&VcpuFd) -> Result<()>),
 }
 
+/// A VM of KVM.
 #[derive(Debug)]
 pub(crate) struct Vm {
     kvm: Kvm,

@@ -1,9 +1,10 @@
 //! The virtio suites the chips pass, against the VMM's own devices.
 
 use super::{
-    Blk, BlkConfig, COMMON_FEATURES as COMMON, Console, Endpoints, Iommu, Net, VirtioDevice,
-    VirtioPci, Vsock, blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU,
-    net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES, vsock::FEATURES as VSOCK,
+    Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
+    blk::FEATURES as BLK, blk::QUEUE_SIZE, device::COMMON_FEATURES as COMMON,
+    iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES,
+    vsock::FEATURES as VSOCK,
 };
 use metrics::Value;
 use pci::Bdf;

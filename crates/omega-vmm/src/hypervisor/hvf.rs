@@ -53,6 +53,7 @@ impl Doorbells for Registry {
 #[derive(Debug)]
 struct Machine(bool);
 
+/// A VM of Hypervisor.framework.
 #[derive(Debug)]
 pub(crate) struct Vm {
     /// Made anew when the guest resets, as interrupts may still come.

@@ -1,11 +1,29 @@
 //! A VM as its user describes it, in JSON or as flags, and its ports as the
 //! REST API gives them.
 
-mod config;
+mod console;
+mod cpus;
+mod device;
 pub mod flags;
+mod mac;
+mod numa;
+mod port;
+mod serde_string;
+mod size;
+mod vm;
 
-pub use config::{
-    Addr, ConsoleOutput, CpuList, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Device,
-    Disk, Iommu, Mac, Net, Node, PcieLink, PortError, RootPort, Size, State, Status, Switch, Vfio,
-    VfioUser, Vm, Vsock, Wire, port_id,
+pub use console::ConsoleOutput;
+pub use cpus::Cpus;
+pub use device::{
+    Device, Disk, Net, PcieLink, RootPort, Switch, Vfio, VfioUser, Vsock, Wire, port_id,
 };
+pub use mac::Mac;
+pub use numa::{CpuList, Node};
+pub use pci_spec::aer::Error as PortError;
+pub use pcie_link::Addr;
+pub use port::{State, Status};
+pub use size::Size;
+pub use vm::{DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Vm};
+
+#[cfg(test)]
+mod tests;

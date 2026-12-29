@@ -2,7 +2,7 @@ use super::*;
 use pci::config_space::{ConfigSpace, PciId, PortType};
 use pci::dma::{Mapper, Mapping};
 use pci::{Msis, recording_msi_sender};
-use pci_spec::BAR0;
+use pci_spec::{self as spec, BAR0};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};

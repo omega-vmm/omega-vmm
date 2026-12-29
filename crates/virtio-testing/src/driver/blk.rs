@@ -7,6 +7,7 @@ use virtio_bindings::virtio_blk::{VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN, VIRTIO_BLK_T
 /// The unit of `sector` in a request (5.2.6).
 pub const SECTOR: usize = 512;
 
+/// The driver of a block device.
 pub trait Blk {
     /// `struct virtio_blk_req`'s header (5.2.6).
     fn header(&mut self, ty: u32, sector: u64) -> Buf;

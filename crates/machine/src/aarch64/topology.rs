@@ -5,6 +5,7 @@
 use anyhow::Result;
 use vm_config::Cpus;
 
+/// The sockets, cores and threads of an arm64 machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Topology {
     cpus: Cpus,

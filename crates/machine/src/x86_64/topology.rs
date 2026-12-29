@@ -27,6 +27,7 @@ pub struct Leaf {
     pub edx: u32,
 }
 
+/// The sockets, dies, cores and threads of an x86-64 machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Topology {
     cpus: Cpus,

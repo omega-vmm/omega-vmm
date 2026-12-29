@@ -81,6 +81,7 @@ pub(super) const SOCKET_FEATURES: u64 =
     bit(VIRTIO_NET_F_MRG_RXBUF) | bit(VIRTIO_NET_F_MAC) | bit(VIRTIO_NET_F_STATUS);
 pub(super) const MQ_FEATURES: u64 = bit(VIRTIO_NET_F_CTRL_VQ) | bit(VIRTIO_NET_F_MQ);
 
+/// A virtio network device.
 #[derive(Debug)]
 pub struct Net {
     /// The tap's, or the socket's path.

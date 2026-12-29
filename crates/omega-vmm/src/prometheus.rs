@@ -7,6 +7,7 @@ use metrics::{Count, Counter, Durations, Value};
 use std::fmt::{Debug, Display, Write};
 use std::sync::{Arc, Mutex};
 
+/// How often the guest rebooted, and the metrics of the VM while it runs.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
     pub reboots: Counter,
