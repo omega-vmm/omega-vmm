@@ -4,10 +4,11 @@
 //! core; a node per socket, each at `distance` from the others; and
 //! virtio-blk below a root port on the last node.
 
-use crate::check::expect;
+use crate::check::{expect, ok};
 use crate::pci;
 use crate::sys::{attr, names, output};
 use anyhow::{Context, Result, ensure};
+use std::fs;
 use std::path::Path;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 
@@ -29,6 +30,53 @@ fn list(first: u8, len: u8) -> String {
         1 => first.to_string(),
         _ => format!("{first}-{}", first + len - 1),
     }
+}
+
+/// Whether Linux 6.8 shows no L3 for the caches of `dir`, though the PPTT
+/// has one. KVM makes up an arm64 guest's `CLIDR_EL1`, and on some hosts gives
+/// it an L1 of instructions alone, not of data too as the PPTT says; Linux
+/// then counts a cache too many, and drops the last. KVM resets the register
+/// as a CPU starts, so omega-vmm cannot set it right.
+fn hides_l3(dir: &Path) -> bool {
+    let l1: Vec<String> = (names(dir).iter())
+        .filter(|name| attr(&dir.join(name), "level").is_ok_and(|l| l == "1"))
+        .filter_map(|name| attr(&dir.join(name), "type").ok())
+        .collect();
+    cfg!(target_arch = "aarch64") && l1 == ["Instruction"]
+}
+
+/// That the scheduler balances load among each CPU's neighbours of each of
+/// `sizes`, the smallest first: what the caches and the topology are for.
+fn domains(sizes: [u8; 4]) -> Result<()> {
+    let stats = fs::read_to_string("/proc/schedstat")?;
+    // cpuN ..., then of each of its domains: domainN MASK ...
+    let mut got: Vec<Vec<u128>> = Vec::new();
+    for line in stats.lines() {
+        if line.starts_with("cpu") {
+            got.push(Vec::new());
+        } else if line.starts_with("domain") {
+            let mask = line.split(' ').nth(1).context("a domain's CPUs")?;
+            let mask = u128::from_str_radix(&mask.replace(',', ""), 16)?;
+            got.last_mut().context("a domain of no CPU")?.push(mask);
+        }
+    }
+    let want: Vec<Vec<u128>> = (0..sizes[3])
+        .map(|cpu| {
+            let span = |of: u8| ((1 << of) - 1) << (cpu / of * of);
+            let mut spans: Vec<u128> = sizes.into_iter().map(span).collect();
+            // Linux leaves out a domain like the one within it.
+            spans.dedup();
+            spans
+        })
+        .collect();
+    let show = |cpus: &[Vec<u128>]| {
+        let cpus = cpus.iter().map(|spans| {
+            let spans: Vec<String> = spans.iter().map(|s| format!("{s:x}")).collect();
+            spans.join("<")
+        });
+        cpus.collect::<Vec<_>>().join(" ")
+    };
+    expect("scheduling domains", &show(&got), &show(&want))
 }
 
 /// The name of the last cache of `cpu` at `level`, such as index2.
@@ -74,7 +122,13 @@ pub fn run(shape: &Shape, distance: u8) -> Result<()> {
     each("package siblings", "topology/core_siblings_list", &|n| {
         list(first(n, package), package)
     })?;
-    for (level, name, of) in [("2", "L2 sharing", core), ("3", "L3 sharing", die)] {
+    let mut levels = vec![("2", "L2 sharing", core)];
+    if hides_l3(&cpus.join("cpu0/cache")) {
+        ok("L1 is of instructions alone, as KVM has it here: no L3 to check in sysfs");
+    } else {
+        levels.push(("3", "L3 sharing", die));
+    }
+    for (level, name, of) in levels {
         // KVM gives an arm64 guest an L1 without a data cache, so the index
         // of a level is not the same everywhere.
         let index = cache(&cpus.join("cpu0"), level)?;
@@ -82,6 +136,8 @@ pub fn run(shape: &Shape, distance: u8) -> Result<()> {
             list(first(n, of), of)
         })?;
     }
+
+    domains([core, die, package, count])?;
 
     // `_OSC` grants what the root ports have, of all that Linux asks for.
     let log = output("busybox", &["dmesg"])?;

@@ -382,9 +382,13 @@ fn power() -> Result<u8> {
                 r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
             ]);
         }
-        if cfg!(target_arch = "x86_64") {
-            // The KVM of arm64 does not count its mappings.
-            samples.push("kvm_vm_pages_4k ");
+        if LINUX {
+            // What the KVM of each counts for itself.
+            samples.push(if cfg!(target_arch = "x86_64") {
+                "kvm_vm_pages_4k "
+            } else {
+                r#"kvm_vcpu_mmio_exit_user_total{vcpu="0"}"#
+            });
         }
         missing = missing_metrics(&api, &samples)?;
         remote(&["shutdown"])?;

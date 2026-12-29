@@ -60,6 +60,9 @@ On macOS, `--nested on` is only for guests you trust: Hypervisor.framework
 ends the whole process, `omega-vmm` with it, when such a guest's kernel
 touches either of two registers. That stops the VM, but lets nothing out.
 
+On some arm64 hosts KVM gives its guests an L1 cache of instructions alone,
+and Linux then shows them no L3; it still balances load across each socket.
+
 Not supported: Intel Macs, a guest of another architecture than the
 host's, and arm64 hosts with a GICv2.
 
