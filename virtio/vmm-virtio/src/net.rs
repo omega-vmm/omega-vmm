@@ -4,6 +4,9 @@
 //! Only the queues of the pairs the driver uses stay attached, so the tap
 //! spreads received frames over those alone.
 
+#[cfg_attr(target_os = "macos", path = "net/no_tap.rs")]
+mod tap;
+
 use super::{
     Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
     pieces, read, readable,
@@ -16,7 +19,6 @@ use std::io;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tap::{TUN_F_CSUM, TUN_F_TSO_ECN, TUN_F_TSO4, TUN_F_TSO6, VNET_HDR_LEN};
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MAC, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_CTRL_RX,
@@ -24,7 +26,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6,
     VIRTIO_NET_F_HOST_ECN, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_MAC,
     VIRTIO_NET_F_MQ, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
-    VIRTIO_NET_S_LINK_UP, virtio_net_config,
+    VIRTIO_NET_S_LINK_UP, virtio_net_config, virtio_net_hdr_v1,
 };
 use virtio_spec::features::bit;
 use vm_memory::Permissions;
@@ -32,6 +34,8 @@ use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter, Value};
 use vmm_seccomp::Thread;
 
+/// What a virtio tap puts before each frame, as the driver does.
+const VNET_HDR_LEN: usize = size_of::<virtio_net_hdr_v1>();
 const QUEUE_SIZE: u16 = 256;
 const CTRL_QUEUE_SIZE: u16 = 64;
 /// Where `num_buffers` is in a `virtio_net_hdr_v1`.
@@ -47,13 +51,9 @@ const TX: u64 = 1;
 const TAP: u64 = 2;
 const PAIRS: u64 = 3;
 
-/// Offloads the guest takes, and the tap's flag for each.
-const GUEST_OFFLOADS: [(u32, u32); 4] = [
-    (VIRTIO_NET_F_GUEST_CSUM, TUN_F_CSUM),
-    (VIRTIO_NET_F_GUEST_TSO4, TUN_F_TSO4),
-    (VIRTIO_NET_F_GUEST_TSO6, TUN_F_TSO6),
-    (VIRTIO_NET_F_GUEST_ECN, TUN_F_TSO_ECN),
-];
+/// Those that make a frame longer than `FRAME_MAX`.
+const GUEST_GSO: u64 =
+    bit(VIRTIO_NET_F_GUEST_TSO4) | bit(VIRTIO_NET_F_GUEST_TSO6) | bit(VIRTIO_NET_F_GUEST_ECN);
 
 pub(super) const FEATURES: u64 = bit(VIRTIO_NET_F_CSUM)
     | bit(VIRTIO_NET_F_GUEST_CSUM)
@@ -123,7 +123,7 @@ impl FrameCounts {
 impl Net {
     /// On the tap `name`, with a queue of it for each queue pair.
     pub fn new(name: &str, mac: [u8; 6], pairs: usize) -> io::Result<Self> {
-        let taps = tap::open_virtio(name, pairs)?;
+        let taps = tap::open(name, pairs)?;
         Ok(Self::with(name, mac, taps, true))
     }
 
@@ -187,15 +187,9 @@ impl VirtioDevice for Net {
         workers: &mut Workers,
     ) -> io::Result<()> {
         if self.tap {
-            let offload = GUEST_OFFLOADS
-                .iter()
-                .filter(|(f, _)| features & bit(*f) != 0)
-                .fold(0, |flags, (_, tun)| flags | tun);
-            tap::set_offload(&self.taps[0], offload)?;
+            tap::set_features(&self.taps[0], features)?;
         }
-        let gso = GUEST_OFFLOADS[1..]
-            .iter()
-            .any(|(f, _)| features & bit(*f) != 0);
+        let gso = features & GUEST_GSO != 0;
         // The driver uses the first pair until it asks for more.
         let pairs = Arc::new(AtomicUsize::new(1));
         let mut steering = Steering {

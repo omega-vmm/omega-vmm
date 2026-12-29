@@ -13,7 +13,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use tap::VNET_HDR_LEN;
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
 };
@@ -27,7 +26,7 @@ use virtio_bindings::virtio_net::{
 };
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_host::driver::blk::{Blk as _, SECTOR};
-use virtio_host::driver::net::{RX_BUF, RXQ, TXQ};
+use virtio_host::driver::net::{HDR_LEN as VNET_HDR_LEN, RX_BUF, RXQ, TXQ};
 use virtio_host::suite::{blk, net};
 use virtio_host::{Buf, Driver, Virtio};
 use virtio_spec::features::bit;
@@ -67,7 +66,7 @@ impl Bench {
         let mem =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
         let (irq, msis) = recording_irq();
-        let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq, Seccomp::On).unwrap();
+        let dev = VirtioPci::new(dev, PortType::Integrated, &mem, irq, Seccomp::default()).unwrap();
         let bench = Self {
             dev,
             mem,
@@ -647,6 +646,7 @@ mod queue_pairs {
 
 mod vsock_device {
     use super::*;
+    use crate::vsock::connect;
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -830,7 +830,9 @@ mod vsock_device {
         let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
         listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
         listener.listen(0).unwrap();
-        let waiting = UnixStream::connect(&path).unwrap();
+        // As many as it lets wait, which the host decides.
+        let waiting: Vec<_> = std::iter::from_fn(|| connect(&path).ok()).collect();
+        assert!(!waiting.is_empty());
         g.send(81, OP_REQUEST, 0, &[]);
         assert_eq!(g.recv().0.op, OP_RST);
         drop(waiting);
@@ -923,7 +925,14 @@ mod vsock_device {
             .collect();
         g.posted.extend(posted);
         let sent: Vec<u8> = (0..100_000_u32).map(|i| (i % 251) as u8).collect();
-        host.write_all(&sent).unwrap();
+        // On a thread, as a stream may not hold all of it.
+        let writer = std::thread::spawn({
+            let sent = sent.clone();
+            move || {
+                host.write_all(&sent).unwrap();
+                host
+            }
+        });
         let mut got = Vec::new();
         while got.len() < sent.len() {
             let (h, data) = g.recv();
@@ -938,6 +947,7 @@ mod vsock_device {
             }
         }
         assert_eq!(got, sent);
+        writer.join().unwrap();
     }
 
     #[test]

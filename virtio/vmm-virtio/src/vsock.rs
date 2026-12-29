@@ -725,8 +725,15 @@ impl Host {
 
 /// Connects to the Unix socket at `path`, or fails if its program has yet to
 /// accept as many connections as it lets wait.
-fn connect(path: &str) -> io::Result<UnixStream> {
+pub(super) fn connect(path: &str) -> io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
     let socket = Socket::new(Domain::UNIX, Type::STREAM.nonblocking(), None)?;
+    #[cfg(target_os = "macos")]
+    let socket = {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket
+    };
     socket.connect(&SockAddr::unix(path)?)?;
     Ok(OwnedFd::from(socket).into())
 }

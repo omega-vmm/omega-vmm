@@ -506,6 +506,16 @@ pub(crate) struct IoVecs(Vec<libc::iovec>);
 // VM lives, longer than any worker.
 unsafe impl Send for IoVecs {}
 
+#[cfg(test)]
+impl From<&mut [u8]> for IoVecs {
+    fn from(buf: &mut [u8]) -> Self {
+        Self(vec![libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        }])
+    }
+}
+
 impl IoVecs {
     /// For a request that reads or writes them later.
     pub(crate) const fn raw(&self) -> (*const libc::iovec, u32) {

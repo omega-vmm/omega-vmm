@@ -6,20 +6,22 @@ publish.workspace = true
 
 [dependencies]
 event.workspace = true
-io-uring.workspace = true
 libc.workspace = true
 log.workspace = true
 pcie-link.workspace = true
 pci-irq.workspace = true
 pci-spec.workspace = true
 socket2 = { version = "0.6.7", features = ["all"] }
-tap.workspace = true
 virtio-bindings.workspace = true
 virtio-queue = "0.18.0"
 virtio-spec.workspace = true
 vm-memory.workspace = true
 vmm-pci.workspace = true
 vmm-seccomp.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+tap.workspace = true
 
 [dev-dependencies]
 pci-host.workspace = true
