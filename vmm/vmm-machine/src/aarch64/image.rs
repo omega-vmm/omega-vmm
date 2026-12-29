@@ -8,7 +8,7 @@ use std::io::Read;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 /// The Image header's length, and the offsets of its fields.
-const HEADER: usize = 64;
+pub(super) const HEADER: usize = 64;
 const TEXT_OFFSET: usize = 8;
 const IMAGE_SIZE: usize = 16;
 const FLAGS: usize = 24;
@@ -32,6 +32,15 @@ pub(super) struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
+    /// Whether a file that starts with `start` has its Image in it as it is.
+    pub(super) fn is_plain(start: &[u8]) -> bool {
+        start
+            .get(MAGIC..)
+            .is_some_and(|m| m.starts_with(b"ARM\x64"))
+            && !start.starts_with(GZIP)
+            && start.get(ZIMG..ZIMG + 4) != Some(b"zimg")
+    }
+
     /// The kernel in `file`, of at most `limit` bytes.
     pub(super) fn parse(file: &'a [u8], limit: u64) -> Result<Self> {
         let data = if file.starts_with(GZIP) {
@@ -43,19 +52,26 @@ impl<'a> Image<'a> {
         } else {
             Cow::Borrowed(file)
         };
-        ensure!(
-            data.len() >= HEADER && data[MAGIC..].starts_with(b"ARM\x64"),
-            "not an arm64 Image, nor one gzip compressed"
-        );
-        let field = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-        let (offset, size) = (field(TEXT_OFFSET), field(IMAGE_SIZE));
-        ensure!(field(FLAGS) & BIG_ENDIAN == 0, "a big-endian kernel");
-        ensure!(size != 0, "a kernel from before Linux 3.17");
-        ensure!(offset < 2 << 20, "a text offset of {offset:#x}");
-        let size = size.max(data.len() as u64);
-        ensure!(size <= limit, "{size} bytes do not fit in the VM's memory");
+        let (offset, size) = place(&data, data.len() as u64, limit)?;
         Ok(Self { data, offset, size })
     }
+}
+
+/// Where an Image of `len` bytes goes, from its header, and what it takes
+/// there: `offset` and `size` of [`Image`].
+pub(super) fn place(data: &[u8], len: u64, limit: u64) -> Result<(u64, u64)> {
+    ensure!(
+        data.len() >= HEADER && data[MAGIC..].starts_with(b"ARM\x64"),
+        "not an arm64 Image, nor one gzip compressed"
+    );
+    let field = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    let (offset, size) = (field(TEXT_OFFSET), field(IMAGE_SIZE));
+    ensure!(field(FLAGS) & BIG_ENDIAN == 0, "a big-endian kernel");
+    ensure!(size != 0, "a kernel from before Linux 3.17");
+    ensure!(offset < 2 << 20, "a text offset of {offset:#x}");
+    let size = size.max(len);
+    ensure!(size <= limit, "{size} bytes do not fit in the VM's memory");
+    Ok((offset, size))
 }
 
 /// The compressed Image in a `vmlinuz.efi`.

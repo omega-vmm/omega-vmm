@@ -8,6 +8,7 @@ use super::layout::{
 };
 use super::power::RESET_VALUE;
 use super::vmlinux;
+use crate::initramfs::Initramfs;
 use anyhow::{Context, Result, ensure};
 use linux_loader::cmdline::Cmdline;
 use linux_loader::loader::load_cmdline;
@@ -96,17 +97,18 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     set(CMD_LINE_PTR, &(CMDLINE as u32).to_le_bytes());
     set(CMDLINE_SIZE, &(cmdline.len() as u32 + 1).to_le_bytes());
     if !vm.initramfs.is_empty() {
-        let data = crate::initramfs::read(&vm.initramfs)?;
+        let initramfs = Initramfs::open(&vm.initramfs)?;
+        let len = initramfs.len;
         let highest = bzimage::u32_at(&kernel.header, INITRD_ADDR_MAX);
         let top = ram[0].end.min(u64::from(highest) + 1);
         let at = top
-            .checked_sub(data.len() as u64)
+            .checked_sub(len)
             .map(|at| at & !0xfff)
             .filter(|at| *at >= kernel.end)
             .context("initramfs does not fit in low memory")?;
-        mem.write_slice(&data, GuestAddress(at))?;
+        initramfs.load(mem, at)?;
         set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
-        set(RAMDISK_SIZE, &(data.len() as u32).to_le_bytes());
+        set(RAMDISK_SIZE, &(len as u32).to_le_bytes());
     }
 
     let mut e820 = vec![(0, EBDA, E820_RAM), (EBDA, HIMEM - EBDA, E820_RESERVED)];

@@ -4,12 +4,14 @@
 //! the initramfs and EFI's tables. Linux then uses ACPI.
 
 use super::efi::{self, DESCRIPTOR, DESCRIPTOR_VERSION};
-use super::image::Image;
+use super::image::{self, Image};
 use super::layout::{FDT, FIRMWARE, KERNEL};
+use crate::initramfs::Initramfs;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::ops::Range;
+use std::path::Path;
 use vm_fdt::FdtWriter;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::Vm;
@@ -22,6 +24,45 @@ const INITRAMFS_ALIGN: u64 = 0x1_0000;
 /// Secure Boot is on, as their stub does: 2 is off.
 const SECURE_BOOT_OFF: u32 = 2;
 
+/// Loads the kernel at `path` into RAM that ends at `end`; returns what it
+/// takes of it.
+fn load_kernel(mem: &GuestMemoryMmap, path: &Path, end: u64) -> Result<Range<u64>> {
+    let name = || path.display().to_string();
+    let loading = || format!("loading {}", path.display());
+    let limit = end.saturating_sub(KERNEL);
+    let place = |offset, size: u64| {
+        let at = KERNEL + offset;
+        ensure!(
+            end.checked_sub(at).is_some_and(|room| size <= room),
+            "{} does not fit in the VM's memory",
+            name()
+        );
+        Ok(at..at + size)
+    };
+    let mut file = File::open(path).with_context(name)?;
+    let metadata = file.metadata().with_context(name)?;
+    // A pipe can be read only once.
+    if metadata.is_file() && metadata.len() >= image::HEADER as u64 {
+        let mut header = [0; image::HEADER];
+        file.read_exact(&mut header).with_context(name)?;
+        if Image::is_plain(&header) {
+            // To the guest's memory without a copy between.
+            let len = metadata.len();
+            let (offset, size) = image::place(&header, len, limit).with_context(loading)?;
+            let at = place(offset, size)?;
+            file.rewind()?;
+            mem.read_exact_volatile_from(GuestAddress(at.start), &mut file, len as usize)
+                .with_context(loading)?;
+            return Ok(at);
+        }
+    }
+    let file = std::fs::read(path).with_context(name)?;
+    let kernel = Image::parse(&file, limit).with_context(loading)?;
+    let at = place(kernel.offset, kernel.size)?;
+    mem.write_slice(&kernel.data, GuestAddress(at.start))?;
+    Ok(at)
+}
+
 /// Loads the kernel, initramfs and what they are told; returns the entry
 /// point, to enter with `FDT.start` in X0.
 pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
@@ -30,29 +71,22 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
         .collect();
     let end = ram.first().map_or(0, |r| r.end);
-    let path = || vm.kernel.display().to_string();
-    let file = std::fs::read(&vm.kernel).with_context(path)?;
-    let kernel = Image::parse(&file, end.saturating_sub(KERNEL))
-        .with_context(|| format!("loading {}", path()))?;
-    let at = KERNEL + kernel.offset;
-    ensure!(
-        end.checked_sub(at).is_some_and(|room| kernel.size <= room),
-        "{} does not fit in the VM's memory",
-        path()
-    );
-    mem.write_slice(&kernel.data, GuestAddress(at))?;
+    let Range {
+        start: at,
+        end: kernel_end,
+    } = load_kernel(mem, &vm.kernel, end)?;
 
     let initramfs = if vm.initramfs.is_empty() {
         None
     } else {
-        let data = crate::initramfs::read(&vm.initramfs)?;
-        let start = (at + kernel.size).next_multiple_of(INITRAMFS_ALIGN);
-        let range = start..start + data.len() as u64;
+        let initramfs = Initramfs::open(&vm.initramfs)?;
+        let start = kernel_end.next_multiple_of(INITRAMFS_ALIGN);
+        let range = start..start + initramfs.len;
         ensure!(
             range.end <= end,
             "the initramfs does not fit in the VM's memory"
         );
-        mem.write_slice(&data, GuestAddress(start))?;
+        initramfs.load(mem, start)?;
         Some(range)
     };
 

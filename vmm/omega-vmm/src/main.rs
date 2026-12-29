@@ -46,7 +46,8 @@ struct Args {
     config: Option<PathBuf>,
     /// A bzImage, or the vmlinux in one, which starts sooner, as it has
     /// nothing to decompress, but without KASLR; or for arm64 an Image, as it
-    /// is, gzip compressed, or in the EFI program vmlinuz.efi.
+    /// is, which starts soonest, gzip compressed, or in the EFI program
+    /// vmlinuz.efi.
     #[arg(long, value_name = "PATH", required_unless_present = "config")]
     kernel: Option<PathBuf>,
     /// A cpio archive; give more to add or replace files.
