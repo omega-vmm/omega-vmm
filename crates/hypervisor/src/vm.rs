@@ -1,43 +1,22 @@
-//! What runs the guest: KVM on Linux, Hypervisor.framework on macOS. Each is
-//! a `Vm` with a `Vcpu`, and one is compiled in; `run` has the vCPUs'
-//! threads for both.
-
-#[cfg(target_os = "macos")]
-mod hvf;
-#[cfg(target_os = "linux")]
-mod kvm;
-mod run;
-mod vcpu;
-
-#[cfg(target_os = "macos")]
-pub(crate) use hvf::Vm as Hypervisor;
-#[cfg(target_os = "linux")]
-pub(crate) use kvm::Vm as Hypervisor;
-
-use crate::prometheus::{Metrics, Statistics};
+use crate::vcpu::Vcpu;
+use crate::{Metrics, Statistics, run};
 use anyhow::{Result, ensure};
-use log::{debug, warn};
 use machine::{Bus, Line, PlatformDevice, StopReason, mmio64};
 use pci::{Doorbells, MsiSender};
 use seccomp::Seccomp;
-use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use vcpu::Vcpu;
 use vm_memory::GuestMemoryMmap;
 
-/// The architecture of the guests that the hypervisor runs.
-pub(crate) type Arch = <Hypervisor as Vm>::Arch;
 type Topology<V> = <<V as Vm>::Arch as machine::Arch>::Topology;
 type Firmware<V> = <<V as Vm>::Arch as machine::Arch>::Firmware;
 
 /// What stops the VM: whatever sends first.
-pub(crate) type Exits = (Sender<Result<StopReason>>, Receiver<Result<StopReason>>);
+pub type Exits = (Sender<Result<StopReason>>, Receiver<Result<StopReason>>);
 
 /// A VM, its interrupt controller and its memory.
-pub(crate) trait Vm: Sized {
+pub trait Vm: Sized {
     type Arch: machine::Arch;
     type Vcpu: Vcpu;
 
@@ -100,7 +79,7 @@ type Seed<V> = <<V as Vm>::Vcpu as Vcpu>::Seed;
 
 /// The guest's RAM, and the window of 64-bit MMIO above it.
 #[derive(Debug)]
-pub(crate) struct Memory {
+pub struct Memory {
     pub ram: GuestMemoryMmap,
     pub mmio64: Range<u64>,
 }
@@ -108,7 +87,7 @@ pub(crate) struct Memory {
 impl Memory {
     /// `size` bytes, `shared` as in `Vm::new`, where the guest's physical
     /// addresses have `bits`.
-    fn new<A: machine::Arch>(size: u64, shared: bool, bits: u32) -> Result<Self> {
+    pub(crate) fn new<A: machine::Arch>(size: u64, shared: bool, bits: u32) -> Result<Self> {
         let mmio64 = mmio64(bits);
         let ram = A::ram(size);
         ensure!(
@@ -122,37 +101,5 @@ impl Memory {
             guest_ram::private(&ram)?
         };
         Ok(Self { ram, mmio64 })
-    }
-}
-
-/// Failures of one kind, which a guest can cause as often as it likes: the
-/// first is a warning, and the rest are not to fill the host's log.
-#[derive(Debug, Default)]
-struct Failures(AtomicBool);
-
-impl Failures {
-    fn log(&self, failure: fmt::Arguments<'_>) {
-        if self.first() {
-            warn!("{failure}; any more are for the debug log");
-        } else {
-            debug!("{failure}");
-        }
-    }
-
-    fn first(&self) -> bool {
-        !self.0.swap(true, Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_failure_of_a_kind_is_a_warning() {
-        let (msis, doorbells) = (Failures::default(), Failures::default());
-        assert!(msis.first());
-        assert!(!msis.first());
-        assert!(doorbells.first());
     }
 }

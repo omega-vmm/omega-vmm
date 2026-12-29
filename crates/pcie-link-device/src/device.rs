@@ -4,7 +4,7 @@ use log::warn;
 use pci::config_space::{copy_lanes, lanes};
 use pci::dma::Requester;
 use pci::{Access, Bdf, ConfigRequest, MsiSender};
-use pci_fabric::routing::{self, Routing};
+use pci_fabric::routing::Routing;
 use pci_fabric::{ErrorMessage, PciDevice};
 use pci_spec::{self as spec, sriov};
 use pcie_link::tlp::{self, Completion, CplStatus, Request};
@@ -195,8 +195,8 @@ impl PciDevice for LinkDevice {
         !self.link.is_closed()
     }
 
-    fn routing(&self) -> Option<routing::Node> {
-        Some(routing::Node::Link(Arc::clone(&self.link)))
+    fn link(&self) -> Option<Arc<DownstreamPort>> {
+        Some(Arc::clone(&self.link))
     }
 
     fn route_errors(&mut self, _at: Bdf, out: &mut Vec<ErrorMessage>) {

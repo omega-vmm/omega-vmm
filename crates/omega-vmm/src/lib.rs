@@ -4,13 +4,15 @@
 //! --help` and `omega-remote --help` say how to use it.
 
 mod api;
-mod device_manager;
+#[cfg(test)]
+mod bus_map;
+mod device_factory;
+mod fabric;
 mod host;
-mod hypervisor;
+mod hotplug;
 mod prometheus;
 mod signals;
 mod terminal;
-mod vcpu_exits;
 mod vm;
 
 pub use vm::{Consoles, OnReset, run};

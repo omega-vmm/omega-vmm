@@ -1,5 +1,5 @@
-use crate::prometheus::Text;
 use machine::{Bus, Labels, Target};
+use metrics::Text;
 use metrics::{Durations, Histogram};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ const NAME: &str = "vmm_vcpu_exit_duration_seconds";
 
 /// Whether a vCPU read or wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Access {
+pub enum Access {
     Read,
     Write,
 }
@@ -47,9 +47,6 @@ pub(crate) fn write(targets: &[Labels], vcpus: &[Arc<ExitDurations>], out: &mut 
 }
 
 #[cfg(test)]
-mod bus_map;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -62,7 +59,9 @@ mod tests {
         }
         let mut out = Text::default();
         write(bus.labels(), &vcpus, &mut out);
-        let counts: Vec<_> = (out.lines().into_iter())
+        let counts: Vec<_> = out
+            .as_str()
+            .lines()
             .filter(|l| l.contains("_count"))
             .collect();
         let labels = r#"reason="io",device="none",access="write""#;

@@ -59,6 +59,39 @@ impl Device {
         matches!(self, Self::VfioUser(_) | Self::Vfio(_))
             || (self.ports().iter()).any(|(_, d)| d.is_some_and(Self::maps_memory))
     }
+
+    /// The IDs of the ports at or below this.
+    pub fn port_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (id, below) in self.ports() {
+            ids.push(id);
+            ids.extend(below.into_iter().flat_map(Self::port_ids));
+        }
+        ids
+    }
+
+    /// This alone, with nothing in its ports.
+    #[must_use]
+    pub fn with_empty_ports(&self) -> Self {
+        let mut alone = self.clone();
+        for (_, below) in alone.ports_mut() {
+            *below = None;
+        }
+        alone
+    }
+
+    /// Gives each virtio-net without a MAC address, at or below this, a
+    /// random one, which its configuration then says.
+    pub fn give_macs(&mut self) {
+        if let Self::Net(n) = self {
+            n.mac.get_or_insert_with(Mac::random);
+        }
+        for (_, below) in self.ports_mut() {
+            if let Some(d) = below {
+                d.give_macs();
+            }
+        }
+    }
 }
 
 /// The ID of downstream port `n` of switch `switch`.

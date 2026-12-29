@@ -19,7 +19,8 @@
 //!
 //! Errors are `{"error": "<why>"}`.
 
-use crate::device_manager::{DeviceManager, Error};
+use crate::fabric::{Error, Fabric};
+use crate::hotplug::HotplugController;
 use crate::prometheus::Metrics;
 use anyhow::{Result, anyhow};
 use log::{info, warn};
@@ -39,7 +40,8 @@ const BODY_MAX: u64 = 1 << 20;
 /// What the API controls.
 #[derive(Debug)]
 pub(crate) struct Vmm {
-    pub device_manager: Arc<DeviceManager>,
+    pub fabric: Arc<Fabric>,
+    pub hotplug: HotplugController,
     /// As it was started.
     pub vm: vm_config::Vm,
     /// Presses the button when raised.
@@ -54,19 +56,19 @@ pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
     let content = |of: &str| Header::from_bytes("Content-Type", of).unwrap();
     let json = content("application/json");
     let prometheus = content("text/plain; version=0.0.4");
-    let (metrics, device_manager) = (Arc::clone(&vmm.metrics), Arc::clone(&vmm.device_manager));
+    let (metrics, fabric) = (Arc::clone(&vmm.metrics), Arc::clone(&vmm.fabric));
     // Each request on a thread of its own, for a client may never finish
     // sending one; those that have arrived are handled one at a time.
     let handling = Arc::new(Mutex::new(vmm));
     thread::spawn(move || {
         for mut request in server.incoming_requests() {
             let handling = Arc::clone(&handling);
-            let (metrics, device_manager) = (Arc::clone(&metrics), Arc::clone(&device_manager));
+            let (metrics, fabric) = (Arc::clone(&metrics), Arc::clone(&fabric));
             let (json, prometheus) = (json.clone(), prometheus.clone());
             let answer = move || {
                 // Even while another request is handled.
                 if *request.method() == Method::Get && request.url() == "/v1/metrics" {
-                    let response = Response::from_string(metrics.text(device_manager.counts()))
+                    let response = Response::from_string(metrics.text(fabric.counts()))
                         .with_header(prometheus);
                     return respond(request, response);
                 }
@@ -112,13 +114,13 @@ fn error(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
 }
 
 fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
-    let device_manager = &vmm.device_manager;
+    let (fabric, hotplug) = (&vmm.fabric, &vmm.hotplug);
     let path: Vec<&str> = url.trim_matches('/').split('/').collect();
     let reply = match (method, path.as_slice()) {
         ("GET", ["v1", "vm"]) => Ok((
             200,
             json(vm_config::Vm {
-                pci: device_manager.config(),
+                pci: fabric.config(),
                 ..vmm.vm.clone()
             }),
         )),
@@ -127,20 +129,18 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
             info!("power button pressed");
             Ok((202, json!({})))
         }
-        ("GET", ["v1", "ports"]) => Ok((200, json(device_manager.ports()))),
-        ("GET", ["v1", "ports", id]) => device_manager.port(id).map(|p| (200, json(p))),
-        ("GET", ["v1", "ports", id, "device"]) => device_manager.device(id).map(|d| (200, json(d))),
+        ("GET", ["v1", "ports"]) => Ok((200, json(fabric.ports()))),
+        ("GET", ["v1", "ports", id]) => fabric.port(id).map(|p| (200, json(p))),
+        ("GET", ["v1", "ports", id, "device"]) => fabric.device(id).map(|d| (200, json(d))),
         ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<vm_config::Device>(body)
             .map_err(|e| Error::Invalid(e.into()))
-            .and_then(|dev| device_manager.plug(id, dev))
+            .and_then(|dev| hotplug.plug(id, dev))
             .map(|p| (201, json(p))),
-        ("DELETE", ["v1", "ports", id, "device"]) => {
-            device_manager.unplug(id).map(|p| (202, json(p)))
-        }
+        ("DELETE", ["v1", "ports", id, "device"]) => hotplug.unplug(id).map(|p| (202, json(p))),
         ("POST", ["v1", "ports", id, "errors"]) => serde_json::from_str::<String>(body)
             .map_err(|e| Error::Invalid(e.into()))
             .and_then(|name| (name.parse::<PortError>()).map_err(|e| Error::Invalid(e.into())))
-            .and_then(|error| device_manager.inject(id, error))
+            .and_then(|error| hotplug.inject(id, error))
             .map(|p| (200, json(p))),
         (
             _,
@@ -169,8 +169,9 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_factory::DeviceFactory;
     use crate::host::{self, Features};
-    use crate::hypervisor::Arch;
+    use hypervisor::Arch;
     use machine::Arch as _;
     use omega_remote::request;
     use pci::recording_msi_sender;
@@ -188,15 +189,9 @@ mod tests {
 
     fn setup_on(host: Features) -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let device_manager = DeviceManager::new(
-            host,
-            Arch::MAP,
-            recording_msi_sender().0,
-            mem,
-            Arc::new(()),
-            Seccomp::On,
-            1,
-        );
+        let fabric = Fabric::new(Arch::MAP.ecam, Arc::new(()));
+        let msi_sender = recording_msi_sender().0;
+        let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
         let rp = |id: &str| {
             vm_config::Device::RootPort(RootPort {
                 id: id.into(),
@@ -206,7 +201,7 @@ mod tests {
             })
         };
         let pci = vec![rp("rp0"), rp("rp1")];
-        device_manager.boot(pci, Iommu::Virtio).unwrap();
+        fabric.boot(&factory, pci, Iommu::Virtio).unwrap();
         let vm = vm_config::Vm {
             kernel: "bzImage".into(),
             initramfs: Vec::new(),
@@ -220,7 +215,8 @@ mod tests {
             pci: Vec::new(),
         };
         Vmm {
-            device_manager,
+            fabric: Arc::clone(&fabric),
+            hotplug: HotplugController::new(host, fabric, factory),
             vm,
             power_button: Line::new(|| {}),
             metrics: Arc::default(),
@@ -247,7 +243,7 @@ mod tests {
             json!({"id": "rp1", "address": "0000:00:02.0", "slot": 2, "buses": [17, 32],
                    "state": "empty", "device": null})
         );
-        assert_eq!(vmm.device_manager.port("rp0").unwrap().state, State::Empty);
+        assert_eq!(vmm.fabric.port("rp0").unwrap().state, State::Empty);
     }
 
     #[test]

@@ -92,13 +92,14 @@ The crates are in [`crates/`](crates), each in a directory of its name:
 | `omega-vmm`, `omega-remote` | The VMM, and its command-line client |
 | `vm-config` | A VM as JSON or flags describe it |
 | `machine` | The machines of both architectures: address maps, ACPI and how Linux boots |
+| `hypervisor` | KVM and Hypervisor.framework, and the threads that run vCPUs |
 | `pci` | What PCI devices are made of: configuration space, interrupts and DMA |
 | `pci-*`, `pcie-*` | PCI Express hierarchy and links |
 | `virtio-*` | Virtio devices, and a driver and conformance suite to test them |
 | `vfio-*` | Passthrough by VFIO and vfio-user |
 | `vtd` | Intel VT-d |
 | `nvme-spec` | NVMe definitions |
-| `metrics` | Counters and histograms |
+| `metrics` | Counters, histograms and Prometheus's text format |
 | `event`, `tap`, `unix-socket`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, sockets, guest RAM, disk I/O, seccomp filters |
 | `e2e-*` | End-to-end tests |
 

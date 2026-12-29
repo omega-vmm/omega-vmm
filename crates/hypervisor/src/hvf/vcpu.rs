@@ -5,8 +5,8 @@ use super::Registry;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
 use super::power::{Outcome, Power, Start};
 use super::syndrome::{self, Abort, Class, Owner, SysReg};
-use crate::hypervisor::vcpu::{self, Exit};
-use crate::vcpu_exits::Access;
+use crate::exit_durations::Access;
+use crate::vcpu::{self, Exit};
 use anyhow::{Result, bail};
 use log::{debug, warn};
 use machine::aarch64::mpidr;
@@ -88,7 +88,7 @@ pub(super) struct Shared {
 
 /// vCPU `n` of the VM there is, with EL2 if the VM has it.
 #[derive(Debug)]
-pub(crate) struct Seed {
+pub struct Seed {
     pub(super) n: u8,
     pub(super) el2: bool,
     pub(super) shared: Arc<Shared>,
@@ -96,11 +96,11 @@ pub(crate) struct Seed {
 
 /// What stops a vCPU: its ID, and where it waits while off.
 #[derive(Debug)]
-pub(crate) struct Kicker(u64, Arc<Shared>);
+pub struct Kicker(u64, Arc<Shared>);
 
 /// A vCPU, which only the thread that made it can use.
 #[derive(Debug)]
-pub(crate) struct Vcpu {
+pub struct Vcpu {
     id: u64,
     exit: *const RawExit,
     n: u8,

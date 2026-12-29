@@ -12,7 +12,8 @@ mod power;
 mod syndrome;
 mod vcpu;
 
-use super::{Failures, Memory};
+use crate::Memory;
+use crate::failures::Failures;
 use anyhow::{Result, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
@@ -24,7 +25,8 @@ use pci::{Doorbell, Doorbells, MsiSender};
 use power::{Power, Start};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
-use vcpu::{Seed, Shared, Vcpu};
+use vcpu::Shared;
+pub use vcpu::{Kicker, Seed, Vcpu};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 
 /// The first macOS whose framework has a GIC.
@@ -55,7 +57,7 @@ struct Machine(bool);
 
 /// A VM of Hypervisor.framework.
 #[derive(Debug)]
-pub(crate) struct Vm {
+pub struct Vm {
     /// Made anew when the guest resets, as interrupts may still come.
     machine: Arc<RwLock<Machine>>,
     doorbells: Arc<Registry>,
@@ -66,7 +68,7 @@ pub(crate) struct Vm {
     memory: Memory,
 }
 
-impl super::Vm for Vm {
+impl crate::Vm for Vm {
     type Arch = Aarch64;
     type Vcpu = Vcpu;
 

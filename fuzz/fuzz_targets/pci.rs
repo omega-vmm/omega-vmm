@@ -79,13 +79,13 @@ fuzz_target!(|ops: Vec<Op>| {
     let mut root = RootComplex::new(ECAM..ECAM + 0x1000_0000);
     let mut switch = Switch::new("sw0", 2, 2, &msi_sender);
     switch
-        .port("sw0.0")
+        .port_mut("sw0.0")
         .unwrap()
-        .insert(console(&ram, &msi_sender));
+        .insert(console(&ram, &msi_sender), ());
     let mut rp0 = Port::root("rp0", 1, msi_sender.clone(), true);
-    rp0.insert(Box::new(switch));
-    root.add(0, Box::new(rp0)).unwrap();
-    root.add(1, Box::new(Port::root("rp1", 4, msi_sender.clone(), false)))
+    rp0.insert(switch, ());
+    root.add(0, rp0).unwrap();
+    root.add(1, Port::root("rp1", 4, msi_sender.clone(), false))
         .unwrap();
     root.number_buses().unwrap();
     for op in ops {
@@ -103,15 +103,15 @@ fuzz_target!(|ops: Vec<Op>| {
             Op::Memory { addr, access } => access.access(|a| root.mmio(addr, a)),
             Op::Io { port, access } => access.access(|a| root.pio(0xcf8 + u16::from(port % 8), a)),
             Op::Plug { port } => {
-                if let Some(port) = root.port(id(port)) {
-                    port.replace(console(&ram, &msi_sender));
+                if let Some(port) = root.port_mut(id(port)) {
+                    port.replace(console(&ram, &msi_sender), ());
                 }
             }
             Op::Unplug { port } => {
-                root.port(id(port)).map(Port::unplug);
+                root.port_mut(id(port)).map(Port::unplug);
             }
             Op::Detect { port } => {
-                if let Some(port) = root.port(id(port)) {
+                if let Some(port) = root.port_mut(id(port)) {
                     port.detect(Error::BadTlp);
                 }
             }

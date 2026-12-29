@@ -1,10 +1,10 @@
-use crate::vcpu_exits::Access;
+use crate::exit_durations::Access;
 use anyhow::Result;
 use machine::{Bus, StopReason, Target};
 use std::thread::JoinHandle;
 
 /// A vCPU, which only the thread that made it uses.
-pub(crate) trait Vcpu: Sized {
+pub trait Vcpu: Sized {
     /// What the thread makes it of.
     type Seed: Send + 'static;
     /// What `kick` needs of it.
@@ -25,7 +25,7 @@ pub(crate) trait Vcpu: Sized {
 
 /// Why a vCPU left the guest, once that is dealt with.
 #[derive(Debug)]
-pub(crate) enum Exit {
+pub enum Exit {
     /// An access to a device, or to none.
     Access(Target, Access),
     Nothing,

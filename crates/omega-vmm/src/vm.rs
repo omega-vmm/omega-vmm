@@ -1,7 +1,9 @@
-use crate::device_manager::DeviceManager;
-use crate::hypervisor::{Arch, Hypervisor, Memory, Vm as _};
+use crate::device_factory::{DeviceFactory, Placement};
+use crate::fabric::Fabric;
+use crate::hotplug::HotplugController;
 use crate::{api, host, signals};
 use anyhow::{Context, Result, ensure};
+use hypervisor::{Arch, Hypervisor, Memory, Vm as _};
 use log::{info, warn};
 
 use crate::prometheus::Metrics;
@@ -56,16 +58,16 @@ pub fn run(
     let shared = config.shared_memory || config.pci.iter().any(vm_config::Device::maps_memory);
     let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let Memory { ram, mmio64 } = vm.memory();
-    let device_manager = DeviceManager::new(
-        host::HERE,
-        Arch::MAP,
+    let fabric = Fabric::new(Arch::MAP.ecam, vm.doorbells());
+    let _devices = Devices(Arc::clone(&fabric));
+    let factory = DeviceFactory::new(
+        &fabric,
+        &Arch::MAP,
         vm.msi_sender(),
         ram.clone(),
-        vm.doorbells(),
         seccomp,
-        topology.count(),
+        topology.count().min(host::HERE.disk_queues),
     );
-    let _devices = Devices(Arc::clone(&device_manager));
     let mut input: Option<Box<dyn Write + Send>> = None;
     let mut uart = None;
 
@@ -79,16 +81,17 @@ pub fn run(
     }
     if let Some((out, tty)) = output(&consoles.console)? {
         let (console, pipe) = Console::new(out, tty)?;
-        device_manager.add(Box::new(console))?;
+        fabric.add(factory.virtio(Box::new(console), Placement::RootBus)?)?;
         if let Some(pipe) = pipe {
             input = Some(Box::new(pipe));
         }
     }
-    device_manager.boot(config.pci.clone(), config.iommu)?;
+    fabric.boot(&factory, config.pci.clone(), config.iommu)?;
     let metrics = api_socket.map(|_| Arc::<Metrics>::default());
     if let (Some(path), Some(metrics)) = (api_socket, &metrics) {
         let vmm = api::Vmm {
-            device_manager: Arc::clone(&device_manager),
+            fabric: Arc::clone(&fabric),
+            hotplug: HotplugController::new(host::HERE, Arc::clone(&fabric), factory),
             vm: config.clone(),
             power_button: vm.line(Arch::MAP.power_button_irq)?,
             metrics: Arc::clone(metrics),
@@ -98,8 +101,8 @@ pub fn run(
 
     let parts = Parts {
         serial: uart.clone(),
-        pci: Arc::clone(&device_manager),
-        vtd: device_manager.remapping_unit(),
+        pci: Arc::clone(&fabric),
+        vtd: fabric.remapping_unit(),
         exit: exit.0.clone(),
     };
     let mut machine = Machine::<Arch>::new(topology, nodes, mmio64.clone(), parts);
@@ -107,12 +110,18 @@ pub fn run(
     let bus = Arc::new(Bus::new(&machine.devices)?);
     let boot = || {
         let now = acpi::Boot {
-            host_bridges: device_manager.host_bridges(),
-            iommu: device_manager.iommu(),
+            host_bridges: fabric.host_bridges(),
+            iommu: fabric.iommu(),
             firmware: vm.firmware(),
         };
         let entry = machine.load(ram, config, now)?;
-        vm.run(entry, &bus, &exit, seccomp, metrics.as_deref())
+        vm.run(
+            entry,
+            &bus,
+            &exit,
+            seccomp,
+            metrics.as_deref().map(|m| &m.hypervisor),
+        )
     };
     let stdin = input
         .map(|input| Stdin::start(input, exit.0.clone()))
@@ -122,7 +131,7 @@ pub fn run(
         if let Some(metrics) = &metrics {
             metrics.reboots.add(1);
         }
-        device_manager.reset()?;
+        fabric.reset()?;
         if let Some(uart) = &uart {
             uart.lock().unwrap().reset();
         }
@@ -142,8 +151,8 @@ pub fn run(
 }
 
 /// Removes every device when dropped, however the VM ends: the API may hold
-/// the `DeviceManager` for longer.
-struct Devices(Arc<DeviceManager>);
+/// the `Fabric` for longer.
+struct Devices(Arc<Fabric>);
 
 impl Drop for Devices {
     fn drop(&mut self) {

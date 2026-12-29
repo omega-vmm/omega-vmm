@@ -1,42 +1,74 @@
-use super::bridge::Bridge;
-use super::port::{self, Port, Status};
-use super::{Bus, DOWNSTREAM_PORT, ErrorMessage, PciDevice, UPSTREAM_PORT, routing};
+use crate::bridge::Bridge;
+use crate::bus::Bus;
+use crate::port::{self, Port, Status};
+use crate::{DOWNSTREAM_PORT, ErrorMessage, Node, PciDevice, UPSTREAM_PORT, routing};
 use metrics::Count;
 use pci::config_space::PortType;
 use pci::dma::Requester;
 use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
+use std::fmt::Debug;
 use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.
 #[derive(Debug)]
-pub struct Switch {
+pub struct Switch<C = ()> {
     upstream: Bridge,
-    ports: Bus<Port>,
+    ports: Bus<C>,
 }
 
-impl Switch {
+impl<C: Debug + Send + 'static> Switch<C> {
     /// Slot numbers are `first_slot` on.
     pub fn new(id: &str, ports: u8, first_slot: u16, msi_sender: &MsiSender) -> Self {
         let port = |n: u8| {
             let (kind, slot) = (PortType::Downstream, first_slot + u16::from(n));
-            Box::new(Port::new(
+            Port::new(
                 &format!("{id}.{n}"),
                 DOWNSTREAM_PORT,
                 kind,
                 n,
                 slot,
                 msi_sender.clone(),
-            ))
+            )
+            .into()
         };
         Self {
             upstream: Bridge::new(UPSTREAM_PORT, PortType::Upstream, 0, None),
             ports: Bus((0..ports).map(port).collect()),
         }
     }
+
+    pub(crate) fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
+        let last = match u8::try_from(next) {
+            Ok(internal) => self.ports.number_buses(internal, next),
+            Err(_) => next,
+        };
+        self.upstream.number(bus, next, last)
+    }
+
+    pub(crate) fn port(&self, id: &str) -> Option<&Port<C>> {
+        self.ports.port(id)
+    }
+
+    /// Downstream port `id`, or one below it.
+    pub fn port_mut(&mut self, id: &str) -> Option<&mut Port<C>> {
+        self.ports.port_mut(id)
+    }
+
+    pub(crate) fn routing(&self) -> routing::Node {
+        let ports = self.ports.0.iter().filter_map(Node::routing);
+        routing::Node::Switch {
+            upstream: self.upstream.routing(),
+            ports: ports.collect(),
+        }
+    }
+
+    pub(crate) fn ports(&self, out: &mut Vec<Status>) {
+        self.ports.ports(self.upstream.secondary(), out);
+    }
 }
 
-impl PciDevice for Switch {
+impl<C: Debug + Send + 'static> PciDevice for Switch<C> {
     fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         match to {
             ConfigRequest::Type0 { function: 0, .. } => {
@@ -57,21 +89,9 @@ impl PciDevice for Switch {
         self.upstream.forwards(addr) && self.ports.memory_request(addr, access)
     }
 
-    fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
-        let last = match u8::try_from(next) {
-            Ok(internal) => self.ports.number_buses(internal, next),
-            Err(_) => next,
-        };
-        self.upstream.number(bus, next, last)
-    }
-
     fn reset(&mut self) {
         self.upstream.reset();
         self.ports.reset();
-    }
-
-    fn port(&mut self, id: &str) -> Option<&mut Port> {
-        self.ports.port(id)
     }
 
     fn doorbells(&self, out: &mut Vec<Doorbell>) {
@@ -84,18 +104,6 @@ impl PciDevice for Switch {
         if let Some(bus) = self.upstream.secondary() {
             self.ports.requesters(bus, out);
         }
-    }
-
-    fn routing(&self) -> Option<routing::Node> {
-        let ports = self.ports.0.iter().filter_map(|p| p.routing());
-        Some(routing::Node::Switch {
-            upstream: self.upstream.routing(),
-            ports: ports.collect(),
-        })
-    }
-
-    fn ports(&self, _at: Option<Bdf>, out: &mut Vec<Status>) {
-        self.ports.ports(self.upstream.secondary(), out);
     }
 
     fn counts(&self, out: &mut Vec<Count>) {

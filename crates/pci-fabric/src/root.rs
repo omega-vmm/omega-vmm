@@ -1,11 +1,12 @@
-use super::port::{Port, Status};
-use super::routing::Routing;
-use super::{Bus, HOST_BRIDGE, PciDevice};
+use crate::bus::Bus;
+use crate::port::{Port, Status};
+use crate::routing::Routing;
+use crate::{HOST_BRIDGE, Node, PciDevice};
 use metrics::{Count, Value};
 use pci::config_space::ConfigSpace;
 use pci::dma::Requester;
 use pci::{Access, Bdf, ConfigRequest, Doorbell};
-use std::fmt;
+use std::fmt::{self, Debug};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -16,8 +17,8 @@ use std::sync::Arc;
 /// The host bridges are in node order. Node 0's root bus is bus 0; each
 /// other's is numbered after the buses below the one before it.
 #[derive(Debug)]
-pub struct RootComplex {
-    roots: Vec<RootBus>,
+pub struct RootComplex<C = ()> {
+    roots: Vec<RootBus<C>>,
     /// The last bus numbered.
     last: u8,
     cf8: u32,
@@ -45,21 +46,21 @@ impl fmt::Display for HierarchyError {
 impl std::error::Error for HierarchyError {}
 
 #[derive(Debug)]
-struct RootBus {
+struct RootBus<C> {
     node: u8,
     /// None until the buses are numbered.
     number: Option<u8>,
-    bus: Bus,
+    bus: Bus<C>,
 }
 
-impl RootComplex {
+impl<C: Debug + Send + 'static> RootComplex<C> {
     /// Node 0's host bridge alone, with ECAM at `ecam`.
     pub fn new(ecam: Range<u64>) -> Self {
         let host = ConfigSpace::endpoint(HOST_BRIDGE, 0, 0);
         let bus0 = RootBus {
             node: 0,
             number: Some(0),
-            bus: Bus(vec![Box::new(HostBridge(host))]),
+            bus: Bus(vec![Box::new(HostBridge(host)).into()]),
         };
         Self {
             roots: vec![bus0],
@@ -69,15 +70,15 @@ impl RootComplex {
         }
     }
 
-    /// Puts `dev` in the next device number on NUMA node `node`'s root bus,
+    /// Puts `node` in the next device number on NUMA node `numa`'s root bus,
     /// adding a host bridge for the node if it has none; returns the device
     /// number.
-    pub fn add(&mut self, node: u8, dev: Box<dyn PciDevice>) -> Result<u8, HierarchyError> {
-        let i = self.roots.binary_search_by_key(&node, |r| r.node);
+    pub fn add<N: Into<Node<C>>>(&mut self, numa: u8, node: N) -> Result<u8, HierarchyError> {
+        let i = self.roots.binary_search_by_key(&numa, |r| r.node);
         let i = i.unwrap_or_else(|i| {
             let bus = Bus(Vec::new());
             let root = RootBus {
-                node,
+                node: numa,
                 number: None,
                 bus,
             };
@@ -87,9 +88,9 @@ impl RootComplex {
         let root = &mut self.roots[i];
         let n = root.bus.0.len();
         if n == 32 {
-            return Err(HierarchyError::RootBusFull { node });
+            return Err(HierarchyError::RootBusFull { node: numa });
         }
-        root.bus.0.push(dev);
+        root.bus.0.push(node.into());
         Ok(n as u8)
     }
 
@@ -186,8 +187,12 @@ impl RootComplex {
         }
     }
 
-    pub fn port(&mut self, id: &str) -> Option<&mut Port> {
-        self.roots.iter_mut().find_map(|r| r.bus.port(id))
+    pub fn port(&self, id: &str) -> Option<&Port<C>> {
+        self.roots.iter().find_map(|r| r.bus.port(id))
+    }
+
+    pub fn port_mut(&mut self, id: &str) -> Option<&mut Port<C>> {
+        self.roots.iter_mut().find_map(|r| r.bus.port_mut(id))
     }
 
     /// Delivers the Error Messages that ports have sent to the root ports
@@ -202,8 +207,8 @@ impl RootComplex {
         }
     }
 
-    fn devices(&self) -> impl Iterator<Item = &dyn PciDevice> {
-        self.roots.iter().flat_map(|r| r.bus.0.iter().map(|d| &**d))
+    fn devices(&self) -> impl Iterator<Item = &Node<C>> {
+        self.roots.iter().flat_map(|r| &r.bus.0)
     }
 
     pub fn doorbells(&self) -> Vec<Doorbell> {
@@ -215,12 +220,12 @@ impl RootComplex {
     /// The buses below each root port whose requests an IOMMU translates.
     pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
         let ports = self.devices().filter(|d| d.iommu());
-        ports.filter_map(PciDevice::buses).collect()
+        ports.filter_map(Node::buses).collect()
     }
 
     /// The devices on the numbered root buses, by address, whose requests
     /// an IOMMU translates.
-    fn translating(&self) -> impl Iterator<Item = (Bdf, &dyn PciDevice)> {
+    fn translating(&self) -> impl Iterator<Item = (Bdf, &Node<C>)> {
         (self.roots.iter())
             .filter_map(|r| Some(r.bus.devices(r.number?)))
             .flatten()
@@ -236,14 +241,14 @@ impl RootComplex {
     pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
         let mut out = Vec::new();
         for (at, d) in self.translating() {
-            d.requesters(at, &mut out);
+            d.device().requesters(at, &mut out);
         }
         out
     }
 
     /// How requests and completions from below the root ports route.
     pub fn routing(&self) -> Routing {
-        Routing::new(self.devices().filter_map(PciDevice::routing).collect())
+        Routing::new(self.devices().filter_map(Node::routing).collect())
     }
 
     /// What every device has counted.

@@ -1,7 +1,7 @@
 //! KVM's binary statistics of a VM and its vCPUs, whichever the host's
 //! kernel has: each says its own name, type and unit.
 
-use crate::prometheus::{Statistics, Text};
+use crate::Statistics;
 use kvm_bindings::{
     KVM_STATS_BASE_MASK, KVM_STATS_BASE_POW2, KVM_STATS_TYPE_CUMULATIVE, KVM_STATS_TYPE_INSTANT,
     KVM_STATS_TYPE_LOG_HIST, KVM_STATS_TYPE_MASK, KVM_STATS_TYPE_PEAK, KVM_STATS_UNIT_BYTES,
@@ -9,6 +9,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{VcpuFd, VmFd};
 use log::warn;
+use metrics::Text;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
@@ -280,7 +281,7 @@ kvm_vcpu_blocking{vcpu="0"} 1
 # TYPE kvm_vcpu_other_seconds_total counter
 kvm_vcpu_other_seconds_total{vcpu="0"} 0.536870912"#;
         assert_eq!(
-            out.lines(),
+            out.as_str().lines().collect::<Vec<_>>(),
             expected.trim_start().lines().collect::<Vec<_>>()
         );
     }
