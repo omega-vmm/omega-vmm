@@ -48,5 +48,12 @@ one into a running VM.
 On Linux, omega-vmm passes through host devices bound to `vfio-pci`, using
 VFIO and iommufd, and devices served over vfio-user.
 
+To bind a device, which takes it and the rest of its IOMMU group from the host:
+
+```sh
+sudo tools/vfio-bind.sh 0000:01:00.0      # -u gives it back
+target/release/omega-vmm --vfio device=0000:01:00.0 ...
+```
+
 To plug one into a running VM, start the VM with `--shared-memory`. Guest
 memory then does not use huge pages.

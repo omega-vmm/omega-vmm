@@ -11,7 +11,6 @@ pub mod clock;
 pub mod disk;
 pub mod mem;
 pub mod nested;
-pub mod nvidia;
 pub mod nvme;
 pub mod pci;
 pub mod power_button;

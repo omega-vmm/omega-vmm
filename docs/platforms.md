@@ -32,7 +32,7 @@ cache in sysfs, but still balances load across each socket.
 
 ## macOS
 
-macOS 15 or later is required. `make vmm` signs the binary with the
+macOS 15 or later is required. `cargo xtask vmm` signs the binary with the
 `com.apple.security.hypervisor` entitlement, without which macOS does not let
 it create a VM. If you build with `cargo build`, sign it yourself:
 

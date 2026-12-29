@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "nvme/*", "vmm/*", "e2e/*", "sys/*"]
+members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "nvme/*", "vmm/*", "e2e/*", "sys/*", "xtask"]
 
 [workspace.package]
 edition = "2024"
