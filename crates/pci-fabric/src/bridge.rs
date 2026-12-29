@@ -5,7 +5,7 @@ use pci::config_space::{ConfigSpace, PciId, PortType};
 use pci::{Access, Bdf};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, pcie};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 /// The type 1 header, PCI Express Capability and Advanced Error Reporting
 /// every switch port and root port has, and the routing they imply.
@@ -94,6 +94,16 @@ impl Bridge {
         let n = u32::from(last) << 16 | u32::from(next) << 8 | u32::from(bus);
         self.cfg.set_u32(spec::BUS_NUMBERS, n);
         last
+    }
+
+    /// Sets the prefetchable memory window as firmware would.
+    pub(super) fn set_prefetchable_window(&mut self, window: &Range<u64>) {
+        let (base, limit) = (window.start, window.end - 1);
+        let of = |addr: u64| (addr >> 16) as u32 & 0xfff0 | 1;
+        let both = of(limit) << 16 | of(base);
+        self.cfg.set_u32(spec::PREF_WINDOW, both);
+        self.cfg.set_u32(spec::PREF_BASE_HI, (base >> 32) as u32);
+        self.cfg.set_u32(spec::PREF_LIMIT_HI, (limit >> 32) as u32);
     }
 
     /// The memory and prefetchable memory windows.

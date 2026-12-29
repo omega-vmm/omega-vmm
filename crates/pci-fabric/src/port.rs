@@ -7,7 +7,7 @@ use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
 use std::fmt::Debug;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
@@ -343,6 +343,10 @@ impl<C: Debug + Send + 'static> Port<C> {
         };
         self.bridge
             .number(bus, next, below.max(next + SLOT_BUSES - 1))
+    }
+
+    pub(crate) fn set_prefetchable_window(&mut self, window: &Range<u64>) {
+        self.bridge.set_prefetchable_window(window);
     }
 
     /// Port `id`, this or below.

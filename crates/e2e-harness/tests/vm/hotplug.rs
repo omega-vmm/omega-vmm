@@ -50,6 +50,41 @@ fn a_switch_comes_and_goes_with_its_disks() -> Result<()> {
     vm.power_off()
 }
 
+/// The first disk leaves the second slot nothing of the 2 MiB that Linux
+/// itself would give the root port.
+#[test]
+fn a_switch_plugged_in_with_a_disk_takes_another() -> Result<()> {
+    fill_a_switch(2)
+}
+
+/// Which does not fit in 2 MiB at all: Linux finds the root port more.
+#[test]
+fn a_switch_plugged_in_with_a_disk_takes_three_more() -> Result<()> {
+    fill_a_switch(4)
+}
+
+/// Plugs in a switch with a disk in its first slot, then one in each other,
+/// reading all of them each time.
+fn fill_a_switch(slots: usize) -> Result<()> {
+    let images = (0..slots)
+        .map(|port| TempFile::new(format!("disk{port}").as_bytes(), LEN))
+        .collect::<Result<Vec<_>, _>>()?;
+    let vm = Vm::boot("--root-port id=rp0")?;
+    for (port, image) in images.iter().enumerate() {
+        let disk = format!("--disk path={image},serial=disk{port}");
+        vm.remote(&if port == 0 {
+            format!("plug rp0 --switch id=sw0,ports={slots} {disk},bus=sw0.0")
+        } else {
+            format!("plug sw0.{port} {disk}")
+        })?;
+        for serial in (0..=port).map(|n| format!("disk{n}")) {
+            let disk = vm.eventually(|| vm.disk(&serial));
+            assert_reads(&vm, &disk, &serial)?;
+        }
+    }
+    vm.power_off()
+}
+
 #[test]
 fn a_disk_below_two_switches_works_until_unplugged() -> Result<()> {
     let image = TempFile::new(b"deep", LEN)?;

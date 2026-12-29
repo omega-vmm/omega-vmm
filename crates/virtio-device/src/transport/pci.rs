@@ -104,7 +104,9 @@ impl VirtioPci {
         };
         let mut cfg = ConfigSpace::endpoint(id, VENDOR_ID, id.device);
         cfg.pcie_cap(kind, 0, None);
-        cfg.bar(spec::BAR0, BAR_SIZE, 0);
+        // Prefetchable, though a read of the ISR status clears it: a bridge
+        // has 64-bit memory for no other, and none prefetches.
+        cfg.bar(spec::BAR0, BAR_SIZE, spec::BAR_64 | spec::BAR_PREFETCHABLE);
         let n = dev.queue_max_sizes().len();
         for (kind, off, len) in [
             (transport::COMMON_CFG, COMMON, LEN),

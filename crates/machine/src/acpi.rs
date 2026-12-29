@@ -26,6 +26,10 @@ pub(crate) const TABLE: [u8; 8] = *b"OMEGAVMM";
 const BUTTON_PRESSED: u8 = 0x80;
 /// The `_OSC` UUID of a PCI host bridge (PCI Firmware 3.3, 4.5.1).
 const HOST_BRIDGE_UUID: &str = "33DB4D5B-1FF7-401C-9657-7441C03DD766";
+/// The `_DSM` UUID of PCI (PCI Firmware 3.3, 4.6), and its function that
+/// says whether the OS may ignore the boot configuration (4.6.5).
+const PCI_DSM_UUID: &str = "E5C937D0-3553-4D7A-9117-EA4D19C3434D";
+const DSM_KEEP_BOOT_CONFIG: u8 = 5;
 /// The controls in `_OSC`'s third DW that the OS may have: native hot-plug,
 /// power management events, Advanced Error Reporting and the PCI Express
 /// Capability. Not SHPC hot-plug, LTR or DPC, which nothing here has.
@@ -202,10 +206,45 @@ fn slit(nodes: &[Node]) -> Sdt {
 }
 
 /// Host bridge `i` of `n`'s share of `window`.
-const fn share(window: &Range<u64>, i: usize, n: usize) -> Range<u64> {
+pub const fn share(window: &Range<u64>, i: usize, n: usize) -> Range<u64> {
     let len = ((window.end - window.start) / n as u64) & !0xf_ffff;
     let start = window.start + len * i as u64;
     start..start + len
+}
+
+/// A host bridge's `_DSM` method, which says that the OS is to keep what
+/// memory the bridges below have: Linux on Arm else assigns it all again.
+/// `Arg0` is the UUID and `Arg2` the function.
+struct Dsm;
+
+impl Aml for Dsm {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        let (uuid, function) = (aml::Arg(0), aml::Arg(2));
+        let functions = aml::BufferData::new(vec![1 | 1 << DSM_KEEP_BOOT_CONFIG]);
+        let none = aml::BufferData::new(vec![0]);
+        aml::Method::new(
+            "_DSM".into(),
+            4,
+            false,
+            vec![
+                &aml::If::new(
+                    &aml::Equal::new(&uuid, &aml::Uuid::new(PCI_DSM_UUID)),
+                    vec![
+                        &aml::If::new(
+                            &aml::Equal::new(&function, &aml::ZERO),
+                            vec![&aml::Return::new(&functions)],
+                        ),
+                        &aml::If::new(
+                            &aml::Equal::new(&function, &DSM_KEEP_BOOT_CONFIG),
+                            vec![&aml::Return::new(&aml::ZERO)],
+                        ),
+                    ],
+                ),
+                &aml::Return::new(&none),
+            ],
+        )
+        .to_aml_bytes(sink);
+    }
 }
 
 /// A host bridge's `_OSC` method: `Arg0` is the UUID, `Arg1` the revision
@@ -290,7 +329,7 @@ fn dsdt<A: Arch>(m: &Machine<A>, host_bridges: &[(u8, RangeInclusive<u8>)]) -> S
         let crs = aml::Name::new("_CRS".into(), &crs);
         let pxm = aml::Name::new("_PXM".into(), &pxm);
         let coherent = aml::Name::new("_CCA".into(), &aml::ONE);
-        let mut body: Vec<&dyn Aml> = vec![&hid, &cid, &uid, &seg, &bbn, &crs, &osc];
+        let mut body: Vec<&dyn Aml> = vec![&hid, &cid, &uid, &seg, &bbn, &crs, &osc, &Dsm];
         if A::SAY_COHERENT {
             body.push(&coherent);
         }
