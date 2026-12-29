@@ -2,6 +2,7 @@
 
 use crate::temp::TempDir;
 use crate::timeline::{Source, Timeline};
+use crate::ubuntu;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use e2e_agent::{PORT, Reply, Request};
 use std::cell::{Cell, RefCell};
@@ -27,11 +28,23 @@ const TICK: Duration = Duration::from_millis(20);
 /// virtio-iommu, and then waits forever for its answer.
 const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=e2e-agent";
 
-/// What omega-vmm does when the guest resets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reset {
-    Exits,
-    Reboots,
+/// What a guest boots. It is to run `e2e-agent`, and to power off once
+/// that exits.
+struct System {
+    kernel: PathBuf,
+    initramfs: PathBuf,
+    cmdline: &'static str,
+}
+
+impl System {
+    /// The guest image.
+    fn image() -> Self {
+        Self {
+            kernel: build().join("vmlinuz"),
+            initramfs: build().join("guest.cpio"),
+            cmdline: CMDLINE,
+        }
+    }
 }
 
 /// A guest that is up. Dropped, it is killed, and its timeline printed.
@@ -56,28 +69,40 @@ impl Vm {
     /// besides a vsock and the API, which every VM has. A guest that resets
     /// is lost.
     pub fn boot(args: &str) -> Result<Self> {
-        Self::start(args, Reset::Exits)
+        let args = format!("--no-reboot {args}");
+        Self::start(TempDir::new()?, &System::image(), &args)
     }
 
     /// `boot`, of a guest that may `reboot`.
     pub fn boot_to_reboot(args: &str) -> Result<Self> {
-        Self::start(args, Reset::Reboots)
+        Self::start(TempDir::new()?, &System::image(), args)
     }
 
-    fn start(args: &str, reset: Reset) -> Result<Self> {
+    /// Boots a copy of Ubuntu's cloud image, thrown away with the VM.
+    pub fn boot_ubuntu() -> Result<Self> {
         let dir = TempDir::new()?;
-        let build = build();
-        let timeline = Timeline::new(&build.join("e2e"))?;
+        let image = build().join("cloudimg");
+        let disks = ubuntu::disks(&image, &build(), &dir.0)?;
+        let system = System {
+            kernel: image.join("vmlinuz"),
+            initramfs: image.join("initrd"),
+            cmdline: ubuntu::CMDLINE,
+        };
+        Self::start(dir, &system, &format!("--no-reboot {disks}"))
+    }
+
+    /// Starts omega-vmm, whose files are in `dir`.
+    fn start(dir: TempDir, system: &System, args: &str) -> Result<Self> {
+        let timeline = Timeline::new(&build().join("e2e"))?;
         let vsock = dir.0.join("vsock");
         let listener = UnixListener::bind(dir.0.join(format!("vsock_{PORT}")))?;
         listener.set_nonblocking(true)?;
 
         let mut command = Command::new(program("omega-vmm"));
-        (command.arg("--kernel").arg(build.join("vmlinuz")))
+        (command.arg("--kernel").arg(&system.kernel))
             .arg("--initramfs")
-            .arg(build.join("guest.cpio"))
-            .args(["--cmdline", CMDLINE])
-            .args((reset == Reset::Exits).then_some("--no-reboot"))
+            .arg(&system.initramfs)
+            .args(["--cmdline", system.cmdline])
             .arg(format!("--vsock=cid=3,socket={}", vsock.display()))
             .arg("--api-socket")
             .arg(dir.0.join("api"))
@@ -259,7 +284,7 @@ impl Vm {
     /// Has the guest power off, and omega-vmm exit as it then should.
     pub fn power_off(self) -> Result<()> {
         self.timeline.add(Source::Host, "power off".to_owned());
-        // init powers off once the agent exits.
+        // The guest powers off once the agent exits.
         self.agent.borrow().get_ref().shutdown(Shutdown::Both)?;
         let status = self.exited(PATIENCE)?.context("the guest is still on")?;
         ensure!(status.success(), "omega-vmm: {status}");
