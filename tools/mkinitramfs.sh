@@ -13,6 +13,8 @@ mkdir -p "$root"/{bin,dev,proc,sys,tmp,lib/modules}
 cp "$top/build/bin/busybox" "$root/bin/busybox"
 bin=$(build_guest e2e-agent e2e-guest)
 cp "$bin"/{e2e-agent,e2e-guest} "$root/bin/"
+# For a guest with a system of its own.
+cp "$bin/e2e-agent" "$top/build/"
 install -m 755 "$top/e2e/guest/init" "$root/init"
 # Numbered in load order, with what they depend on, so that the modules of
 # an image loaded over this one, which keep their names, load after them.

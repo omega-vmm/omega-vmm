@@ -13,6 +13,7 @@
 mod peer;
 mod temp;
 mod timeline;
+mod ubuntu;
 mod vm;
 
 pub use peer::Peer;
