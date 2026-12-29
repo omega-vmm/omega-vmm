@@ -1,0 +1,11 @@
+[package]
+name = "pci-testing"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pci-spec.workspace = true
+
+[lints]
+workspace = true

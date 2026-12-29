@@ -2,7 +2,7 @@
 # What a guest needs to run a guest of its own, as an image to load after
 # build/guest.cpio: KVM's modules, omega-vmm, and in /nested the kernel and
 # build/guest.cpio itself. For arm64 also what
-# e2e/guest/nested-suite needs.
+# crates/e2e-guest/nested-suite needs.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
@@ -40,7 +40,7 @@ if [[ $ARCH == x86_64 ]]; then
 else
     # KVM is built into an arm64 kernel.
     bin=$(build_guest omega-vmm vmm-api)
-    cp "$bin/omega-remote" "$top/e2e/guest/nested-suite" "$root/bin/"
+    cp "$bin/omega-remote" "$top/crates/e2e-guest/nested-suite" "$root/bin/"
     tests "$root/nested/tests" --workspace
     tests "$root/nested/vm" -p e2e-harness --test vm
 fi

@@ -85,17 +85,26 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 
 ## Repository layout
 
-| Directory | Contents |
+The crates are in [`crates/`](crates), each in a directory of its name:
+
+| Crates | Contents |
 | --- | --- |
-| [`vmm/`](vmm) | The VMM, the machines of both architectures and its command-line client |
-| [`pci/`](pci) | PCI Express hierarchy, links and interrupts |
-| [`virtio/`](virtio) | Virtio devices, and a driver and conformance suite to test them |
-| [`vfio/`](vfio) | Passthrough by VFIO and vfio-user |
-| [`iommu/`](iommu) | Intel VT-d |
-| [`nvme/`](nvme) | NVMe definitions |
-| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, disk I/O, seccomp filters |
-| [`e2e/`](e2e), [`fuzz/`](fuzz) | End-to-end tests and fuzz targets |
-| [`xtask/`](xtask), [`tools/`](tools) | `cargo xtask`, which builds images and runs the end-to-end tests, and its scripts |
+| `omega-vmm`, `vmm-api` | The VMM, and its configuration and command-line client |
+| `machine` | The machines of both architectures: address maps, ACPI and how Linux boots |
+| `pci-*`, `pcie-*` | PCI Express hierarchy, links and interrupts |
+| `virtio-*` | Virtio devices, and a driver and conformance suite to test them |
+| `vfio-*` | Passthrough by VFIO and vfio-user |
+| `vtd` | Intel VT-d |
+| `nvme-spec` | NVMe definitions |
+| `event`, `tap`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, disk I/O, seccomp filters |
+| `e2e-*` | End-to-end tests |
+
+A crate's suffix is its role: `-spec` has a standard's definitions, `-device` a
+device the guest sees, and `-testing` what drives one in tests.
+
+Beside them are [`fuzz/`](fuzz), the fuzz targets, and [`xtask/`](xtask) and
+[`tools/`](tools): `cargo xtask`, which builds images and runs the end-to-end
+tests, and its scripts.
 
 ## Contributing
 

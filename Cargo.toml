@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "nvme/*", "vmm/*", "e2e/*", "sys/*", "xtask"]
+members = ["crates/*", "xtask"]
 
 [workspace.package]
 edition = "2024"
@@ -8,46 +8,46 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-e2e-agent = { path = "e2e/agent" }
-e2e-harness = { path = "e2e/harness" }
-e2e-protocol = { path = "e2e/protocol" }
-event = { path = "sys/event" }
-guest-ram = { path = "sys/guest-ram" }
-host-io = { path = "sys/host-io" }
-nvme-spec = { path = "nvme/nvme-spec" }
-pci-host = { path = "pci/pci-host" }
-pci-irq = { path = "pci/pci-irq" }
-pci-spec = { path = "pci/pci-spec" }
-pcie-link = { path = "pci/pcie-link" }
-tap = { path = "sys/tap" }
-vfio-function = { path = "vfio/vfio-function" }
-virtio-host = { path = "virtio/virtio-host" }
-virtio-spec = { path = "virtio/virtio-spec" }
-vmm-api = { path = "vmm/vmm-api" }
-vmm-machine = { path = "vmm/vmm-machine" }
-vmm-seccomp = { path = "sys/vmm-seccomp" }
-vmm-pci = { path = "pci/vmm-pci" }
-vmm-pcie-link = { path = "pci/vmm-pcie-link" }
-vmm-vfio = { path = "vfio/vmm-vfio" }
-vmm-virtio = { path = "virtio/vmm-virtio" }
-vmm-vtd = { path = "iommu/vmm-vtd" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+disk-io = { path = "crates/disk-io" }
+e2e-agent = { path = "crates/e2e-agent" }
+e2e-harness = { path = "crates/e2e-harness" }
+e2e-protocol = { path = "crates/e2e-protocol" }
 env_logger = "0.11.13"
+event = { path = "crates/event" }
+guest-ram = { path = "crates/guest-ram" }
+io-uring = "0.7.17"
 iommufd-bindings = "0.2.0"
 iommufd-ioctls = "0.5.0"
-io-uring = "0.7.17"
 libc = "0.2.191"
 log = "0.4.35"
+machine = { path = "crates/machine" }
+nvme-spec = { path = "crates/nvme-spec" }
+pci-fabric = { path = "crates/pci-fabric" }
+pci-irq = { path = "crates/pci-irq" }
+pci-spec = { path = "crates/pci-spec" }
+pci-testing = { path = "crates/pci-testing" }
+pcie-link = { path = "crates/pcie-link" }
+pcie-link-device = { path = "crates/pcie-link-device" }
 proptest = { version = "1", default-features = false, features = ["std"] }
+seccomp = { path = "crates/seccomp" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tap = { path = "crates/tap" }
 vfio-bindings = "0.7.0"
+vfio-device = { path = "crates/vfio-device" }
+vfio-function = { path = "crates/vfio-function" }
 vfio-ioctls = { version = "0.11.0", default-features = false, features = ["vfio_cdev"] }
 vfio_user = "0.1.8"
 virtio-bindings = "0.2.7"
+virtio-device = { path = "crates/virtio-device" }
+virtio-spec = { path = "crates/virtio-spec" }
+virtio-testing = { path = "crates/virtio-testing" }
 vm-memory = { version = "0.18.0", features = ["backend-mmap", "iommu"] }
+vmm-api = { path = "crates/vmm-api" }
 vmm-sys-util = "0.15.0"
+vtd = { path = "crates/vtd" }
 
 # A thread that panics takes the VMM with it, rather than leave the others
 # waiting for it.

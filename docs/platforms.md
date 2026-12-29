@@ -38,7 +38,7 @@ it create a VM. If you build with `cargo build`, sign it yourself:
 
 ```sh
 codesign --sign - --force \
-    --entitlements vmm/omega-vmm/omega-vmm.entitlements \
+    --entitlements crates/omega-vmm/omega-vmm.entitlements \
     target/release/omega-vmm
 ```
 

@@ -12,16 +12,16 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1.4.2", features = ["derive"] }
-guest-ram = { path = "../sys/guest-ram" }
+guest-ram = { path = "../crates/guest-ram" }
 libfuzzer-sys = "0.4.10"
-pci-spec = { path = "../pci/pci-spec" }
-pcie-link = { path = "../pci/pcie-link" }
-virtio-spec = { path = "../virtio/virtio-spec" }
+pci-fabric = { path = "../crates/pci-fabric" }
+pci-spec = { path = "../crates/pci-spec" }
+pcie-link = { path = "../crates/pcie-link" }
+seccomp = { path = "../crates/seccomp" }
+virtio-device = { path = "../crates/virtio-device" }
+virtio-spec = { path = "../crates/virtio-spec" }
 vm-memory = "0.18.0"
-vmm-pci = { path = "../pci/vmm-pci" }
-vmm-seccomp = { path = "../sys/vmm-seccomp" }
-vmm-virtio = { path = "../virtio/vmm-virtio" }
-vmm-vtd = { path = "../iommu/vmm-vtd" }
+vtd = { path = "../crates/vtd" }
 
 [[bin]]
 name = "link"

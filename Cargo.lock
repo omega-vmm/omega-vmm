@@ -215,6 +215,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-io"
+version = "0.0.0"
+dependencies = [
+ "event",
+ "io-uring",
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "e2e-agent"
 version = "0.0.0"
 dependencies = [
@@ -245,8 +255,8 @@ dependencies = [
  "iommufd-ioctls",
  "libc",
  "nvme-spec",
- "pci-host",
  "pci-spec",
+ "pci-testing",
  "vfio-bindings",
  "vfio-ioctls",
  "virtio-bindings",
@@ -261,7 +271,7 @@ dependencies = [
  "anyhow",
  "e2e-agent",
  "e2e-protocol",
- "pci-host",
+ "pci-testing",
  "serde_json",
 ]
 
@@ -357,16 +367,6 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
-name = "host-io"
-version = "0.0.0"
-dependencies = [
- "event",
- "io-uring",
- "libc",
- "log",
-]
 
 [[package]]
 name = "httpdate"
@@ -494,6 +494,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "machine"
+version = "0.0.0"
+dependencies = [
+ "acpi_tables",
+ "anyhow",
+ "event",
+ "flate2",
+ "linux-loader",
+ "log",
+ "pci-fabric",
+ "vm-device",
+ "vm-fdt",
+ "vm-memory",
+ "vm-superio",
+ "vmm-api",
+ "vtd",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -525,21 +544,21 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "log",
+ "machine",
+ "pci-fabric",
  "pcie-link",
+ "pcie-link-device",
+ "seccomp",
  "serde",
  "serde_json",
  "tiny_http",
+ "vfio-device",
+ "virtio-device",
  "vm-device",
  "vm-memory",
  "vmm-api",
- "vmm-machine",
- "vmm-pci",
- "vmm-pcie-link",
- "vmm-seccomp",
  "vmm-sys-util",
- "vmm-vfio",
- "vmm-virtio",
- "vmm-vtd",
+ "vtd",
 ]
 
 [[package]]
@@ -549,10 +568,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "pci-host"
+name = "pci-fabric"
 version = "0.0.0"
 dependencies = [
+ "event",
+ "guest-ram",
+ "log",
+ "pci-irq",
  "pci-spec",
+ "pcie-link",
+ "vm-memory",
 ]
 
 [[package]]
@@ -569,6 +594,13 @@ name = "pci-spec"
 version = "0.0.0"
 
 [[package]]
+name = "pci-testing"
+version = "0.0.0"
+dependencies = [
+ "pci-spec",
+]
+
+[[package]]
 name = "pcie-link"
 version = "0.0.0"
 dependencies = [
@@ -576,6 +608,17 @@ dependencies = [
  "log",
  "pci-spec",
  "serde",
+]
+
+[[package]]
+name = "pcie-link-device"
+version = "0.0.0"
+dependencies = [
+ "log",
+ "pci-fabric",
+ "pci-spec",
+ "pcie-link",
+ "vm-memory",
 ]
 
 [[package]]
@@ -698,6 +741,16 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "seccomp"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "kvm-bindings",
+ "libc",
+ "seccompiler",
+]
 
 [[package]]
 name = "seccompiler"
@@ -866,6 +919,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vfio-device"
+version = "0.0.0"
+dependencies = [
+ "guest-ram",
+ "log",
+ "pci-fabric",
+ "pci-irq",
+ "pci-spec",
+ "vfio-bindings",
+ "vfio-function",
+ "vfio_user",
+ "vm-memory",
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "vfio-function"
 version = "0.0.0"
 dependencies = [
@@ -923,13 +992,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 
 [[package]]
-name = "virtio-host"
+name = "virtio-device"
 version = "0.0.0"
 dependencies = [
- "pci-host",
+ "disk-io",
+ "event",
+ "guest-ram",
+ "libc",
+ "log",
+ "pci-fabric",
+ "pci-irq",
  "pci-spec",
+ "pci-testing",
+ "pcie-link",
+ "proptest",
+ "seccomp",
+ "socket2",
+ "tap",
  "virtio-bindings",
+ "virtio-queue",
  "virtio-spec",
+ "virtio-testing",
+ "vm-memory",
 ]
 
 [[package]]
@@ -951,6 +1035,16 @@ version = "0.0.0"
 dependencies = [
  "pci-spec",
  "virtio-bindings",
+]
+
+[[package]]
+name = "virtio-testing"
+version = "0.0.0"
+dependencies = [
+ "pci-spec",
+ "pci-testing",
+ "virtio-bindings",
+ "virtio-spec",
 ]
 
 [[package]]
@@ -997,59 +1091,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vmm-machine"
-version = "0.0.0"
-dependencies = [
- "acpi_tables",
- "anyhow",
- "event",
- "flate2",
- "linux-loader",
- "log",
- "vm-device",
- "vm-fdt",
- "vm-memory",
- "vm-superio",
- "vmm-api",
- "vmm-pci",
- "vmm-vtd",
-]
-
-[[package]]
-name = "vmm-pci"
-version = "0.0.0"
-dependencies = [
- "event",
- "guest-ram",
- "log",
- "pci-irq",
- "pci-spec",
- "pcie-link",
- "vm-memory",
-]
-
-[[package]]
-name = "vmm-pcie-link"
-version = "0.0.0"
-dependencies = [
- "log",
- "pci-spec",
- "pcie-link",
- "vm-memory",
- "vmm-pci",
-]
-
-[[package]]
-name = "vmm-seccomp"
-version = "0.0.0"
-dependencies = [
- "clap",
- "kvm-bindings",
- "libc",
- "seccompiler",
-]
-
-[[package]]
 name = "vmm-sys-util"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,56 +1101,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "vmm-vfio"
+name = "vtd"
 version = "0.0.0"
 dependencies = [
  "guest-ram",
  "log",
- "pci-irq",
- "pci-spec",
- "vfio-bindings",
- "vfio-function",
- "vfio_user",
- "vm-memory",
- "vmm-pci",
- "vmm-sys-util",
-]
-
-[[package]]
-name = "vmm-virtio"
-version = "0.0.0"
-dependencies = [
- "event",
- "guest-ram",
- "host-io",
- "libc",
- "log",
- "pci-host",
- "pci-irq",
- "pci-spec",
- "pcie-link",
- "proptest",
- "socket2",
- "tap",
- "virtio-bindings",
- "virtio-host",
- "virtio-queue",
- "virtio-spec",
- "vm-memory",
- "vmm-pci",
- "vmm-seccomp",
-]
-
-[[package]]
-name = "vmm-vtd"
-version = "0.0.0"
-dependencies = [
- "guest-ram",
- "log",
+ "pci-fabric",
  "pcie-link",
  "proptest",
  "vm-memory",
- "vmm-pci",
 ]
 
 [[package]]

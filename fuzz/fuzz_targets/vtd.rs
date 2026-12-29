@@ -5,11 +5,11 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use pci_fabric::dma;
+use pci_fabric::{Bdf, Irq};
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestAddress};
-use vmm_pci::dma;
-use vmm_pci::{Bdf, Irq};
-use vmm_vtd::RemappingUnit;
+use vtd::RemappingUnit;
 
 const PAGES: u64 = 16;
 

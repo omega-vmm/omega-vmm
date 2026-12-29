@@ -35,7 +35,7 @@ enum Task {
     Vmm,
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
-    /// Boot guests to test the VMM, with the tests of e2e/harness.
+    /// Boot guests to test the VMM, with the tests of crates/e2e-harness.
     E2e {
         /// Runs the tests with this in their names. Two sets need more, and
         /// run only by name: nested, guests of guests, and ubuntu, Ubuntu's
@@ -126,7 +126,7 @@ fn vmm() -> Result<()> {
             "-",
             "--force",
             "--entitlements",
-            "vmm/omega-vmm/omega-vmm.entitlements",
+            "crates/omega-vmm/omega-vmm.entitlements",
             "target/release/omega-vmm",
         ]))?;
     }

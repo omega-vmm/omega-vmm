@@ -20,5 +20,5 @@ Fixes #12
 ```
 
 The subject is `<component>: <what changes>`, lower case, under 72
-characters; the component is its directory. The body says why, wrapped at
-72.
+characters; the component is the crate, or its family, such as `pci` or
+`e2e`; outside `crates/`, the directory. The body says why, wrapped at 72.

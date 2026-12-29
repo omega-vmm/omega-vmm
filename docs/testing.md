@@ -13,12 +13,12 @@ task.
 | `cargo xtask e2e nested` | Runs guests inside a guest. On a Mac, this also tests arm64 KVM |
 | `cargo xtask e2e ubuntu` | Boots an Ubuntu cloud image |
 | `cargo xtask fuzz` | Fuzzes what a guest or linked device controls, with cargo-fuzz |
-| `cargo kani -p pcie-link -p vmm-pci` | Checks proofs of the bit-level PCI Express code, with Kani |
+| `cargo kani -p pcie-link -p pci-fabric` | Checks proofs of the bit-level PCI Express code, with Kani |
 | `cargo xtask bench --base omega-vmm` | Compares device performance with another build |
 
 ## Tests that boot guests
 
-They are `#[test]`s in [`e2e/harness/tests/vm/`](../e2e/harness/tests/vm).
+They are `#[test]`s in [`crates/e2e-harness/tests/vm/`](../crates/e2e-harness/tests/vm).
 Each boots a VM of its own and does everything from the host:
 
 ```rust

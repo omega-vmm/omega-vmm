@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tap interfaces for this user, joined by the bridge omega-br, where the host
-# is 198.18.0.1/24 (as e2e/protocol says why): omega-tap0 and omega-tap1, and the multi-queue omega-mq0.
+# is 198.18.0.1/24 (as crates/e2e-protocol says why): omega-tap0 and omega-tap1, and the multi-queue omega-mq0.
 set -euo pipefail
 
 user=$(id -un)
