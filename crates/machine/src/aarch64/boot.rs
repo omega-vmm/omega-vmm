@@ -6,6 +6,7 @@
 use super::efi::{self, DESCRIPTOR, DESCRIPTOR_VERSION};
 use super::image::{self, Image};
 use super::layout::{FDT, FIRMWARE, KERNEL};
+use crate::Linux;
 use crate::initramfs::Initramfs;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
@@ -64,7 +65,7 @@ fn load_kernel(mem: &GuestMemoryMmap, path: &Path, end: u64) -> Result<Range<u64
 
 /// Loads the kernel, initramfs and what they are told; returns the entry
 /// point, to enter with `FDT.start` in X0.
-pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
+pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
     let ram: Vec<Range<u64>> = mem
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
@@ -73,12 +74,12 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Resu
     let Range {
         start: at,
         end: kernel_end,
-    } = load_kernel(mem, &vm.kernel, end)?;
+    } = load_kernel(mem, linux.kernel, end)?;
 
-    let initramfs = if vm.initramfs.is_empty() {
+    let initramfs = if linux.initramfs.is_empty() {
         None
     } else {
-        let initramfs = Initramfs::open(&vm.initramfs)?;
+        let initramfs = Initramfs::open(linux.initramfs)?;
         let start = kernel_end.next_multiple_of(INITRAMFS_ALIGN);
         let range = start..start + initramfs.len;
         ensure!(
@@ -95,7 +96,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Resu
     let mut seed = [0; 72];
     (File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)))
         .context("/dev/urandom")?;
-    let fdt = fdt(&vm.cmdline, initramfs.as_ref(), &tables, &seed)?;
+    let fdt = fdt(linux.cmdline, initramfs.as_ref(), &tables, &seed)?;
     ensure!(
         fdt.len() as u64 <= FDT.end - FDT.start,
         "the device tree overflows"
@@ -150,7 +151,6 @@ mod tests {
     use super::super::layout::{self, RAM};
     use super::*;
     use std::path::PathBuf;
-    use vm_config::{Cpus, Iommu, Size};
 
     const TABLES: efi::Tables = efi::Tables {
         system_table: 0x1234,
@@ -196,19 +196,12 @@ mod tests {
                 .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
                 .collect();
             let mem = GuestMemoryMmap::from_ranges(&ranges).unwrap();
-            let vm = vm_config::Vm {
-                kernel: kernel.clone(),
-                initramfs,
-                cmdline: String::new(),
-                memory: Size(mib << 20),
-                shared_memory: false,
-                cpus: Cpus::cores(std::num::NonZeroU8::MIN),
-                nested: None,
-                numa: Vec::new(),
-                iommu: Iommu::Virtio,
-                pci: Vec::new(),
+            let linux = Linux {
+                kernel: &kernel,
+                initramfs: &initramfs,
+                cmdline: "",
             };
-            load(&mem, &vm, 0).map(|entry| (entry, mem))
+            load(&mem, linux, 0).map(|entry| (entry, mem))
         };
         let (entry, mem) = load(4, vec![initramfs.clone()]).unwrap();
         assert_eq!(entry, RAM + (2 << 20));

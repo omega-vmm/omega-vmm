@@ -18,39 +18,22 @@ pub struct Node {
     pub distances: Vec<u8>,
 }
 
-/// The nodes of `vm`, whose vCPUs are in `topology` and RAM is `ram`;
-/// none if it gives none.
+/// The nodes that `given` describes, which have all of `topology`'s vCPUs and
+/// of `ram`; none if it is empty.
 pub fn nodes<T: Topology>(
-    vm: &vm_config::Vm,
+    given: &[vm_config::Node],
     topology: T,
     ram: &[Range<u64>],
 ) -> Result<Vec<Node>> {
-    let count = vm.numa.len();
-    let numa = |rp: u8| usize::from(rp) < count.max(1);
-    for d in &vm.pci {
-        if let vm_config::Device::RootPort(rp) = d {
-            ensure!(
-                numa(rp.numa),
-                "root port {}: no NUMA node {}",
-                rp.id,
-                rp.numa
-            );
-        }
-    }
+    let count = given.len();
     if count == 0 {
         return Ok(Vec::new());
     }
-    let total: u64 = vm.numa.iter().map(|n| n.memory.0).sum();
-    ensure!(
-        total == vm.memory.0,
-        "the NUMA nodes have {total} bytes of memory, the VM {}",
-        vm.memory
-    );
-    let mut owner = vec![None; vm.cpus.count().into()];
+    let mut owner = vec![None; topology.count().into()];
     let mut ram = ram.iter().cloned();
     let mut piece = ram.next().unwrap_or_default();
     let mut nodes = Vec::new();
-    for (i, n) in vm.numa.iter().enumerate() {
+    for (i, n) in given.iter().enumerate() {
         for &cpu in &n.cpus.0 {
             let slot = owner.get_mut(usize::from(cpu));
             let Some(slot) = slot else {
@@ -120,47 +103,33 @@ pub fn nodes<T: Topology>(
 mod tests {
     use super::*;
     use crate::{aarch64, x86_64};
-    use vm_config::Size;
     use vm_config::flags;
 
     /// Between two pieces of RAM, for devices.
     const HOLE: Range<u64> = 3 << 30..4 << 30;
 
-    fn vm(cpus: &str, nodes: &[&str]) -> vm_config::Vm {
-        let numa: Vec<vm_config::Node> =
+    /// The nodes of a VM with `cpus` that is given `nodes`.
+    fn nodes_of<T: Topology>(cpus: &str, nodes: &[&str]) -> Result<Vec<Node>> {
+        let given: Vec<vm_config::Node> =
             nodes.iter().map(|n| flags::numa_node(n).unwrap()).collect();
-        vm_config::Vm {
-            kernel: "bzImage".into(),
-            initramfs: Vec::new(),
-            cmdline: String::new(),
-            memory: Size(numa.iter().map(|n| n.memory.0).sum()),
-            shared_memory: false,
-            cpus: cpus.parse().unwrap(),
-            nested: None,
-            numa,
-            iommu: vm_config::Iommu::Virtio,
-            pci: Vec::new(),
-        }
-    }
-
-    fn nodes_of<T: Topology>(vm: &vm_config::Vm) -> Result<Vec<Node>> {
-        let topology = T::new(vm.cpus)?;
-        let low = vm.memory.0.min(HOLE.start);
-        let high = HOLE.end..HOLE.end + vm.memory.0 - low;
+        let topology = T::new(cpus.parse().unwrap())?;
+        let memory: u64 = given.iter().map(|n| n.memory.0).sum();
+        let low = memory.min(HOLE.start);
+        let high = HOLE.end..HOLE.end + memory - low;
         let ram: Vec<_> = [0..low, high]
             .into_iter()
             .filter(|r| !r.is_empty())
             .collect();
-        nodes(vm, topology, &ram)
+        super::nodes(&given, topology, &ram)
     }
 
     #[test]
     fn memory_is_shared_out_in_address_order() {
-        let vm = vm(
+        let nodes = nodes_of::<x86_64::Topology>(
             "sockets=2,cores=2",
             &["cpus=0-1,memory=2G", "cpus=2-3,memory=2G,distances=21:10"],
-        );
-        let nodes = nodes_of::<x86_64::Topology>(&vm).unwrap();
+        )
+        .unwrap();
         let g = 1_u64 << 30;
         let memory = |n: &Node| {
             n.memory
@@ -182,45 +151,23 @@ mod tests {
     }
 
     fn cover<T: Topology>(llc: &str) {
-        let err = |v: vm_config::Vm| nodes_of::<T>(&v).unwrap_err().to_string();
-        assert_eq!(
-            err(vm("2", &["cpus=0,memory=1G"])),
-            "CPU 1 is in no NUMA node"
-        );
+        let err = |cpus, nodes: &[&str]| nodes_of::<T>(cpus, nodes).unwrap_err().to_string();
+        assert_eq!(err("2", &["cpus=0,memory=1G"]), "CPU 1 is in no NUMA node");
         let two = ["cpus=0-1,memory=1G", "cpus=1,memory=1G"];
-        assert!(err(vm("2", &two)).contains("NUMA nodes 0 and 1"));
-        assert!(err(vm("2", &["cpus=0-2,memory=1G"])).contains("no CPU 2"));
-        assert!(err(vm("1", &["cpus=0,memory=1G,distances=10:20"])).contains("2 distances"));
+        assert!(err("2", &two).contains("NUMA nodes 0 and 1"));
+        assert!(err("2", &["cpus=0-2,memory=1G"]).contains("no CPU 2"));
+        assert!(err("1", &["cpus=0,memory=1G,distances=10:20"]).contains("2 distances"));
         let near = ["cpus=0,memory=1G", "cpus=1,memory=1G,distances=10:10"];
-        assert!(err(vm("sockets=2", &near)).contains("distance 10 to node 0"));
+        assert!(err("sockets=2", &near).contains("distance 10 to node 0"));
         let split = ["cpus=0-2,memory=1G", "cpus=3,memory=1G"];
-        assert!(err(vm("4", &split)).starts_with(&format!("CPUs 0 and 3 share a {llc}")));
+        assert!(err("4", &split).starts_with(&format!("CPUs 0 and 3 share a {llc}")));
         assert!(
-            nodes_of::<T>(&vm(
+            nodes_of::<T>(
                 "sockets=2,cores=2",
                 &["cpus=0-1,memory=1G", "cpus=2-3,memory=1G"]
-            ))
+            )
             .is_ok()
         );
-        let mut v = vm("1", &["cpus=0,memory=1G"]);
-        v.memory = Size(2 << 30);
-        assert!(err(v).contains("the VM 2G"));
-        assert_eq!(nodes_of::<T>(&vm("1", &[])).unwrap(), []);
-    }
-
-    #[test]
-    fn root_ports_name_a_node() {
-        let mut v = vm("1", &[]);
-        let rp = vm_config::RootPort {
-            id: "rp0".into(),
-            iommu: false,
-            numa: 1,
-            device: None,
-        };
-        v.pci.push(vm_config::Device::RootPort(rp));
-        assert_eq!(
-            nodes_of::<x86_64::Topology>(&v).unwrap_err().to_string(),
-            "root port rp0: no NUMA node 1"
-        );
+        assert_eq!(nodes_of::<T>("1", &[]).unwrap(), []);
     }
 }

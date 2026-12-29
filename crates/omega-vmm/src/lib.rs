@@ -15,4 +15,5 @@ mod signals;
 mod terminal;
 mod vm;
 
-pub use vm::{Consoles, OnReset, run};
+pub use machine::StopReason;
+pub use vm::{OnReset, Options, Vm};

@@ -1,5 +1,5 @@
 use crate::numa::Node;
-use crate::{Arch, Parts, PlatformDevice, acpi, device};
+use crate::{Arch, Linux, Parts, PlatformDevice, acpi, device};
 use anyhow::Result;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -37,16 +37,16 @@ impl<A: Arch> Machine<A> {
         }
     }
 
-    /// Writes ACPI's tables and loads `vm`'s kernel, as each time it boots;
+    /// Writes ACPI's tables and loads `linux`, as each time it boots;
     /// returns where the boot CPU is to enter it.
     pub fn load(
         &self,
         mem: &GuestMemoryMmap,
-        vm: &vm_config::Vm,
+        linux: Linux<'_>,
         boot: acpi::Boot<A>,
     ) -> Result<u64> {
         let rsdp = acpi::write(mem, self, boot)?;
-        A::load(mem, vm, rsdp)
+        A::load(mem, linux, rsdp)
     }
 }
 
