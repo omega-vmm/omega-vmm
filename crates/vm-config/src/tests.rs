@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{Value, json};
 use std::num::NonZeroU8;
 
 #[test]
@@ -112,4 +113,25 @@ fn json_rejects_unknown_fields() {
         r#"{"kernel": "k", "pci": [{"type": "vfio_user", "sock": "a"}]}"#
     ));
     assert!(bad(r#"{"kernel": "k", "pci": [{"type": "bridge"}]}"#));
+}
+
+#[test]
+fn a_vms_parts_agree() {
+    let refused = |vm: Value| {
+        let vm: Vm = serde_json::from_value(vm).unwrap();
+        vm.validate().err().map(|e| e.to_string())
+    };
+    let vm = json!({"kernel": "bzImage"});
+    assert_eq!(refused(vm.clone()), None);
+    let mut port = vm.clone();
+    port["pci"] = json!([{"type": "root_port", "id": "rp0", "numa": 1}]);
+    let why = "root port rp0: no NUMA node 1";
+    assert_eq!(refused(port.clone()), Some(why.to_owned()));
+    port["numa"] = json!([{"memory": "256M"}, {"memory": "256M"}]);
+    assert_eq!(refused(port), None);
+    let mut memory = vm;
+    memory["memory"] = json!("2G");
+    memory["numa"] = json!([{"memory": "1G"}]);
+    let why = "the NUMA nodes have 1073741824 bytes of memory, the VM 2G";
+    assert_eq!(refused(memory), Some(why.to_owned()));
 }

@@ -10,7 +10,7 @@ mod vmlinux;
 
 pub use topology::{Leaf, Topology};
 
-use crate::{Arch, Map, OnPorts, PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Arch, Linux, Map, OnPorts, PlatformDevice, Region, SerialDevice, StopReason};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
 use power::AcpiShutdownDevice;
@@ -46,8 +46,8 @@ impl Arch for X86_64 {
         layout::ram(size)
     }
 
-    fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
-        boot::load(mem, vm, rsdp)
+    fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
+        boot::load(mem, linux, rsdp)
     }
 
     const SAY_COHERENT: bool = false;

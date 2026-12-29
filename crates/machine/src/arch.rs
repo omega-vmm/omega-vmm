@@ -1,4 +1,4 @@
-use crate::{PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Linux, PlatformDevice, Region, SerialDevice, StopReason};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
 use std::fmt::Debug;
@@ -20,10 +20,9 @@ pub trait Arch: Debug + Sized + 'static {
     /// Where `size` bytes of RAM go, in order.
     fn ram(size: u64) -> Vec<Range<u64>>;
 
-    /// Loads `vm`'s kernel, initramfs and command line, with what else Linux
-    /// is told as it starts, such as of ACPI's `rsdp`; returns where the boot
+    /// Loads `linux`, with what else it is told as it starts, such as of ACPI's `rsdp`; returns where the boot
     /// CPU is to enter it.
-    fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64>;
+    fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64>;
 
     /// Whether a device that does DMA must say it is coherent.
     const SAY_COHERENT: bool;

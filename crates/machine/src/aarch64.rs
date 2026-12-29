@@ -14,7 +14,7 @@ pub use acpi::{Conduit, Firmware};
 pub use msi_frame::{MSI_DOORBELL, msi_frame};
 pub use topology::{Topology, mpidr};
 
-use crate::{Arch, Map, OnMmio, PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Arch, Linux, Map, OnMmio, PlatformDevice, Region, SerialDevice, StopReason};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
 use clock::Clock;
@@ -47,8 +47,8 @@ impl Arch for Aarch64 {
     }
 
     /// The boot CPU enters it with `layout::FDT.start` in X0.
-    fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
-        boot::load(mem, vm, rsdp)
+    fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
+        boot::load(mem, linux, rsdp)
     }
 
     const SAY_COHERENT: bool = true;

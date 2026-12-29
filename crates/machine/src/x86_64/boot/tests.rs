@@ -4,8 +4,7 @@
 use super::super::layout;
 use super::*;
 use crate::golden::{check, hex};
-use std::path::PathBuf;
-use vm_config::{Cpus, Iommu, Size};
+use std::path::{Path, PathBuf};
 
 const GIB: u64 = 1 << 30;
 const RSDP: u64 = 0xe0000;
@@ -50,18 +49,11 @@ fn bzimage() -> Vec<u8> {
     image
 }
 
-fn config(kernel: PathBuf, initramfs: Vec<PathBuf>, cmdline: &str) -> vm_config::Vm {
-    vm_config::Vm {
+const fn linux<'a>(kernel: &'a Path, initramfs: &'a [PathBuf], cmdline: &'a str) -> Linux<'a> {
+    Linux {
         kernel,
         initramfs,
-        cmdline: cmdline.into(),
-        memory: Size(GIB),
-        shared_memory: false,
-        cpus: Cpus::cores(std::num::NonZeroU8::MIN),
-        nested: None,
-        numa: Vec::new(),
-        iommu: Iommu::Virtio,
-        pci: Vec::new(),
+        cmdline,
     }
 }
 
@@ -106,8 +98,8 @@ fn what_the_guest_starts_with() {
             data.resize(data.len().next_multiple_of(4), 0);
             data.extend(std::fs::read(archive).unwrap());
         }
-        let vm = config(kernel.clone(), initramfs, cmdline);
-        assert_eq!(load(&mem, &vm, RSDP).unwrap(), 0x10_0200, "the entry");
+        let linux = linux(&kernel, &initramfs, cmdline);
+        assert_eq!(load(&mem, linux, RSDP).unwrap(), 0x10_0200, "the entry");
 
         let mut below = read(&mem, 0, 0x10_0000);
         for (n, entry) in (0_u64..).zip(below[PDS].chunks(8)) {
@@ -142,7 +134,7 @@ fn what_is_refused() {
             vec![dir.file("cpio", initramfs)]
         };
         let mem = ram(mib << 20);
-        let e = load(&mem, &config(kernel, initramfs, cmdline), RSDP).unwrap_err();
+        let e = load(&mem, linux(&kernel, &initramfs, cmdline), RSDP).unwrap_err();
         format!("{e:#}").replace(&dir.0.display().to_string(), "DIR")
     };
     let with = |at: usize, field: &[u8]| {
@@ -236,8 +228,8 @@ fn a_vmlinux_goes_where_it_was_linked_to() {
     let kernel = dir.file("vmlinux", &vmlinux());
     let initramfs = vec![dir.file("cpio", &[0xcc; 0x1000])];
     let mem = ram(32 << 20);
-    let vm = config(kernel, initramfs, "quiet");
-    assert_eq!(load(&mem, &vm, RSDP).unwrap(), 0x100_0090);
+    let linux = linux(&kernel, &initramfs, "quiet");
+    assert_eq!(load(&mem, linux, RSDP).unwrap(), 0x100_0090);
     assert_eq!(
         read(&mem, 0x100_0000, 0x101),
         [&[0xaa; 0x100][..], &[0]].concat()
@@ -260,7 +252,7 @@ fn what_vmlinux_is_refused() {
     let dir = Dir::new("vmlinux-refused");
     let error = |image: &[u8]| {
         let kernel = dir.file("vmlinux", image);
-        let e = load(&ram(32 << 20), &config(kernel, Vec::new(), ""), RSDP).unwrap_err();
+        let e = load(&ram(32 << 20), linux(&kernel, &[], ""), RSDP).unwrap_err();
         format!("{e:#}")
     };
     let with = |at: usize, field: &[u8]| {
@@ -301,7 +293,7 @@ fn the_initramfs_keeps_off_the_kernel() {
     for (len, fits) in [(room, true), (room + 1, false), (room + 0xd00, false)] {
         let initramfs = vec![dir.file("cpio", &vec![0xcc; len])];
         let mem = ram(2 << 20);
-        let loaded = load(&mem, &config(kernel.clone(), initramfs, ""), RSDP);
+        let loaded = load(&mem, linux(&kernel, &initramfs, ""), RSDP);
         assert_eq!(loaded.is_ok(), fits, "{len:#x} bytes: {loaded:?}");
         assert_eq!(read(&mem, 0x10_0000, 0x300), bzimage()[0x400..]);
     }
@@ -313,6 +305,6 @@ fn the_longest_command_line() {
     let kernel = dir.file("bzImage", &bzimage());
     let line = "x".repeat(4095);
     let mem = ram(16 << 20);
-    load(&mem, &config(kernel, Vec::new(), &line), RSDP).unwrap();
+    load(&mem, linux(&kernel, &[], &line), RSDP).unwrap();
     assert_eq!(read(&mem, 0x20000, 4096), [line.as_bytes(), b"\0"].concat());
 }

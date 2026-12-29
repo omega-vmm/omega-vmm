@@ -8,6 +8,7 @@ use super::layout::{
 };
 use super::power::RESET_VALUE;
 use super::vmlinux;
+use crate::Linux;
 use crate::initramfs::Initramfs;
 use anyhow::{Context, Result, ensure};
 use linux_loader::cmdline::Cmdline;
@@ -76,13 +77,13 @@ fn load_kernel(mem: &GuestMemoryMmap, path: &Path) -> Result<Kernel> {
 }
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
-pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Result<u64> {
-    let cmdline = vm.cmdline.as_str();
+pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
+    let cmdline = linux.cmdline;
     let ram: Vec<Range<u64>> = mem
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
         .collect();
-    let kernel = load_kernel(mem, &vm.kernel)?;
+    let kernel = load_kernel(mem, linux.kernel)?;
 
     let mut line = Cmdline::new(CMDLINE_MAX)?;
     line.insert_str(cmdline)?;
@@ -95,8 +96,8 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &vm_config::Vm, rsdp: u64) -> Resu
     set(TYPE_OF_LOADER, &[0xff]);
     set(CMD_LINE_PTR, &(CMDLINE as u32).to_le_bytes());
     set(CMDLINE_SIZE, &(cmdline.len() as u32 + 1).to_le_bytes());
-    if !vm.initramfs.is_empty() {
-        let initramfs = Initramfs::open(&vm.initramfs)?;
+    if !linux.initramfs.is_empty() {
+        let initramfs = Initramfs::open(linux.initramfs)?;
         let len = initramfs.len;
         let highest = bzimage::u32_at(&kernel.header, INITRD_ADDR_MAX);
         let top = ram[0].end.min(u64::from(highest) + 1);

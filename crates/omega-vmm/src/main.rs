@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use clap::builder::BoolishValueParser;
-use omega_vmm::OnReset;
+use log::{info, warn};
+use omega_vmm::{OnReset, Options, StopReason, Vm};
 use seccomp::Seccomp;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -147,8 +148,20 @@ impl Args {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(status) => ExitCode::from(status),
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    match run(Args::parse()) {
+        Ok(StopReason::Shutdown) => {
+            info!("the guest powered off");
+            ExitCode::SUCCESS
+        }
+        Ok(StopReason::Stopped) => {
+            info!("stopped");
+            ExitCode::SUCCESS
+        }
+        Ok(StopReason::Reset) => {
+            warn!("the guest reset");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
@@ -156,20 +169,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<u8> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let args = Args::parse();
-    let consoles = omega_vmm::Consoles {
+fn run(args: Args) -> Result<StopReason> {
+    let options = Options {
         serial: args.serial.clone(),
         console: args.console.clone(),
+        api_socket: args.api_socket.clone(),
+        on_reset: if args.no_reboot {
+            OnReset::Exit
+        } else {
+            OnReset::Reboot
+        },
+        seccomp: args.seccomp,
     };
-    let api_socket = args.api_socket.clone();
-    let on_reset = if args.no_reboot {
-        OnReset::Exit
-    } else {
-        OnReset::Reboot
-    };
-    let seccomp = args.seccomp;
-    let vm = args.vm()?;
-    omega_vmm::run(&vm, &consoles, api_socket.as_deref(), on_reset, seccomp)
+    Vm::new(args.vm()?, options)?.run()
 }
