@@ -101,7 +101,11 @@ fn what_the_guest_starts_with() {
     let mut low = Vec::new();
     for (name, size, initramfs, cmdline, at) in vms {
         let mem = ram(size);
-        let data = crate::initramfs::read(&initramfs).unwrap();
+        let mut data = Vec::new();
+        for archive in &initramfs {
+            data.resize(data.len().next_multiple_of(4), 0);
+            data.extend(std::fs::read(archive).unwrap());
+        }
         let vm = config(kernel.clone(), initramfs, cmdline);
         assert_eq!(load(&mem, &vm, RSDP).unwrap(), 0x10_0200, "the entry");
 
