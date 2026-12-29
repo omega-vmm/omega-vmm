@@ -2,7 +2,7 @@
 //! RAM in guest physical address order, and its distances. A die is in one
 //! node, since its cores share a last-level cache.
 
-use crate::arch::topology::{LLC, Topology};
+use crate::Topology;
 use anyhow::{Result, bail, ensure};
 use std::ops::Range;
 use vmm_api::config::{Device, Vm};
@@ -12,7 +12,7 @@ const LOCAL: u8 = 10;
 const REMOTE: u8 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Node {
+pub struct Node {
     pub cpus: Vec<u8>,
     pub memory: Vec<Range<u64>>,
     pub distances: Vec<u8>,
@@ -20,7 +20,7 @@ pub(crate) struct Node {
 
 /// The nodes of `vm`, whose vCPUs are in `topology` and RAM is `ram`;
 /// none if it gives none.
-pub(crate) fn nodes(vm: &Vm, topology: Topology, ram: &[Range<u64>]) -> Result<Vec<Node>> {
+pub fn nodes<T: Topology>(vm: &Vm, topology: T, ram: &[Range<u64>]) -> Result<Vec<Node>> {
     let count = vm.numa.len();
     let numa = |rp: u8| usize::from(rp) < count.max(1);
     for d in &vm.pci {
@@ -104,8 +104,9 @@ pub(crate) fn nodes(vm: &Vm, topology: Topology, ram: &[Range<u64>]) -> Result<V
         let (first, other) = die_node[die];
         ensure!(
             node == other,
-            "CPUs {first} and {cpu} share a {LLC} but are in NUMA nodes {other} and {node}; \
-             give each node whole {LLC}s, as with --cpus {LLC}s=N"
+            "CPUs {first} and {cpu} share a {llc} but are in NUMA nodes {other} and {node}; \
+             give each node whole {llc}s, as with --cpus {llc}s=N",
+            llc = T::LLC
         );
     }
     Ok(nodes)
@@ -114,6 +115,7 @@ pub(crate) fn nodes(vm: &Vm, topology: Topology, ram: &[Range<u64>]) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{aarch64, x86_64};
     use vmm_api::config::{self, Size};
     use vmm_api::flags;
 
@@ -136,8 +138,8 @@ mod tests {
         }
     }
 
-    fn nodes_of(vm: &Vm) -> Result<Vec<Node>> {
-        let topology = Topology::new(vm.cpus)?;
+    fn nodes_of<T: Topology>(vm: &Vm) -> Result<Vec<Node>> {
+        let topology = T::new(vm.cpus)?;
         let low = vm.memory.0.min(HOLE.start);
         let high = HOLE.end..HOLE.end + vm.memory.0 - low;
         let ram: Vec<_> = [0..low, high]
@@ -153,7 +155,7 @@ mod tests {
             "sockets=2,cores=2",
             &["cpus=0-1,memory=2G", "cpus=2-3,memory=2G,distances=21:10"],
         );
-        let nodes = nodes_of(&vm).unwrap();
+        let nodes = nodes_of::<x86_64::Topology>(&vm).unwrap();
         let g = 1_u64 << 30;
         let memory = |n: &Node| {
             n.memory
@@ -170,7 +172,12 @@ mod tests {
 
     #[test]
     fn nodes_must_cover_the_vm() {
-        let err = |v: Vm| nodes_of(&v).unwrap_err().to_string();
+        cover::<x86_64::Topology>("die");
+        cover::<aarch64::Topology>("socket");
+    }
+
+    fn cover<T: Topology>(llc: &str) {
+        let err = |v: Vm| nodes_of::<T>(&v).unwrap_err().to_string();
         assert_eq!(
             err(vm("2", &["cpus=0,memory=1G"])),
             "CPU 1 is in no NUMA node"
@@ -182,9 +189,9 @@ mod tests {
         let near = ["cpus=0,memory=1G", "cpus=1,memory=1G,distances=10:10"];
         assert!(err(vm("sockets=2", &near)).contains("distance 10 to node 0"));
         let split = ["cpus=0-2,memory=1G", "cpus=3,memory=1G"];
-        assert!(err(vm("4", &split)).starts_with(&format!("CPUs 0 and 3 share a {LLC}")));
+        assert!(err(vm("4", &split)).starts_with(&format!("CPUs 0 and 3 share a {llc}")));
         assert!(
-            nodes_of(&vm(
+            nodes_of::<T>(&vm(
                 "sockets=2,cores=2",
                 &["cpus=0-1,memory=1G", "cpus=2-3,memory=1G"]
             ))
@@ -193,7 +200,7 @@ mod tests {
         let mut v = vm("1", &["cpus=0,memory=1G"]);
         v.memory = Size(2 << 30);
         assert!(err(v).contains("the VM 2G"));
-        assert_eq!(nodes_of(&vm("1", &[])).unwrap(), []);
+        assert_eq!(nodes_of::<T>(&vm("1", &[])).unwrap(), []);
     }
 
     #[test]
@@ -207,7 +214,7 @@ mod tests {
         };
         v.pci.push(Device::RootPort(rp));
         assert_eq!(
-            nodes_of(&v).unwrap_err().to_string(),
+            nodes_of::<x86_64::Topology>(&v).unwrap_err().to_string(),
             "root port rp0: no NUMA node 1"
         );
     }

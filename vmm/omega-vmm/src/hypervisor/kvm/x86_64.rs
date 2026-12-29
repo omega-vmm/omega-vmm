@@ -7,10 +7,6 @@ mod boot;
 mod cpuid;
 
 use super::{Handled, Ran};
-use crate::arch::acpi::Firmware;
-use crate::arch::boot::registers;
-use crate::arch::topology::Topology;
-use crate::hypervisor::Exit;
 use crate::vcpu_exits::{Access, Device};
 use anyhow::{Result, bail};
 use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config};
@@ -18,6 +14,10 @@ use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use log::debug;
 use vm_device::bus::PioAddress;
 use vm_device::device_manager::{IoManager, PioManager};
+pub(super) use vmm_machine::x86_64::X86_64 as Arch;
+use vmm_machine::x86_64::boot::registers;
+use vmm_machine::x86_64::{Firmware, Topology};
+use vmm_machine::{Exit, Topology as _};
 use vmm_pci::Irq;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;

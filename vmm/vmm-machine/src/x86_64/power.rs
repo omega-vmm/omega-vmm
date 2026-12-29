@@ -1,4 +1,4 @@
-use crate::hypervisor::Exit;
+use crate::Exit;
 use std::sync::mpsc::Sender;
 use vm_device::MutDevicePio;
 use vm_device::bus::{PioAddress, PioAddressOffset};
@@ -13,12 +13,12 @@ const RESET: PioAddressOffset = 2;
 /// The sleep control, sleep status and reset registers of hardware-reduced
 /// ACPI: entering S5 powers the VM off.
 #[derive(Debug)]
-pub(crate) struct AcpiShutdownDevice {
+pub struct AcpiShutdownDevice {
     exit: Sender<anyhow::Result<Exit>>,
 }
 
 impl AcpiShutdownDevice {
-    pub(crate) const fn new(exit: Sender<anyhow::Result<Exit>>) -> Self {
+    pub const fn new(exit: Sender<anyhow::Result<Exit>>) -> Self {
         Self { exit }
     }
 }

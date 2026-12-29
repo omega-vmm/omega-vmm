@@ -1,10 +1,11 @@
 //! Where a guest reaches each device, and what metrics call its exits.
 
 use super::Device;
-use crate::arch::platform;
 use crate::device_manager::DeviceManager;
 use crate::devices::line::Line;
 use crate::devices::serial::SerialDevice;
+use crate::hypervisor::Arch;
+use crate::platform;
 use std::ops::Range;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use vm_device::bus::MmioAddress;
 use vm_device::device_manager::{IoManager, MmioManager};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config::{self, Iommu, RootPort};
+use vmm_machine::Arch as _;
 use vmm_pci::{IoEvents, recording_irq};
 use vmm_seccomp::Seccomp;
 
@@ -24,7 +26,7 @@ const MMIO64: Range<u64> = 0x400_0000_0000..0x800_0000_0000;
 fn buses(iommu: Iommu) -> IoManager {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let (irq, io_events) = (recording_irq().0, IoEvents::new(|_, _| {}));
-    let device_manager = DeviceManager::new(irq, mem, io_events, Seccomp::On, false, 1);
+    let device_manager = DeviceManager::new(Arch::MAP, irq, mem, io_events, Seccomp::On, false, 1);
     let port = config::Device::RootPort(RootPort {
         id: "rp0".into(),
         iommu: true,

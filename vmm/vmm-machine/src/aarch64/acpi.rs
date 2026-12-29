@@ -3,7 +3,8 @@
 
 use super::layout::{COM1_IRQ, GICD, GICR, MSI_FRAME, MSI_IRQS, SERIAL};
 use super::topology::{Topology, mpidr};
-use crate::acpi::{OEM, Platform, TABLE, bytes};
+use crate::Topology as _;
+use crate::acpi::{OEM, TABLE, bytes};
 use acpi_tables::aml::{self, Memory32Fixed};
 use acpi_tables::fadt::FADTBuilder;
 use acpi_tables::gas::{AccessSize, AddressSpace, GAS};
@@ -12,9 +13,6 @@ use acpi_tables::madt::{
 };
 use acpi_tables::pptt::{CacheNodeBuilder, CacheType, PPTT, ProcessorNode, WritePolicy};
 use acpi_tables::sdt::Sdt;
-
-/// Whether a device that does DMA must say it is coherent.
-pub(crate) const SAY_COHERENT: bool = true;
 
 /// The FADT's flags of PSCI, and of calling it by HVC and not SMC.
 const PSCI_COMPLIANT: u16 = 1 << 0;
@@ -30,7 +28,7 @@ const GIC_MAINTENANCE: u32 = 25;
 
 /// What the hypervisor has the tables say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Firmware {
+pub struct Firmware {
     pub conduit: Conduit,
     /// Whether `CLIDR_EL1` has one L1 for both instructions and data, as KVM
     /// makes up where neither needs maintenance. Linux takes the kinds of
@@ -41,15 +39,15 @@ pub(crate) struct Firmware {
 
 /// How the hypervisor has the guest call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Conduit {
+pub enum Conduit {
     /// PSCI by HVC.
     Hvc,
     /// PSCI by SMC: the guest has EL2, which takes an HVC itself.
     Smc,
 }
 
-pub(crate) fn fadt(fadt: &mut FADTBuilder, p: &Platform<'_>) {
-    let hvc = match p.firmware.conduit {
+pub(super) fn fadt(fadt: &mut FADTBuilder, firmware: Firmware) {
+    let hvc = match firmware.conduit {
         Conduit::Hvc => PSCI_USE_HVC,
         Conduit::Smc => 0,
     };
@@ -57,25 +55,25 @@ pub(crate) fn fadt(fadt: &mut FADTBuilder, p: &Platform<'_>) {
 }
 
 /// The tables of arm64 alone.
-pub(crate) fn tables(p: &Platform<'_>) -> Vec<Vec<u8>> {
+pub(super) fn tables(topology: Topology, firmware: Firmware) -> Vec<Vec<u8>> {
     vec![
-        madt(p),
+        madt(topology, firmware.conduit),
         gtdt().as_slice().to_vec(),
-        pptt(p.topology, p.firmware.unified_l1),
+        pptt(topology, firmware.unified_l1),
         spcr().as_slice().to_vec(),
     ]
 }
 
-fn madt(p: &Platform<'_>) -> Vec<u8> {
+fn madt(topology: Topology, conduit: Conduit) -> Vec<u8> {
     /// ACPI 6.5's, whose GICC structure of 82 bytes `acpi_tables` has.
     const REVISION: u8 = 6;
     let mut madt = MADT::new(OEM, TABLE, 1, LocalInterruptController::Address(0));
-    for n in 0..p.topology.count() {
+    for n in 0..topology.count() {
         let mut gicc = Gicc::new(EnabledStatus::Enabled)
             .cpu_interface_number(n.into())
             .acpi_processor_uid(n.into())
             .mpidr(mpidr(n));
-        if p.firmware.conduit == Conduit::Smc {
+        if conduit == Conduit::Smc {
             gicc = gicc.maintenance_interrupt(GIC_MAINTENANCE, Trigger::Level);
         }
         madt.add_structure(gicc);
@@ -203,7 +201,7 @@ fn spcr() -> Sdt {
 }
 
 /// The SRAT's GICC Affinity for vCPU `cpu`.
-pub(crate) fn cpu_affinity(_: Topology, cpu: u8, domain: u32) -> Vec<u8> {
+pub(super) fn cpu_affinity(cpu: u8, domain: u32) -> Vec<u8> {
     const ENABLED: u32 = 1;
     let mut gicc = vec![3, 18];
     for field in [domain, cpu.into(), ENABLED, 0] {
@@ -212,19 +210,13 @@ pub(crate) fn cpu_affinity(_: Topology, cpu: u8, domain: u32) -> Vec<u8> {
     gicc
 }
 
-/// PCI configuration is by ECAM alone.
-pub(crate) const fn host_bridge_ports() -> Option<aml::IO> {
-    None
-}
-
-pub(crate) fn serial_registers() -> Memory32Fixed {
+pub(super) fn serial_registers() -> Memory32Fixed {
     let len = (SERIAL.end - SERIAL.start) as u32;
     Memory32Fixed::new(true, SERIAL.start as u32, len)
 }
 
-/// What the DSDT has of arm64 alone: the CPUs in their sockets, by the
-/// numbers they have in the MADT and PPTT.
-pub(crate) fn devices(topology: Topology) -> Vec<u8> {
+/// The CPUs in their sockets, by the numbers they have in the MADT and PPTT.
+pub(super) fn sockets(topology: Topology) -> Vec<u8> {
     let per_socket = topology.cores() * topology.threads();
     let device = |path: String, hid: &'static str, uid: u8, inside: &[u8]| {
         let mut body = bytes(&aml::Name::new("_HID".into(), &hid));
@@ -261,18 +253,8 @@ impl acpi_tables::Aml for Raw {
 mod tests {
     use super::*;
 
-    fn platform(cpus: &str, conduit: Conduit) -> Platform<'static> {
-        Platform {
-            topology: Topology::new(cpus.parse().unwrap()).unwrap(),
-            numa: &[],
-            host_bridges: Vec::new(),
-            mmio64: 0..0,
-            iommu: None,
-            firmware: Firmware {
-                conduit,
-                unified_l1: false,
-            },
-        }
+    fn topology(cpus: &str) -> Topology {
+        Topology::new(cpus.parse().unwrap()).unwrap()
     }
 
     fn u32_at(table: &[u8], at: usize) -> u32 {
@@ -295,7 +277,7 @@ mod tests {
 
     #[test]
     fn the_madt_has_the_gic_and_every_cpu() {
-        let table = madt(&platform("cores=17", Conduit::Hvc));
+        let table = madt(topology("cores=17"), Conduit::Hvc);
         assert_eq!(table[8], 6, "the revision that has GICCs of 82 bytes");
         let found = structures(&table, 44);
         let kinds: Vec<u8> = found.iter().map(|(_, s)| s[0]).collect();
@@ -313,14 +295,14 @@ mod tests {
         ];
         assert_eq!(found[19].1, frame);
 
-        let nested = madt(&platform("1", Conduit::Smc));
+        let nested = madt(topology("1"), Conduit::Smc);
         assert_eq!(u32_at(structures(&nested, 44)[0].1, 56), 25);
     }
 
     /// The nodes above each CPU, its own first, with their flags; and the
     /// caches of each.
     fn levels(cpus: &str, unified_l1: bool) -> Vec<Vec<(u32, Vec<u32>)>> {
-        let table = pptt(platform(cpus, Conduit::Hvc).topology, unified_l1);
+        let table = pptt(topology(cpus), unified_l1);
         let nodes = structures(&table, 36);
         let node = |at: u32| nodes.iter().find(|(n, _)| *n == at as usize).unwrap().1;
         let leaf = 1 << 3;
@@ -386,22 +368,25 @@ mod tests {
     fn psci_is_called_as_the_guest_can() {
         for (conduit, flags) in [(Conduit::Hvc, 3), (Conduit::Smc, 1)] {
             let mut builder = FADTBuilder::new(OEM, TABLE, 1);
-            fadt(&mut builder, &platform("1", conduit));
+            let firmware = Firmware {
+                conduit,
+                unified_l1: false,
+            };
+            fadt(&mut builder, firmware);
             assert_eq!(bytes(&builder.finalize())[129], flags);
         }
     }
 
     #[test]
     fn a_cpu_has_a_node_by_its_uid() {
-        let topology = platform("20", Conduit::Hvc).topology;
-        let gicc = cpu_affinity(topology, 17, 2);
+        let gicc = cpu_affinity(17, 2);
         assert_eq!(gicc[..11], [3, 18, 2, 0, 0, 0, 17, 0, 0, 0, 1]);
         assert_eq!(gicc.len(), 18);
     }
 
     #[test]
     fn each_cpu_is_in_its_socket() {
-        let aml = devices(platform("sockets=2,cores=2", Conduit::Hvc).topology);
+        let aml = sockets(topology("sockets=2,cores=2"));
         let at = |name: &[u8]| aml.windows(4).position(|w| w == name).unwrap();
         let order = [b"SK00", b"CP00", b"CP01", b"SK01", b"CP02", b"CP03"].map(|n| at(n));
         assert!(order.is_sorted(), "{order:?}");

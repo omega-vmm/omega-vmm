@@ -169,6 +169,7 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hypervisor::Arch;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
@@ -176,12 +177,14 @@ mod tests {
     use vm_memory::GuestAddress;
     use vmm_api::config::{Iommu, RootPort, Size, State};
     use vmm_api::request;
+    use vmm_machine::Arch as _;
     use vmm_pci::{IoEvents, recording_irq};
     use vmm_seccomp::Seccomp;
 
     fn setup() -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let device_manager = DeviceManager::new(
+            Arch::MAP,
             recording_irq().0,
             mem,
             IoEvents::new(|_, _| {}),

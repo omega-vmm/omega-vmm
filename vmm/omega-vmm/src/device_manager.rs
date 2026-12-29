@@ -4,10 +4,7 @@ mod vfio;
 #[cfg(target_os = "linux")]
 mod vfio;
 
-use crate::acpi;
-use crate::arch::layout::{ECAM, MSI};
-use crate::arch::vtd::Vtd;
-use anyhow::{anyhow, ensure};
+use anyhow::{Context, anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU8;
@@ -20,6 +17,7 @@ use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::{self, Device, Mac, PortError, State, Status, Wire};
+use vmm_machine::{Map, acpi};
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::mappings_max;
 use vmm_pci::port::{self, Port};
@@ -30,6 +28,7 @@ use vmm_pci::{Access, Bdf, Count, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::{Event, LinkDevice};
 use vmm_seccomp::Seccomp;
 use vmm_virtio::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
+use vmm_vtd::RemappingUnit;
 
 /// The most queues a disk has unless more are asked for: each has a thread
 /// and descriptors of its own. On macOS it has 4 threads, and a guest of 10
@@ -63,8 +62,12 @@ impl From<anyhow::Error> for Error {
 /// What translates DMA from below the root ports with an IOMMU.
 #[derive(Debug)]
 enum Iommu {
-    Virtio { at: Bdf, endpoints: Arc<Endpoints> },
-    Intel(Arc<Vtd>),
+    Virtio {
+        at: Bdf,
+        endpoints: Arc<Endpoints>,
+    },
+    /// With its registers' address.
+    Intel(u64, Arc<RemappingUnit>),
 }
 
 /// The PCI Express hierarchy, and what it takes to add devices to it.
@@ -72,6 +75,7 @@ enum Iommu {
 /// windows.
 #[derive(Debug)]
 pub(crate) struct DeviceManager {
+    map: Map,
     root: Mutex<RootComplex>,
     /// The root buses' devices but for those the VMM adds itself, and
     /// what was last put in each port: it may be gone since. Locked after
@@ -103,6 +107,7 @@ impl DeviceManager {
     /// With a thread that empties the slots of devices that are gone, and
     /// has ports log and route the errors of devices on links.
     pub(crate) fn new(
+        map: Map,
         irq: Irq,
         mem: GuestMemoryMmap,
         io_events: IoEvents,
@@ -131,7 +136,8 @@ impl DeviceManager {
                 }
             });
             Self {
-                root: Mutex::new(RootComplex::new(ECAM)),
+                root: Mutex::new(RootComplex::new(map.ecam.clone())),
+                map,
                 devices: Mutex::default(),
                 irq,
                 mem,
@@ -181,14 +187,14 @@ impl DeviceManager {
         let root = self.root.lock().unwrap();
         Some(match self.iommu.get()? {
             &Iommu::Virtio { at, .. } => acpi::Iommu::Virtio(at, root.iommu_buses()),
-            Iommu::Intel(unit) => acpi::Iommu::Intel(unit.dmar(&root.iommu_ports())),
+            Iommu::Intel(at, _) => acpi::Iommu::Intel(*at, root.iommu_ports()),
         })
     }
 
     /// The VT-d remapping unit, if it is the IOMMU.
-    pub(crate) fn remapping_unit(&self) -> Option<Arc<Vtd>> {
+    pub(crate) fn remapping_unit(&self) -> Option<Arc<RemappingUnit>> {
         match self.iommu.get()? {
-            Iommu::Intel(unit) => Some(Arc::clone(unit)),
+            Iommu::Intel(_, unit) => Some(Arc::clone(unit)),
             Iommu::Virtio { .. } => None,
         }
     }
@@ -200,7 +206,7 @@ impl DeviceManager {
         *self.routing.write().unwrap() = root.routing();
         match self.iommu.get() {
             Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(root.translated()),
-            Some(Iommu::Intel(unit)) => unit.sync(root.translated()),
+            Some(Iommu::Intel(_, unit)) => unit.sync(root.translated()),
             None => {}
         }
     }
@@ -250,7 +256,10 @@ impl DeviceManager {
         {
             let iommu = match iommu {
                 config::Iommu::Virtio => {
-                    let endpoints = Arc::new(Endpoints::new(MSI, mappings_max(&self.mem)));
+                    let endpoints = Arc::new(Endpoints::new(
+                        self.map.msi.clone(),
+                        mappings_max(&self.mem),
+                    ));
                     let dev = Box::new(vmm_virtio::Iommu::new(Arc::clone(&endpoints)));
                     let n = root.add(0, self.virtio(dev, true)?)?;
                     Iommu::Virtio {
@@ -259,8 +268,9 @@ impl DeviceManager {
                     }
                 }
                 config::Iommu::Intel => {
-                    let unit = Vtd::new(self.mem.clone(), self.irq.clone(), self.shared)?;
-                    Iommu::Intel(Arc::new(unit))
+                    let at = self.map.vtd.as_ref().context("no place for VT-d")?.start;
+                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared);
+                    Iommu::Intel(at, Arc::new(unit))
                 }
             };
             self.iommu
@@ -347,7 +357,7 @@ impl DeviceManager {
     /// Removes every device, as each may have a socket to remove or requests
     /// in flight; a vCPU that still runs finds none.
     pub(crate) fn remove_devices(&self) {
-        *self.root.lock().unwrap() = RootComplex::new(ECAM);
+        *self.root.lock().unwrap() = RootComplex::new(self.map.ecam.clone());
     }
 
     pub(crate) fn config(&self) -> Vec<Device> {
@@ -458,7 +468,7 @@ impl DeviceManager {
                     l.addr.clone(),
                     self.irq.clone(),
                     &self.mem,
-                    MSI,
+                    self.map.msi.clone(),
                     Arc::clone(&self.routing),
                     events,
                 )?;
@@ -562,7 +572,7 @@ impl DeviceMmio for DeviceManager {
 
     fn mmio_write(&self, base: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
         let addr = base.0 + offset;
-        let config_write = ECAM.contains(&addr);
+        let config_write = self.map.ecam.contains(&addr);
         self.access(config_write, |root| root.mmio(addr, Access::Write(data)));
     }
 }

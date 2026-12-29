@@ -3,16 +3,13 @@
 
 use super::*;
 use crate::golden::{check, hex};
+use crate::{Aarch64, Topology as _, X86_64};
 use std::fmt::Write;
 use vm_memory::Bytes;
 
 /// As `mmio64` has it for 46 bits of physical address.
 const MMIO64: Range<u64> = 0x400_0000_0000..0x800_0000_0000;
 const GIB: u64 = 1 << 30;
-
-fn topology(cpus: &str) -> Topology {
-    Topology::new(cpus.parse().unwrap()).unwrap()
-}
 
 /// Two nodes of 2 GiB, the second in two pieces and on a host bridge of its
 /// own, and a third of memory alone.
@@ -30,9 +27,9 @@ fn numa([a, b, c, d]: [Range<u64>; 4]) -> [Node; 3] {
 }
 
 /// A VM of `cpus`, and no more than each has.
-fn plain(cpus: &str, firmware: arch::acpi::Firmware) -> Platform<'static> {
+fn plain<A: Arch>(cpus: &str, firmware: A::Firmware) -> Platform<'static, A> {
     Platform {
-        topology: topology(cpus),
+        topology: A::Topology::new(cpus.parse().unwrap()).unwrap(),
         numa: &[],
         host_bridges: vec![(0, 0..=255)],
         mmio64: MMIO64,
@@ -46,15 +43,12 @@ fn virtio_iommu() -> Iommu {
     Iommu::Virtio(Bdf::new(0, 3, 0), vec![1..=16, 33..=48])
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn x86_64() {
-    use crate::arch::{acpi::Firmware, vtd::Vtd};
+    use crate::x86_64::Firmware;
 
     let at = |start: u64, end: u64| start * GIB..end * GIB;
     let numa = numa([at(0, 2), at(2, 3), at(4, 5), at(5, 6)]);
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-    let vtd = Vtd::new(mem, vmm_pci::recording_irq().0, false).unwrap();
     let vms = [
         ("one CPU", plain("1", Firmware)),
         (
@@ -80,19 +74,22 @@ fn x86_64() {
             "VT-d",
             Platform {
                 iommu: Some(Iommu::Intel(
-                    vtd.dmar(&[Bdf::new(0, 1, 0), Bdf::new(64, 2, 0)]),
+                    0xfed9_0000,
+                    vec![Bdf::new(0, 1, 0), Bdf::new(64, 2, 0)],
                 )),
                 ..plain("1", Firmware)
             },
         ),
     ];
-    check(include_str!("../golden/acpi-x86_64.txt"), &tables(vms));
+    check(
+        include_str!("../golden/acpi-x86_64.txt"),
+        &tables::<X86_64, _>(vms),
+    );
 }
 
-#[cfg(target_arch = "aarch64")]
 #[test]
 fn aarch64() {
-    use crate::arch::acpi::{Conduit, Firmware};
+    use crate::aarch64::{Conduit, Firmware};
 
     let firmware = |conduit, unified_l1| Firmware {
         conduit,
@@ -134,12 +131,15 @@ fn aarch64() {
             },
         ),
     ];
-    check(include_str!("../golden/acpi-aarch64.txt"), &tables(vms));
+    check(
+        include_str!("../golden/acpi-aarch64.txt"),
+        &tables::<Aarch64, _>(vms),
+    );
 }
 
 /// Each table of each of `vms`, found as a guest does; one that an earlier
 /// VM has too is not repeated.
-fn tables<const N: usize>(vms: [(&str, Platform<'_>); N]) -> Vec<(String, String)> {
+fn tables<A: Arch, const N: usize>(vms: [(&str, Platform<'_, A>); N]) -> Vec<(String, String)> {
     let mut seen: Vec<(Vec<u8>, String)> = Vec::new();
     let mut out = Vec::new();
     for (vm, platform) in vms {
@@ -161,14 +161,15 @@ fn tables<const N: usize>(vms: [(&str, Platform<'_>); N]) -> Vec<(String, String
 
 /// The tables written for `platform`, by address. Nothing else is written
 /// to where they go.
-fn written(platform: Platform<'_>) -> Vec<(u64, Vec<u8>)> {
-    let len = (ACPI.end - ACPI.start) as usize;
-    let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(ACPI.start), len)]).unwrap();
+fn written<A: Arch>(platform: Platform<'_, A>) -> Vec<(u64, Vec<u8>)> {
+    let acpi = A::MAP.acpi;
+    let len = (acpi.end - acpi.start) as usize;
+    let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(acpi.start), len)]).unwrap();
     let rsdp = write(&mem, platform).unwrap();
     let mut all = vec![0; len];
-    mem.read_slice(&mut all, GuestAddress(ACPI.start)).unwrap();
+    mem.read_slice(&mut all, GuestAddress(acpi.start)).unwrap();
 
-    let offset = |at: u64| (at - ACPI.start) as usize;
+    let offset = |at: u64| (at - acpi.start) as usize;
     let number = |at: u64, len: usize| {
         let bytes = &all[offset(at)..][..len];
         bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b))
@@ -201,13 +202,15 @@ fn written(platform: Platform<'_>) -> Vec<(u64, Vec<u8>)> {
 
 #[test]
 fn tables_must_fit() {
-    let len = (ACPI.end - ACPI.start) as usize;
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(ACPI.start), len)]).unwrap();
+    let acpi = X86_64::MAP.acpi;
+    let len = (acpi.end - acpi.start) as usize;
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(acpi.start), len)]).unwrap();
     let mut tables = Tables {
         mem: &mem,
-        next: ACPI.end - 16,
+        map: &acpi,
+        next: acpi.end - 16,
     };
-    assert_eq!(tables.put(&[1; 16]).unwrap(), ACPI.end - 16);
+    assert_eq!(tables.put(&[1; 16]).unwrap(), acpi.end - 16);
     let e = tables.put(&[1]).unwrap_err().to_string();
     assert_eq!(e, "ACPI tables overflow");
 }

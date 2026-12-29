@@ -1,10 +1,10 @@
-use crate::hypervisor::Exit;
 use anyhow::Result;
 use libc::{SIGINT, SIGTERM, c_int, sigset_t};
 use std::io;
 use std::mem::MaybeUninit;
 use std::sync::mpsc::Sender;
 use std::thread;
+use vmm_machine::Exit;
 
 /// Has SIGTERM and SIGINT stop the VM. Call it before spawning threads,
 /// each of which must block the signals too. A second signal kills the

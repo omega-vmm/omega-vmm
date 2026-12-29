@@ -1,9 +1,9 @@
 //! Gives the boot CPU its registers.
 
-use crate::arch::boot::{Registers, Segment};
 use anyhow::Result;
 use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment, kvm_sregs};
 use kvm_ioctls::VcpuFd;
+use vmm_machine::x86_64::boot::{Registers, Segment};
 
 pub(super) fn set_registers(vcpu: &VcpuFd, r: &Registers) -> Result<()> {
     let mut sregs = vcpu.get_sregs()?;
@@ -76,8 +76,8 @@ fn segment(s: Segment) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::boot::registers;
     use kvm_bindings::kvm_dtable;
+    use vmm_machine::x86_64::boot::registers;
 
     #[test]
     fn gdt_segments_decode() {

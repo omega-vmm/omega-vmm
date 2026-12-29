@@ -1,0 +1,20 @@
+[package]
+name = "vmm-machine"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+acpi_tables = "0.2.1"
+anyhow.workspace = true
+flate2 = "1"
+linux-loader = { version = "0.14.0", default-features = false }
+vm-fdt = "0.3.0"
+vm-device = "0.1.0"
+vm-memory.workspace = true
+vmm-api.workspace = true
+vmm-pci.workspace = true
+vmm-vtd.workspace = true
+
+[lints]
+workspace = true

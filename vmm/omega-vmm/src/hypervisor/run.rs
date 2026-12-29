@@ -1,7 +1,7 @@
 //! The vCPUs' threads: each makes its vCPU, runs it, times its exits, and
 //! ends once the VM is to stop.
 
-use super::{Exit, Exits, Ran, Vcpu};
+use super::{Exits, Ran, Vcpu};
 use crate::metrics::{Metrics, Running, Statistics};
 use crate::vcpu_exits::ExitDurations;
 use anyhow::Result;
@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vm_device::device_manager::IoManager;
+use vmm_machine::Exit;
 use vmm_seccomp::{Seccomp, Thread};
 
 /// Runs a vCPU of each of `seeds` until one fails or something sends on

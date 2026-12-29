@@ -1,11 +1,11 @@
-//! Hardware-reduced ACPI: the PCI Express host bridges and their ECAM, the
-//! serial port and power button, the NUMA nodes of CPUs, memory and host
-//! bridges, and the IOMMU's place in the hierarchy; from `arch`, the CPUs,
-//! their interrupt controller and how the guest powers off.
+//! Hardware-reduced ACPI.
+//!
+//! It has the PCI Express host bridges and their ECAM, the serial port and
+//! power button, the NUMA nodes of CPUs, memory and host bridges, and the
+//! IOMMU's place in the hierarchy; from the architecture, the CPUs, their
+//! interrupt controller and how the guest powers off.
 
-use crate::arch;
-use crate::arch::layout::{ACPI, COM1_IRQ, ECAM, MMIO32, POWER_BUTTON_IRQ};
-use crate::arch::topology::Topology;
+use crate::Arch;
 use crate::numa::Node;
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
@@ -37,31 +37,35 @@ const OSC_UNRECOGNIZED_REVISION: u32 = 1 << 3;
 const OSC_CAPABILITIES_MASKED: u32 = 1 << 4;
 
 /// What the tables describe.
-pub(crate) struct Platform<'a> {
-    pub topology: Topology,
+#[derive(Debug)]
+pub struct Platform<'a, A: Arch> {
+    pub topology: A::Topology,
     /// Empty for a VM without NUMA nodes, which has no SRAT or SLIT.
     pub numa: &'a [Node],
     /// Each host bridge's NUMA node and buses, host bridge 0's first.
     pub host_bridges: Vec<(u8, RangeInclusive<u8>)>,
     pub mmio64: Range<u64>,
     pub iommu: Option<Iommu>,
-    pub firmware: arch::acpi::Firmware,
+    pub firmware: A::Firmware,
 }
 
 /// An IOMMU, and what it translates.
-pub(crate) enum Iommu {
+#[derive(Debug)]
+pub enum Iommu {
     /// A virtio-iommu's address, and the buses whose requests it
     /// translates.
     Virtio(Bdf, Vec<RangeInclusive<u8>>),
-    /// VT-d's remapping unit, by its own table.
-    Intel(Sdt),
+    /// VT-d's remapping unit by its registers' address, and the root ports
+    /// whose devices it is for.
+    Intel(u64, Vec<Bdf>),
 }
 
 /// Writes the tables; returns the RSDP's address.
-pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
+pub fn write<A: Arch>(mem: &GuestMemoryMmap, p: Platform<'_, A>) -> Result<u64> {
     let mut tables = Tables {
         mem,
-        next: ACPI.start,
+        map: &A::MAP.acpi,
+        next: A::MAP.acpi.start,
     };
     let rsdp_at = tables.reserve(Rsdp::len());
     let numa = !p.numa.is_empty();
@@ -70,28 +74,30 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
     let mut fadt = FADTBuilder::new(OEM, TABLE, 1)
         .flag(Flags::HwReducedAcpi)
         .dsdt_64(dsdt);
-    arch::acpi::fadt(&mut fadt, &p);
+    A::fadt(&mut fadt, &p);
     let fadt = tables.put(&bytes(&fadt.finalize()))?;
 
     let mut mcfg = MCFG::new(OEM, TABLE, 1);
-    mcfg.add_ecam(ECAM.start, 0, 0, 255);
+    mcfg.add_ecam(A::MAP.ecam.start, 0, 0, 255);
     let mcfg = tables.put(&bytes(&mcfg))?;
 
     let mut xsdt = XSDT::new(OEM, TABLE, 1);
     xsdt.add_entry(fadt);
-    for t in arch::acpi::tables(&p) {
+    for t in A::tables(&p) {
         xsdt.add_entry(tables.put(&t)?);
     }
     xsdt.add_entry(mcfg);
     if numa {
-        xsdt.add_entry(tables.put(srat(p.topology, p.numa).as_slice())?);
+        xsdt.add_entry(tables.put(srat::<A>(p.topology, p.numa).as_slice())?);
         xsdt.add_entry(tables.put(slit(p.numa).as_slice())?);
     }
     match p.iommu {
         Some(Iommu::Virtio(at, buses)) => {
             xsdt.add_entry(tables.put(&bytes(&viot_table(at, buses)))?);
         }
-        Some(Iommu::Intel(dmar)) => xsdt.add_entry(tables.put(dmar.as_slice())?),
+        Some(Iommu::Intel(registers, ports)) => {
+            xsdt.add_entry(tables.put(dmar(registers, &ports).as_slice())?);
+        }
         None => {}
     }
     let xsdt = tables.put(&bytes(&xsdt))?;
@@ -101,6 +107,7 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
 
 struct Tables<'a> {
     mem: &'a GuestMemoryMmap,
+    map: &'a Range<u64>,
     next: u64,
 }
 
@@ -113,7 +120,7 @@ impl Tables<'_> {
 
     fn put(&mut self, data: &[u8]) -> Result<u64> {
         let at = self.reserve(data.len());
-        ensure!(self.next <= ACPI.end, "ACPI tables overflow");
+        ensure!(self.next <= self.map.end, "ACPI tables overflow");
         self.mem.write_slice(data, GuestAddress(at))?;
         Ok(at)
     }
@@ -137,13 +144,43 @@ fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
     viot
 }
 
+/// The remapping unit for the devices below `ports`, which may use Address
+/// Translation Services.
+fn dmar(registers: u64, ports: &[Bdf]) -> Sdt {
+    const HOST_ADDRESS_WIDTH: u8 = 48;
+    const DRHD: u16 = 0;
+    const ATSR: u16 = 2;
+    const PCI_SUB_HIERARCHY: u8 = 2;
+    let mut dmar = Sdt::new(*b"DMAR", 48, 1, OEM, TABLE, 1);
+    dmar.write_u8(36, HOST_ADDRESS_WIDTH - 1);
+    let scopes: Vec<u8> = (ports.iter())
+        .flat_map(|p| [PCI_SUB_HIERARCHY, 8, 0, 0, 0, p.bus, p.dev(), p.func()])
+        .collect();
+    let mut drhd = Vec::new();
+    drhd.extend(DRHD.to_le_bytes());
+    drhd.extend((16 + scopes.len() as u16).to_le_bytes());
+    drhd.extend([0, 0]);
+    drhd.extend(0_u16.to_le_bytes());
+    drhd.extend(registers.to_le_bytes());
+    drhd.extend(&scopes);
+    dmar.append_slice(&drhd);
+    let mut atsr = Vec::new();
+    atsr.extend(ATSR.to_le_bytes());
+    atsr.extend((8 + scopes.len() as u16).to_le_bytes());
+    atsr.extend([0, 0]);
+    atsr.extend(0_u16.to_le_bytes());
+    atsr.extend(&scopes);
+    dmar.append_slice(&atsr);
+    dmar
+}
+
 /// Each vCPU's and each piece of RAM's node.
-fn srat(topology: Topology, nodes: &[Node]) -> Sdt {
+fn srat<A: Arch>(topology: A::Topology, nodes: &[Node]) -> Sdt {
     let mut srat = Sdt::new(*b"SRAT", 48, 3, OEM, TABLE, 1);
     srat.write_u32(36, 1);
     for (domain, node) in (0_u32..).zip(nodes) {
         for &cpu in &node.cpus {
-            srat.append_slice(&arch::acpi::cpu_affinity(topology, cpu, domain));
+            srat.append_slice(&A::cpu_affinity(topology, cpu, domain));
         }
         for r in &node.memory {
             let memory = MemoryAffinity::new(domain, r.start, r.end - r.start).enabled();
@@ -215,13 +252,13 @@ impl Aml for Osc {
     }
 }
 
-fn dsdt(p: &Platform<'_>) -> Sdt {
+fn dsdt<A: Arch>(p: &Platform<'_, A>) -> Sdt {
     let (host_bridges, mmio64, topology) = (&p.host_bridges, &p.mmio64, p.topology);
     let numa = !p.numa.is_empty();
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
     for (i, (node, buses)) in host_bridges.iter().enumerate() {
         let n = host_bridges.len();
-        let (mmio32, mmio64) = (share(&MMIO32, i, n), share(mmio64, i, n));
+        let (mmio32, mmio64) = (share(&A::MAP.mmio32, i, n), share(mmio64, i, n));
         let mmio32 = AddressSpace::new_memory(
             AddressSpaceCacheable::NotCacheable,
             true,
@@ -238,10 +275,10 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
         );
         let bus_numbers =
             AddressSpace::new_bus_number(u16::from(*buses.start()), u16::from(*buses.end()));
-        let ports = arch::acpi::host_bridge_ports();
+        let ports = A::host_bridge_ports();
         let mut crs: Vec<&dyn Aml> = vec![&bus_numbers, &mmio32, &mmio64];
         if let Some(ports) = ports.as_ref().filter(|_| i == 0) {
-            crs.insert(1, ports);
+            crs.insert(1, &**ports);
         }
         let crs = aml::ResourceTemplate::new(crs);
         let (uid, bbn, pxm) = (i, *buses.start(), u32::from(*node));
@@ -255,7 +292,7 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
         let pxm = aml::Name::new("_PXM".into(), &pxm);
         let coherent = aml::Name::new("_CCA".into(), &aml::ONE);
         let mut body: Vec<&dyn Aml> = vec![&hid, &cid, &uid, &seg, &bbn, &crs, &osc];
-        if arch::acpi::SAY_COHERENT {
+        if A::SAY_COHERENT {
             body.push(&coherent);
         }
         if numa {
@@ -264,7 +301,8 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
         let path = format!("_SB_.PC{i:02X}");
         dsdt.append_slice(&bytes(&aml::Device::new(path.as_str().into(), body)));
     }
-    let ecam = aml::Memory32Fixed::new(false, ECAM.start as u32, (ECAM.end - ECAM.start) as u32);
+    let ecam = &A::MAP.ecam;
+    let ecam = aml::Memory32Fixed::new(false, ecam.start as u32, (ecam.end - ecam.start) as u32);
     dsdt.append_slice(&bytes(&aml::Device::new(
         "_SB_.MRES".into(),
         vec![
@@ -273,8 +311,8 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
             &aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(vec![&ecam])),
         ],
     )));
-    let com1 = arch::acpi::serial_registers();
-    let com1_irq = aml::Interrupt::new(true, true, false, false, COM1_IRQ);
+    let com1 = A::serial_registers();
+    let com1_irq = aml::Interrupt::new(true, true, false, false, A::MAP.com1_irq);
     dsdt.append_slice(&bytes(&aml::Device::new(
         "_SB_.COM1".into(),
         vec![
@@ -282,7 +320,7 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
             &aml::Name::new("_UID".into(), &aml::ZERO),
             &aml::Name::new(
                 "_CRS".into(),
-                &aml::ResourceTemplate::new(vec![&com1, &com1_irq]),
+                &aml::ResourceTemplate::new(vec![&*com1, &com1_irq]),
             ),
         ],
     )));
@@ -296,7 +334,7 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
             &aml::Name::new("_UID".into(), &aml::ZERO),
         ],
     )));
-    let event = aml::Interrupt::new(true, true, false, false, POWER_BUTTON_IRQ);
+    let event = aml::Interrupt::new(true, true, false, false, A::MAP.power_button_irq);
     dsdt.append_slice(&bytes(&aml::Device::new(
         "_SB_.GED_".into(),
         vec![
@@ -311,7 +349,7 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
             ),
         ],
     )));
-    dsdt.append_slice(&arch::acpi::devices(topology));
+    dsdt.append_slice(&A::devices(topology));
     dsdt
 }
 

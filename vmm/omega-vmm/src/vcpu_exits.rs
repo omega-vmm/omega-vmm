@@ -1,5 +1,5 @@
-use crate::arch::platform::{self, SERIAL_EXIT};
 use crate::metrics::Text;
+use crate::platform::{self, SERIAL_EXIT};
 use std::sync::Arc;
 use std::time::Duration;
 use vmm_pci::{Durations, Histogram};
@@ -111,7 +111,8 @@ mod bus_map;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::layout::ECAM;
+    use crate::hypervisor::Arch;
+    use vmm_machine::Arch as _;
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -123,8 +124,11 @@ mod tests {
 
     #[test]
     fn devices_by_address() {
-        assert_eq!(Device::at_address(ECAM.start, true), Device::Ecam);
-        assert_eq!(Device::at_address(ECAM.end, false), Device::NoMmio);
+        assert_eq!(Device::at_address(Arch::MAP.ecam.start, true), Device::Ecam);
+        assert_eq!(
+            Device::at_address(Arch::MAP.ecam.end, false),
+            Device::NoMmio
+        );
         for (i, device) in Device::ALL.into_iter().enumerate() {
             assert_eq!(device as usize, i);
         }

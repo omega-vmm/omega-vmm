@@ -1,8 +1,8 @@
-use crate::hypervisor::Exit;
 use anyhow::Result;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::mpsc::Sender;
+use vmm_machine::Exit;
 use vmm_sys_util::terminal::Terminal;
 
 /// Feeds stdin to a console until it closes. A terminal is raw while this

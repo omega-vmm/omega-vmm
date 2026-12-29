@@ -3,28 +3,20 @@
 //! over vfio-user, optionally behind a virtio-iommu or VT-d; `omega-vmm
 //! --help` and `omega-remote --help` say how to use it.
 
-mod acpi;
 mod api;
-mod arch;
 mod device_manager;
 mod devices;
-#[cfg(test)]
-mod golden;
 mod hypervisor;
-mod initramfs;
 mod metrics;
-mod numa;
+mod platform;
 mod signals;
 mod terminal;
 mod vcpu_exits;
 
 use anyhow::{Context, Result, ensure};
-use arch::layout::{self, COM1_IRQ, POWER_BUTTON_IRQ};
-use arch::topology::Topology;
-use arch::{boot, platform};
 use device_manager::DeviceManager;
 use devices::serial::{SerialDevice, SerialInput};
-use hypervisor::{Exit, Hypervisor, Memory, Vm as _};
+use hypervisor::{Arch, Hypervisor, Memory, Vm as _};
 use log::{info, warn};
 use metrics::Metrics;
 use std::fs::File;
@@ -34,6 +26,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
 use vm_device::device_manager::IoManager;
 use vmm_api::config::{ConsoleOutput, Device, Vm};
+use vmm_machine::{Arch as _, Exit, Topology as _, acpi, numa};
 use vmm_seccomp::Seccomp;
 use vmm_virtio::Console;
 
@@ -71,12 +64,13 @@ pub fn run(
     Hypervisor::check_host(config, seccomp)?;
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
-    let topology = Topology::new(config.cpus)?;
-    let nodes = numa::nodes(config, topology, &layout::ram(config.memory.0))?;
+    let topology = <Arch as vmm_machine::Arch>::Topology::new(config.cpus)?;
+    let nodes = numa::nodes(config, topology, &Arch::ram(config.memory.0))?;
     let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
     let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let Memory { ram, mmio64 } = vm.memory();
     let device_manager = DeviceManager::new(
+        Arch::MAP,
         vm.irq(),
         ram.clone(),
         vm.io_events(),
@@ -90,7 +84,7 @@ pub fn run(
     let mut uart = None;
 
     if let Some((out, tty)) = output(&consoles.serial)? {
-        let serial = SerialDevice::new(vm.line(COM1_IRQ)?, out)?;
+        let serial = SerialDevice::new(vm.line(Arch::MAP.com1_irq)?, out)?;
         let serial = Arc::new(Mutex::new(serial));
         uart = Some(Arc::clone(&serial));
         platform::register_serial(&mut io, Arc::clone(&serial))?;
@@ -111,7 +105,7 @@ pub fn run(
         let vmm = api::Vmm {
             device_manager: Arc::clone(&device_manager),
             vm: config.clone(),
-            power_button: vm.line(POWER_BUTTON_IRQ)?,
+            power_button: vm.line(Arch::MAP.power_button_irq)?,
             metrics: Arc::clone(metrics),
         };
         api::serve(path, vmm)?;
@@ -123,7 +117,7 @@ pub fn run(
 
     let io = Arc::new(io);
     let boot = || {
-        let platform = acpi::Platform {
+        let platform = acpi::Platform::<'_, Arch> {
             topology,
             numa: &nodes,
             host_bridges: device_manager.host_bridges(),
@@ -132,7 +126,7 @@ pub fn run(
             firmware: vm.firmware(),
         };
         let rsdp = acpi::write(ram, platform)?;
-        let entry = boot::load(ram, config, rsdp)?;
+        let entry = Arch::load(ram, config, rsdp)?;
         vm.run(entry, &io, &exit, seccomp, metrics.as_deref())
     };
     let stdin = input

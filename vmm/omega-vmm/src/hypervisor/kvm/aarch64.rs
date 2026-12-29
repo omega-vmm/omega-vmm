@@ -2,11 +2,7 @@
 //! devices' messages into its SPIs, and CPUs that PSCI starts and stops.
 
 use super::{Handled, Ran};
-use crate::arch::acpi::{Conduit, Firmware};
-use crate::arch::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
-use crate::arch::topology::Topology;
 use crate::devices::mmio;
-use crate::hypervisor::Exit;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
     KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_HAS_EL2, KVM_ARM_VCPU_POWER_OFF,
@@ -24,6 +20,10 @@ use std::mem;
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_device::device_manager::IoManager;
+pub(super) use vmm_machine::aarch64::Aarch64 as Arch;
+use vmm_machine::aarch64::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
+use vmm_machine::aarch64::{Conduit, Firmware, Topology};
+use vmm_machine::{Exit, Topology as _};
 use vmm_pci::Irq;
 
 /// Linux 6.16's `KVM_CAP_ARM_EL2`, which `kvm_bindings` has not.
@@ -263,7 +263,7 @@ fn abort(vcpu: &VcpuFd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
+    use vmm_machine::aarch64::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
     use vmm_pci::recording_irq;
 
     // KVM takes this many interrupts, as vgic_set_common_attr has it with

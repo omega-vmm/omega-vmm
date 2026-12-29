@@ -16,12 +16,9 @@ const CORE: u32 = 2;
 const DIE: u32 = 5;
 const HTT: u32 = 1 << 28;
 
-/// What has a last-level cache of its own, as `Topology::die` counts them.
-pub(crate) const LLC: &str = "die";
-
 /// What CPUID gives for `function` in EAX and `index` in ECX.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Leaf {
+pub struct Leaf {
     pub function: u32,
     pub index: u32,
     pub eax: u32,
@@ -31,7 +28,7 @@ pub(crate) struct Leaf {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Topology {
+pub struct Topology {
     cpus: Cpus,
     thread_bits: u32,
     core_bits: u32,
@@ -43,8 +40,10 @@ const fn bits(n: u8) -> u32 {
     u8::BITS - (n - 1).leading_zeros()
 }
 
-impl Topology {
-    pub(crate) fn new(cpus: Cpus) -> Result<Self> {
+impl crate::Topology for Topology {
+    const LLC: &'static str = "die";
+
+    fn new(cpus: Cpus) -> Result<Self> {
         let t = Self {
             cpus,
             thread_bits: bits(cpus.threads.get()),
@@ -58,10 +57,16 @@ impl Topology {
         Ok(t)
     }
 
-    pub(crate) fn count(&self) -> u8 {
+    fn count(self) -> u8 {
         self.cpus.count()
     }
 
+    fn die(self, n: u8) -> u8 {
+        n / (self.cpus.threads.get() * self.cpus.cores.get())
+    }
+}
+
+impl Topology {
     const fn core_shift(&self) -> u32 {
         self.thread_bits + self.core_bits
     }
@@ -79,13 +84,8 @@ impl Topology {
             .product()
     }
 
-    /// The die vCPU `n` is on, counting across sockets.
-    pub(crate) const fn die(&self, n: u8) -> u8 {
-        n / (self.cpus.threads.get() * self.cpus.cores.get())
-    }
-
     /// vCPU `n`'s APIC ID.
-    pub(crate) fn apic_id(&self, n: u8) -> u8 {
+    pub fn apic_id(&self, n: u8) -> u8 {
         // `new` makes sure it fits.
         self.wide_apic_id(n) as u8
     }
@@ -105,7 +105,7 @@ impl Topology {
 
     /// Makes `leaf`, one of the host's, describe vCPU `n` in this topology,
     /// beside `levels`.
-    pub(crate) fn describe(&self, leaf: &mut Leaf, n: u8) {
+    pub fn describe(&self, leaf: &mut Leaf, n: u8) {
         let apic = u32::from(self.apic_id(n));
         let c = self.cpus;
         let (threads, dies) = (u32::from(c.threads.get()), u32::from(c.dies.get()));
@@ -149,7 +149,7 @@ impl Topology {
 
     /// Leaves 0x1f and 0xb for vCPU `n`, in place of all that the host has
     /// of them: how wide the APIC ID's fields are, by index.
-    pub(crate) fn levels(&self, n: u8) -> Vec<Leaf> {
+    pub fn levels(&self, n: u8) -> Vec<Leaf> {
         let in_core = u32::from(self.cpus.threads.get());
         let in_die = in_core * u32::from(self.cpus.cores.get());
         let levels_1f = [
@@ -181,6 +181,7 @@ impl Topology {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Topology as _;
 
     fn topology(s: &str) -> Topology {
         Topology::new(s.parse().unwrap()).unwrap()

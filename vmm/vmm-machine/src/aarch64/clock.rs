@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
 
-pub(super) struct Clock;
+#[derive(Clone, Copy, Debug)]
+pub struct Clock;
 
 impl DeviceMmio for Clock {
     /// UTC as the first half of an `EFI_TIME`. It ends at the second, and

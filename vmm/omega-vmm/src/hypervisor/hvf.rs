@@ -13,9 +13,6 @@ mod syndrome;
 mod vcpu;
 
 use super::{Failures, Memory};
-use crate::arch::acpi::{Conduit, Firmware};
-use crate::arch::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
-use crate::arch::topology::Topology;
 use crate::devices::line::Line;
 use anyhow::{Result, bail, ensure};
 use event::eventfd::EventFd;
@@ -27,6 +24,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use vcpu::{Seed, Shared, Vcpu};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_api::config::{self, Device};
+use vmm_machine::Topology as _;
+use vmm_machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
+use vmm_machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 
@@ -53,6 +53,7 @@ pub(crate) struct Vm {
 }
 
 impl super::Vm for Vm {
+    type Arch = Aarch64;
     type Vcpu = Vcpu;
 
     fn check_host(vm: &config::Vm, seccomp: Seccomp) -> Result<()> {
@@ -98,7 +99,7 @@ impl super::Vm for Vm {
             ffi::hv_vm_config_get_max_ipa_size,
             "the guest's address size",
         )?;
-        let memory = Memory::new(size, shared, ipa_bits)?;
+        let memory = Memory::new::<Aarch64>(size, shared, ipa_bits)?;
         let vm = Self {
             machine: Arc::new(RwLock::new(Machine(false))),
             doorbells: Arc::default(),
@@ -298,7 +299,7 @@ fn get<T: Default>(get: unsafe extern "C" fn(*mut T) -> Return, what: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arch::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
+    use vmm_machine::aarch64::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
 
     #[test]
     fn the_framework_has_our_interrupts() {

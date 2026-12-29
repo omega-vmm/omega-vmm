@@ -33,7 +33,7 @@ const CMD_LINE_PTR: usize = 0x228;
 const CMDLINE_SIZE: usize = 0x238;
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
-pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     let (kernel, cmdline) = (&vm.kernel, vm.cmdline.as_str());
     let ram: Vec<Range<u64>> = mem
         .iter()
@@ -136,7 +136,7 @@ const fn gdt() -> [u64; 4] {
 
 /// A segment register, loaded with an entry of the GDT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Segment {
+pub struct Segment {
     pub selector: u16,
     pub descriptor: u64,
 }
@@ -152,7 +152,7 @@ const fn segment(selector: u16) -> Segment {
 /// them, the bits that `cr0`, `cr4` and `efer` lack too, but for the general
 /// ones and the FPU's, which are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Registers {
+pub struct Registers {
     pub rip: u64,
     pub rflags: u64,
     pub rsp: u64,
@@ -174,7 +174,7 @@ pub(crate) struct Registers {
 
 /// Has the boot CPU in long mode at `entry`, with the zero page in RSI and
 /// no IDT.
-pub(crate) const fn registers(entry: u64) -> Registers {
+pub const fn registers(entry: u64) -> Registers {
     Registers {
         rip: entry,
         rflags: 0x2,

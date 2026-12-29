@@ -120,7 +120,7 @@ fn what_the_guest_starts_with() {
             assert_eq!(read(&mem, at - 0x1000, 0x1000), [0; 0x1000]);
         }
     }
-    check(include_str!("../../../golden/boot-x86_64.txt"), &low);
+    check(include_str!("../../golden/boot-x86_64.txt"), &low);
 }
 
 #[test]

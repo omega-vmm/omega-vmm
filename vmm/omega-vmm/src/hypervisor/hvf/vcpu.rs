@@ -5,7 +5,6 @@ use super::Doorbells;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
 use super::power::{Outcome, Power, Start};
 use super::syndrome::{self, Abort, Class, Owner, SysReg};
-use crate::arch::topology::mpidr;
 use crate::hypervisor::{self, Ran, mmio_read, mmio_write};
 use crate::vcpu_exits::{Access, Device};
 use anyhow::{Result, bail};
@@ -15,6 +14,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use vm_device::device_manager::IoManager;
+use vmm_machine::aarch64::mpidr;
 
 const MPIDR_EL1: u16 = 0xc005;
 const ID_AA64PFR1_EL1: u16 = 0xc021;

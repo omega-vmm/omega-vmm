@@ -13,9 +13,6 @@ pub(crate) use hvf::Vm as Hypervisor;
 #[cfg(target_os = "linux")]
 pub(crate) use kvm::Vm as Hypervisor;
 
-use crate::arch::acpi::Firmware;
-use crate::arch::topology::Topology;
-use crate::arch::{layout, mmio64};
 use crate::devices::line::Line;
 use crate::metrics::{Metrics, Statistics};
 use crate::vcpu_exits::{Access, Device};
@@ -31,23 +28,21 @@ use vm_device::bus::MmioAddress;
 use vm_device::device_manager::{IoManager, MmioManager};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config;
+use vmm_machine::{Exit, mmio64};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 
-/// Why the VM stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Exit {
-    Shutdown,
-    Reset,
-    /// By the user: a signal, or Ctrl-A x.
-    Stopped,
-}
+/// The architecture of the guests that the hypervisor runs.
+pub(crate) type Arch = <Hypervisor as Vm>::Arch;
+type Topology<V> = <<V as Vm>::Arch as vmm_machine::Arch>::Topology;
+type Firmware<V> = <<V as Vm>::Arch as vmm_machine::Arch>::Firmware;
 
 /// What stops the VM: whatever sends first.
 pub(crate) type Exits = (Sender<Result<Exit>>, Receiver<Result<Exit>>);
 
 /// A VM, its interrupt controller and its memory.
 pub(crate) trait Vm: Sized {
+    type Arch: vmm_machine::Arch;
     type Vcpu: Vcpu;
 
     /// Refuses what this host cannot do for `vm`, if it can say so before it
@@ -59,12 +54,13 @@ pub(crate) trait Vm: Sized {
     /// With `size` bytes of RAM, `shared` if a device's `dma::Mapper` is to
     /// map it. With `nested` the guest can run guests of its own; without a
     /// say, that is up to the hypervisor.
-    fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self>;
+    fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology<Self>)
+    -> Result<Self>;
 
     fn memory(&self) -> &Memory;
 
     /// How firmware describes the VM, where that is the hypervisor's to say.
-    fn firmware(&self) -> Firmware;
+    fn firmware(&self) -> Firmware<Self>;
 
     /// Delivers MSIs.
     fn irq(&self) -> Irq;
@@ -151,9 +147,9 @@ pub(crate) struct Memory {
 impl Memory {
     /// `size` bytes, `shared` as in `Vm::new`, where the guest's physical
     /// addresses have `bits`.
-    fn new(size: u64, shared: bool, bits: u32) -> Result<Self> {
+    fn new<A: vmm_machine::Arch>(size: u64, shared: bool, bits: u32) -> Result<Self> {
         let mmio64 = mmio64(bits);
-        let ram = layout::ram(size);
+        let ram = A::ram(size);
         ensure!(
             ram.iter().all(|r| r.end <= mmio64.start),
             "the VM's memory does not fit below its devices', at {} GiB",

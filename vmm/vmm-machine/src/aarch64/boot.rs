@@ -24,7 +24,7 @@ const SECURE_BOOT_OFF: u32 = 2;
 
 /// Loads the kernel, initramfs and what they are told; returns the entry
 /// point, to enter with `FDT.start` in X0.
-pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     let ram: Vec<Range<u64>> = mem
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())

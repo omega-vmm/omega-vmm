@@ -10,8 +10,6 @@ mod arch;
 mod stats;
 
 use super::{Failures, Memory, Ran, mmio_read, mmio_write};
-use crate::arch::acpi::Firmware;
-use crate::arch::topology::Topology;
 use crate::devices::line::Line;
 use crate::metrics::Statistics;
 use crate::vcpu_exits::{Access, Device};
@@ -36,6 +34,9 @@ struct Machine {
     fd: VmFd,
     vcpus: arch::Vcpus,
 }
+
+type Topology = <arch::Arch as vmm_machine::Arch>::Topology;
+type Firmware = <arch::Arch as vmm_machine::Arch>::Firmware;
 
 /// What an exit that not every architecture has comes to.
 enum Handled {
@@ -63,6 +64,7 @@ pub(crate) struct Vm {
 }
 
 impl super::Vm for Vm {
+    type Arch = arch::Arch;
     type Vcpu = Vcpu;
 
     fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self> {
@@ -73,7 +75,7 @@ impl super::Vm for Vm {
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
         let cpu = arch::Cpu::new(&kvm, nested)?;
-        let memory = Memory::new(size, shared, cpu.physical_address_bits()?)?;
+        let memory = Memory::new::<arch::Arch>(size, shared, cpu.physical_address_bits()?)?;
         let machine = create(&kvm, &cpu, topology, &memory.ram)?;
         Ok(Self {
             kvm,

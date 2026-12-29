@@ -5,7 +5,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-acpi_tables = "0.2.1"
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
@@ -21,24 +20,18 @@ tiny_http = "0.12.0"
 vm-device = "0.1.0"
 vm-superio = "0.8.2"
 vm-memory.workspace = true
+vmm-machine.workspace = true
 vmm-pci.workspace = true
 vmm-pcie-link.workspace = true
 vmm-seccomp.workspace = true
 vmm-sys-util.workspace = true
 vmm-virtio.workspace = true
+vmm-vtd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25.1"
 vmm-vfio.workspace = true
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-linux-loader = { version = "0.14.0", default-features = false }
-vmm-vtd.workspace = true
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-flate2 = "1"
-vm-fdt = "0.3.0"
 
 [lints]
 workspace = true

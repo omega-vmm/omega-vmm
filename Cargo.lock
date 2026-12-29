@@ -505,27 +505,24 @@ version = "0.0.0"
 name = "omega-vmm"
 version = "0.0.0"
 dependencies = [
- "acpi_tables",
  "anyhow",
  "clap",
  "env_logger",
  "event",
- "flate2",
  "guest-ram",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
- "linux-loader",
  "log",
  "pcie-link",
  "serde",
  "serde_json",
  "tiny_http",
  "vm-device",
- "vm-fdt",
  "vm-memory",
  "vm-superio",
  "vmm-api",
+ "vmm-machine",
  "vmm-pci",
  "vmm-pcie-link",
  "vmm-seccomp",
@@ -993,6 +990,22 @@ dependencies = [
  "pcie-link",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vmm-machine"
+version = "0.0.0"
+dependencies = [
+ "acpi_tables",
+ "anyhow",
+ "flate2",
+ "linux-loader",
+ "vm-device",
+ "vm-fdt",
+ "vm-memory",
+ "vmm-api",
+ "vmm-pci",
+ "vmm-vtd",
 ]
 
 [[package]]

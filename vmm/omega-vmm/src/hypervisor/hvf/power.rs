@@ -1,9 +1,9 @@
 //! PSCI, which starts and stops CPUs and the machine, and the SMC Calling
 //! Convention's calls it is found by.
 
-use crate::arch::topology::mpidr;
-use crate::hypervisor::Exit;
 use std::sync::{Condvar, Mutex};
+use vmm_machine::Exit;
+use vmm_machine::aarch64::mpidr;
 
 const SMCCC_VERSION: u32 = 0x8000_0000;
 const VERSION: u32 = 0x8400_0000;

@@ -1,12 +1,12 @@
 //! What the CPUs of a VM offer its guest: all that KVM does, but that
 //! nested virtualization is the VM's to choose.
 
-use crate::arch::topology::{Leaf, Topology};
 use anyhow::{Context, Result, ensure};
 use kvm_bindings::{
     CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2,
 };
 use kvm_ioctls::Kvm;
+use vmm_machine::x86_64::{Leaf, Topology};
 
 /// Leaf 1's ECX.
 const VMX: u32 = 1 << 5;
@@ -98,6 +98,7 @@ fn hide_virtualization(cpuid: &mut CpuId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vmm_machine::Topology as _;
 
     #[test]
     fn hides_vmx_and_svm_alone() {

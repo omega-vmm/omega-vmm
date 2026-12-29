@@ -87,7 +87,7 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 
 | Directory | Contents |
 | --- | --- |
-| [`vmm/`](vmm) | The VMM and its command-line client |
+| [`vmm/`](vmm) | The VMM, the machines of both architectures and its command-line client |
 | [`pci/`](pci) | PCI Express hierarchy, links and interrupts |
 | [`virtio/`](virtio) | Virtio devices, and a driver and conformance suite to test them |
 | [`vfio/`](vfio) | Passthrough by VFIO and vfio-user |

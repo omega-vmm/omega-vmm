@@ -5,16 +5,15 @@
 use anyhow::{Result, ensure};
 use vmm_api::config::Cpus;
 
-/// What has a last-level cache of its own, as `Topology::die` counts them.
-pub(crate) const LLC: &str = "socket";
-
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Topology {
+pub struct Topology {
     cpus: Cpus,
 }
 
-impl Topology {
-    pub(crate) fn new(cpus: Cpus) -> Result<Self> {
+impl crate::Topology for Topology {
+    const LLC: &'static str = "socket";
+
+    fn new(cpus: Cpus) -> Result<Self> {
         ensure!(
             cpus.dies.get() == 1,
             "{cpus}: an arm64 guest cannot be told of dies; use sockets=N"
@@ -22,40 +21,42 @@ impl Topology {
         Ok(Self { cpus })
     }
 
-    pub(crate) fn count(self) -> u8 {
+    fn count(self) -> u8 {
         self.cpus.count()
     }
 
-    pub(crate) const fn sockets(self) -> u8 {
+    fn die(self, n: u8) -> u8 {
+        n / (self.threads() * self.cores())
+    }
+}
+
+impl Topology {
+    pub const fn sockets(self) -> u8 {
         self.cpus.sockets.get()
     }
 
     /// In each socket.
-    pub(crate) const fn cores(self) -> u8 {
+    pub const fn cores(self) -> u8 {
         self.cpus.cores.get()
     }
 
     /// In each core.
-    pub(crate) const fn threads(self) -> u8 {
+    pub const fn threads(self) -> u8 {
         self.cpus.threads.get()
-    }
-
-    /// The socket vCPU `n` is on.
-    pub(crate) const fn die(self, n: u8) -> u8 {
-        n / (self.threads() * self.cores())
     }
 }
 
 /// vCPU `n`'s affinity in `MPIDR_EL1`: 16 CPUs in each Aff1, as many as an
 /// SGI's target list has. KVM numbers its vCPUs so whatever their topology,
 /// and it can tell a guest nothing the PPTT does not.
-pub(crate) const fn mpidr(n: u8) -> u64 {
+pub const fn mpidr(n: u8) -> u64 {
     (n & 0xf) as u64 | ((n >> 4) as u64) << 8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Topology as _;
 
     #[test]
     fn vcpus_count_through_threads_cores_and_sockets() {

@@ -1,12 +1,9 @@
-//! Where a vCPU reaches the platform's devices: the serial port, ACPI's
-//! registers and PCI configuration at I/O ports, the rest by MMIO.
+//! The serial port, ACPI's registers and PCI configuration are at I/O ports,
+//! the rest is reached by MMIO.
 
-use super::layout::{ACPI_SHUTDOWN, COM1, ECAM, MMIO32, PCI_CONFIG_IO, VTD};
-use super::power::AcpiShutdownDevice;
 use crate::device_manager::DeviceManager;
 use crate::devices::mmio;
 use crate::devices::serial::SerialDevice;
-use crate::hypervisor::Exit;
 use crate::vcpu_exits::Device;
 use anyhow::Result;
 use std::ops::Range;
@@ -17,6 +14,9 @@ use vm_device::device_manager::IoManager;
 use vm_device::resources::Resource;
 use vm_device::{DeviceMmio, DevicePio, MutDevicePio};
 use vmm_api::config::Vm;
+use vmm_machine::x86_64::AcpiShutdownDevice;
+use vmm_machine::x86_64::layout::{ACPI_SHUTDOWN, COM1, ECAM, MMIO32, PCI_CONFIG_IO, VTD};
+use vmm_machine::{Exit, Vtd};
 use vmm_pci::Access;
 
 /// The exit's reason, in metrics, when a vCPU accesses the serial port.
@@ -50,7 +50,7 @@ pub(crate) fn register_pci(
         Arc::<DeviceManager>::clone(device_manager);
     io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(mmio64)])?;
     if let Some(unit) = device_manager.remapping_unit() {
-        io.register_mmio_resources(unit, &[mmio(&VTD)])?;
+        io.register_mmio_resources(Arc::new(Vtd(unit)), &[mmio(&VTD)])?;
     }
     Ok(())
 }

@@ -1,11 +1,8 @@
-//! Where a vCPU reaches the platform's devices, all by MMIO.
+//! All are reached by MMIO.
 
-use super::clock::Clock;
-use super::layout::{CLOCK, ECAM, MMIO32, MSI_FRAME, SERIAL};
 use crate::device_manager::DeviceManager;
 use crate::devices::mmio;
 use crate::devices::serial::SerialDevice;
-use crate::hypervisor::Exit;
 use crate::vcpu_exits::Device;
 use anyhow::{Result, ensure};
 use std::ops::Range;
@@ -15,11 +12,14 @@ use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_device::device_manager::IoManager;
 use vm_device::{DeviceMmio, MutDeviceMmio};
 use vmm_api::config::{Iommu, Vm};
+use vmm_machine::Exit;
+use vmm_machine::aarch64::Clock;
+use vmm_machine::aarch64::layout::{CLOCK, ECAM, MMIO32, MSI_FRAME, SERIAL};
 
 /// The exit's reason, in metrics, when a vCPU accesses the serial port.
 pub(crate) const SERIAL_EXIT: &str = "mmio";
 
-pub(super) const NO_VTD: &str = "--iommu intel is for x86-64 guests; use --iommu virtio";
+const NO_VTD: &str = "--iommu intel is for x86-64 guests; use --iommu virtio";
 
 /// Whether an arm64 guest can be as `vm` describes it.
 pub(crate) fn check(vm: &Vm) -> Result<()> {
