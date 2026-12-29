@@ -478,6 +478,10 @@ impl Pair {
             }
             Err(e) => {
                 if e.kind() != io::ErrorKind::WouldBlock {
+                    // The frame is still there, and always will be.
+                    if !self.buffers.fit_one_call() {
+                        return Err(Broken);
+                    }
                     warn!("receiving frames: {e}");
                 }
                 return Ok(false);

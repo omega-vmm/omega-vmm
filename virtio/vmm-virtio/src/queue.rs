@@ -495,6 +495,9 @@ impl Virtqueue {
     }
 }
 
+/// The most iovecs a system call takes, on Linux and macOS.
+const IOV_MAX: usize = 1024;
+
 /// Guest memory, as the host sees it, for vectored I/O.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IoVecs(Vec<libc::iovec>);
@@ -533,6 +536,13 @@ impl IoVecs {
 
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Whether the host takes them in one system call: a driver may give more
+    /// of them, and macOS fails, where Linux does less, with 2 GiB or more.
+    pub(crate) fn fit_one_call(&self) -> bool {
+        let len = self.0.iter().map(|v| v.iov_len as u64).sum::<u64>();
+        self.0.len() <= IOV_MAX && (cfg!(target_os = "linux") || i32::try_from(len).is_ok())
     }
 
     /// Has `out` be these but for their first `skip` bytes.

@@ -24,7 +24,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_MRG_RXBUF,
     VIRTIO_NET_OK,
 };
-use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_host::driver::blk::{Blk as _, SECTOR};
 use virtio_host::driver::net::{HDR_LEN as VNET_HDR_LEN, RX_BUF, RXQ, TXQ};
 use virtio_host::suite::{blk, net};
@@ -318,6 +318,58 @@ mod console {
     }
 }
 
+/// Makes a chain of `n` buffers like `buf` available to queue `q`, in an
+/// indirect table.
+fn add_many(d: &mut Driver<Bench>, q: u16, buf: Buf, n: usize) {
+    d.add_indirect(q, &[], &vec![buf; n], 0);
+    d.kick(q);
+}
+
+const INDIRECT: u64 = REQUIRED | bit(VIRTIO_RING_F_INDIRECT_DESC);
+
+fn needs_reset(d: &mut Driver<Bench>) -> bool {
+    d.status() & VIRTIO_CONFIG_S_NEEDS_RESET != 0
+}
+
+/// A frame that no read takes would wait for ever, and the worker with it
+/// look again and again.
+fn too_many_buffers_break_the_ring(bench: fn() -> Bench, most: usize) {
+    for (n, breaks) in [(most, false), (most + 1, true), (1600, true)] {
+        let mut d = Driver::ready(bench(), INDIRECT);
+        let buf = d.buffer(2, true);
+        add_many(&mut d, RXQ, buf, n);
+        d.dev.arrive(&[0x5a; 60]);
+        assert_eq!(needs_reset(&mut d), breaks, "{n} buffers");
+        let used = u64::from(!breaks);
+        assert_eq!(totals(&d, "virtio_queue_used_total"), [used, 0]);
+    }
+}
+
+/// macOS reads less than 2 GiB at once.
+#[cfg(target_os = "macos")]
+#[test]
+fn too_long_buffers_break_the_ring() {
+    for bench in [net_bench, socket_net_device::bench] {
+        let mut d = Driver::ready(bench(), INDIRECT);
+        let all = Buf::writable(HOST, HOST_SIZE as u32);
+        add_many(&mut d, RXQ, all, 600);
+        d.dev.arrive(&[0x5a; 60]);
+        assert!(needs_reset(&mut d));
+    }
+}
+
+fn too_many_buffers_to_send_are_dropped(bench: fn() -> Bench) {
+    let mut d = Driver::ready(bench(), INDIRECT);
+    let buf = d.buffer(1, false);
+    add_many(&mut d, TXQ, buf, 1600);
+    assert_eq!(totals(&d, "virtio_net_transmit_drop_total"), [1]);
+    let (frame, _) = net::nop(&mut d);
+    d.add(TXQ, &frame);
+    d.kick(TXQ);
+    assert_eq!(totals(&d, "virtio_net_transmit_packets_total"), [1]);
+    assert!(!needs_reset(&mut d));
+}
+
 mod net_device {
     use super::*;
 
@@ -370,6 +422,16 @@ mod net_device {
         };
         assert!((0..size).all(|_| !add()));
         assert!(add());
+    }
+
+    #[test]
+    fn receive_buffers_past_what_a_read_takes_break_the_ring() {
+        too_many_buffers_break_the_ring(net_bench, 1024);
+    }
+
+    #[test]
+    fn a_frame_in_too_many_buffers_is_dropped() {
+        too_many_buffers_to_send_are_dropped(net_bench);
     }
 
     /// A driver, and the page of the receive buffer the device holds.
@@ -466,7 +528,7 @@ mod socket_net_device {
         own
     }
 
-    fn bench() -> Bench {
+    pub(super) fn bench() -> Bench {
         let dir = Dir::new();
         let far = dir.listen(1 << 20);
         let mut bench = dir.device();
@@ -493,6 +555,17 @@ mod socket_net_device {
     fn add(d: &mut Driver<Bench>, frame: &[u8]) {
         let buf = d.data(&[&[0; VNET_HDR_LEN][..], frame].concat(), 0);
         d.add(TXQ, &[buf]);
+    }
+
+    #[test]
+    fn receive_buffers_past_what_a_read_takes_break_the_ring() {
+        // It does not read into those of the header.
+        too_many_buffers_break_the_ring(bench, 1024 + VNET_HDR_LEN / 2);
+    }
+
+    #[test]
+    fn a_frame_in_too_many_buffers_is_dropped() {
+        too_many_buffers_to_send_are_dropped(bench);
     }
 
     fn wait_for(mut done: impl FnMut() -> bool) {
@@ -732,6 +805,20 @@ mod blk_device {
         assert!(d.take_used(0).is_some());
         assert_eq!(d.dev.take_msis(), [1]);
         written.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_in_too_many_buffers_fails() {
+        let mut d = Driver::ready(disk_bench(), INDIRECT);
+        let status = d.status_buf();
+        let mut bufs = vec![d.header(VIRTIO_BLK_T_IN, 0)];
+        bufs.extend(vec![d.buffer(1, true); 3 * SECTOR]);
+        bufs.push(status);
+        d.add_indirect(0, &[], &bufs, 0);
+        d.kick(0);
+        assert_eq!(d.mem(status.addr, 1), [VIRTIO_BLK_S_IOERR as u8]);
+        assert_eq!(d.take_used(0).map(|(_, len)| len), Some(1));
+        assert_eq!(d.read(0, SECTOR).0, VIRTIO_BLK_S_OK);
     }
 
     #[test]
