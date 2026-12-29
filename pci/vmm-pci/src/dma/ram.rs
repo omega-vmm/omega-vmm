@@ -1,22 +1,21 @@
-use log::debug;
-use std::fs::File;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "linux")]
+use linux as host;
+#[cfg(target_os = "macos")]
+use macos as host;
 use std::io;
 use std::ops::Range;
-use std::os::fd::FromRawFd;
 use std::sync::Arc;
-use vm_memory::{FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{FileOffset, GuestAddress, GuestMemoryMmap};
 
-/// Guest RAM at `ranges`, all in one memfd, so vfio-user devices can map
-/// it for DMA.
+/// Guest RAM at `ranges`, all in one file without a name, so vfio-user
+/// devices can map it for DMA. Each range must be of whole host pages.
 pub fn ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
-    // SAFETY: memfd_create takes a NUL-terminated name and returns a new fd
-    // or -1.
-    let fd = unsafe { libc::memfd_create(c"guest-ram".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a new descriptor that nothing else owns.
-    let file = Arc::new(unsafe { File::from_raw_fd(fd) });
+    let file = Arc::new(host::unnamed_file()?);
     let mut offset = 0;
     let mut regions = Vec::new();
     for r in ranges {
@@ -27,29 +26,17 @@ pub fn ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     }
     file.set_len(offset)?;
     let ram = GuestMemoryMmap::from_ranges_with_files(&regions).map_err(io::Error::other)?;
-    advise_huge_pages(&ram);
+    host::advise_huge_pages(&ram);
     Ok(ram)
 }
 
-/// Guest RAM at `ranges` that no other process can map, nor a `Mapper`: the
-/// kernel gives it huge pages by default, as it does not to a memfd.
+/// Guest RAM at `ranges` that no other process can map, nor a `Mapper`:
+/// Linux gives it huge pages by default, as it does not to a memfd.
 pub fn private_ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     let regions: Vec<_> = (ranges.iter())
         .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
         .collect();
     let ram = GuestMemoryMmap::from_ranges(&regions).map_err(io::Error::other)?;
-    advise_huge_pages(&ram);
+    host::advise_huge_pages(&ram);
     Ok(ram)
-}
-
-fn advise_huge_pages(ram: &GuestMemoryMmap) {
-    for r in ram.iter() {
-        // SAFETY: the advice is for a region's own mapping, and changes none
-        // of its contents.
-        let failed =
-            unsafe { libc::madvise(r.as_ptr().cast(), r.len() as usize, libc::MADV_HUGEPAGE) != 0 };
-        if failed {
-            debug!("no huge pages: {}", io::Error::last_os_error());
-        }
-    }
 }

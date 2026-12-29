@@ -1,0 +1,31 @@
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicU32, Ordering};
+use vm_memory::GuestMemoryMmap;
+
+/// A shared memory object, whose name goes as soon as it is open.
+pub(super) fn unnamed_file() -> io::Result<File> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let name = CString::new(format!("/omega-{}-{n}", std::process::id()))?;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+    let mode: libc::c_uint = 0o600;
+    // SAFETY: shm_open takes a NUL-terminated name and returns a new fd,
+    // closed on exec, or -1.
+    let fd = unsafe { libc::shm_open(name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a new descriptor that nothing else owns.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: shm_unlink takes a NUL-terminated name.
+    if unsafe { libc::shm_unlink(name.as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// macOS picks the size of the pages itself.
+pub(super) const fn advise_huge_pages(_ram: &GuestMemoryMmap) {}
