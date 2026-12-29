@@ -200,6 +200,21 @@ fn what_is_refused() {
 }
 
 #[test]
+fn the_initramfs_keeps_off_the_kernel() {
+    let dir = Dir::new("bzimage-tight");
+    let kernel = dir.file("bzImage", &bzimage());
+    // The kernel ends 0x300 into a page: the initramfs has those after it.
+    let room = 0xf_f000;
+    for (len, fits) in [(room, true), (room + 1, false), (room + 0xd00, false)] {
+        let initramfs = vec![dir.file("cpio", &vec![0xcc; len])];
+        let mem = ram(2 << 20);
+        let loaded = load(&mem, &config(kernel.clone(), initramfs, ""), RSDP);
+        assert_eq!(loaded.is_ok(), fits, "{len:#x} bytes: {loaded:?}");
+        assert_eq!(read(&mem, 0x10_0000, 0x300), bzimage()[0x400..]);
+    }
+}
+
+#[test]
 fn the_longest_command_line() {
     let dir = Dir::new("bzimage-cmdline");
     let kernel = dir.file("bzImage", &bzimage());

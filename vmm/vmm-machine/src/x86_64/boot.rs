@@ -62,9 +62,9 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
         let top = ram[0].end.min(u64::from(image.u32_at(INITRD_ADDR_MAX)) + 1);
         let at = top
             .checked_sub(data.len() as u64)
-            .filter(|a| *a >= image.end)
-            .context("initramfs does not fit in low memory")?
-            & !0xfff;
+            .map(|at| at & !0xfff)
+            .filter(|at| *at >= image.end)
+            .context("initramfs does not fit in low memory")?;
         mem.write_slice(&data, GuestAddress(at))?;
         set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
         set(RAMDISK_SIZE, &(data.len() as u32).to_le_bytes());
