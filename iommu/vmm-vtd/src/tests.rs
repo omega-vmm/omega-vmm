@@ -3,7 +3,7 @@ mod model;
 use super::*;
 use std::sync::Mutex;
 use vm_memory::Permissions;
-use vmm_pci::dma::{self, ram};
+use vmm_pci::dma;
 use vmm_pci::{Msis, recording_irq};
 
 const RAM: u64 = 0x60_0000;
@@ -39,7 +39,7 @@ impl Vm {
     }
 
     fn with(caching: bool) -> Self {
-        let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
+        let ram = guest_ram::shared(std::slice::from_ref(&(0..RAM))).unwrap();
         let (irq, msis) = recording_irq();
         let unit = RemappingUnit::new(ram.clone(), irq, caching);
         let dma = dma::memory(&ram);

@@ -1,0 +1,15 @@
+[package]
+name = "guest-ram"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+vm-memory.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log.workspace = true
+
+[lints]
+workspace = true

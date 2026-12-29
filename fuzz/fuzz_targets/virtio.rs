@@ -17,7 +17,7 @@ use virtio_spec::transport::common::{
 };
 use vm_memory::{Bytes, GuestAddress};
 use vmm_pci::config_space::PortType;
-use vmm_pci::dma::{self, ram};
+use vmm_pci::dma;
 use vmm_pci::{Access, Bdf, ConfigRequest, Irq, PciDevice};
 use vmm_seccomp::Seccomp;
 use vmm_virtio::{Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock};
@@ -125,7 +125,7 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
 }
 
 fuzz_target!(|input: Input| {
-    let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..RAM))).unwrap();
     let endpoints = Arc::new(Endpoints::new(0xfee0_0000..=0xfeef_ffff, 256));
     let functions = [dma::memory(&ram), dma::memory(&ram)];
     endpoints.sync(vec![

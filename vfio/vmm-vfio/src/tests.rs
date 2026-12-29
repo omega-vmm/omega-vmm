@@ -122,7 +122,7 @@ impl Mapper for FakeDma {
 }
 
 fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, irq: &Irq) -> VfioDevice {
-    let ram = vmm_pci::dma::ram(std::slice::from_ref(&(0..0x1_0000))).unwrap();
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
     VfioDevice::new("test".into(), pf, vfs, irq, &ram)
 }
 

@@ -11,6 +11,7 @@ vm-memory.workspace = true
 vmm-pci.workspace = true
 
 [dev-dependencies]
+guest-ram.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -323,6 +323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-ram"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "log",
+ "vm-memory",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -492,6 +501,7 @@ dependencies = [
  "env_logger",
  "event",
  "flate2",
+ "guest-ram",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
@@ -980,7 +990,7 @@ name = "vmm-pci"
 version = "0.0.0"
 dependencies = [
  "event",
- "libc",
+ "guest-ram",
  "log",
  "pci-irq",
  "pci-spec",
@@ -1023,6 +1033,7 @@ dependencies = [
 name = "vmm-vfio"
 version = "0.0.0"
 dependencies = [
+ "guest-ram",
  "log",
  "pci-irq",
  "pci-spec",
@@ -1039,6 +1050,7 @@ name = "vmm-virtio"
 version = "0.0.0"
 dependencies = [
  "event",
+ "guest-ram",
  "io-uring",
  "libc",
  "log",
@@ -1062,6 +1074,7 @@ dependencies = [
 name = "vmm-vtd"
 version = "0.0.0"
 dependencies = [
+ "guest-ram",
  "log",
  "pcie-link",
  "proptest",

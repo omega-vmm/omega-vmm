@@ -10,6 +10,7 @@ anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 event.workspace = true
+guest-ram.workspace = true
 libc.workspace = true
 log.workspace = true
 pcie-link.workspace = true

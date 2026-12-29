@@ -175,6 +175,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-ram"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "log",
+ "vm-memory",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +243,7 @@ name = "omega-vmm-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "guest-ram",
  "libfuzzer-sys",
  "pci-spec",
  "pcie-link",
@@ -459,7 +469,6 @@ name = "vmm-pci"
 version = "0.0.0"
 dependencies = [
  "event",
- "libc",
  "log",
  "pci-irq",
  "pci-spec",

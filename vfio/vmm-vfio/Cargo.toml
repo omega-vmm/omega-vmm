@@ -16,5 +16,8 @@ vm-memory.workspace = true
 vmm-pci.workspace = true
 vmm-sys-util.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+guest-ram.workspace = true
+
 [lints]
 workspace = true

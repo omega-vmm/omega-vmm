@@ -4,7 +4,6 @@ use super::*;
 use virtio_spec::iommu::MAP_F_MMIO;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_pci::dma;
-use vmm_pci::dma::ram;
 
 const EP: u32 = 0x0100;
 const EP2: u32 = 0x0200;
@@ -16,7 +15,7 @@ const MSI: RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
 /// An IOMMU with two endpoints, 01:00.0 and 02:00.0; RAM, and the first
 /// endpoint's view of it.
 fn setup() -> (Iommu, GuestMemoryMmap, dma::Memory) {
-    let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..RAM))).unwrap();
     let ep = dma::memory(&ram);
     let ep2 = dma::memory(&ram);
     let iommu = Iommu::new(Arc::new(Endpoints::new(MSI, MAPPINGS)));

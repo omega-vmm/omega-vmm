@@ -48,7 +48,7 @@ const HIGH: u64 = 0x10_0000;
 
 /// RAM at 0 and `HIGH`, `LOW` bytes each, as one function's DMA sees it.
 fn setup() -> (Memory, Recorder) {
-    let ram = ram(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
+    let ram = guest_ram::shared(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
     let rec = Recorder::default();
     let r = Requester::new(ram.clone(), Some(Box::new(rec.clone())));
     (Memory::new(&ram, r), rec)
@@ -306,7 +306,7 @@ impl Walker for Pages {
 /// I/O that a change of the tables waits for can still look up more.
 #[test]
 fn io_in_flight_may_walk_while_a_change_waits() {
-    let mem = memory(&ram(std::slice::from_ref(&(0..0x10000))).unwrap());
+    let mem = memory(&guest_ram::shared(std::slice::from_ref(&(0..0x10000))).unwrap());
     let tables = Pages(Arc::new(Mutex::new(vec![1, 2])));
     mem.iommu().follow(Box::new(tables.clone()));
     let reads = |n: u64| mem.read_obj::<u8>(GuestAddress(n * 0x1000)).is_ok();

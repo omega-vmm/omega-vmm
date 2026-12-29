@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use vm_device::device_manager::IoManager;
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config;
-use vmm_pci::{IoEvents, Irq, dma};
+use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::signal::{Killable, SIGRTMIN};
 
@@ -106,9 +106,9 @@ impl Vm {
             mmio64.start >> 30
         );
         let mem = if shared {
-            dma::ram(&ram)?
+            guest_ram::shared(&ram)?
         } else {
-            dma::private_ram(&ram)?
+            guest_ram::private(&ram)?
         };
         let machine = create(&kvm, &cpu, topology, &mem)?;
         Ok(Self {

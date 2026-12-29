@@ -1,3 +1,7 @@
+//! Guest RAM: memory of the host's, with huge pages where it has them.
+
+#![deny(missing_docs)]
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -14,7 +18,7 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemoryMmap};
 
 /// Guest RAM at `ranges`, all in one file without a name, so vfio-user
 /// devices can map it for DMA. Each range must be of whole host pages.
-pub fn ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
+pub fn shared(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     let file = Arc::new(host::unnamed_file()?);
     let mut offset = 0;
     let mut regions = Vec::new();
@@ -30,9 +34,9 @@ pub fn ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     Ok(ram)
 }
 
-/// Guest RAM at `ranges` that no other process can map, nor a `Mapper`:
-/// Linux gives it huge pages by default, as it does not to a memfd.
-pub fn private_ram(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
+/// Guest RAM at `ranges` that no other process can map, nor a device
+/// server: Linux gives it huge pages by default, as it does not to a memfd.
+pub fn private(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     let regions: Vec<_> = (ranges.iter())
         .map(|r| (GuestAddress(r.start), (r.end - r.start) as usize))
         .collect();

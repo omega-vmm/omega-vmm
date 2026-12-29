@@ -8,7 +8,6 @@ use pci_spec::aer::Error;
 use std::io;
 use vm_memory::GuestMemoryMmap;
 use vmm_pci::config_space::PortType;
-use vmm_pci::dma::ram;
 use vmm_pci::port::Port;
 use vmm_pci::root::RootComplex;
 use vmm_pci::switch::Switch;
@@ -74,7 +73,7 @@ fn console(ram: &GuestMemoryMmap, irq: &Irq) -> Box<dyn PciDevice> {
 }
 
 fuzz_target!(|ops: Vec<Op>| {
-    let ram = ram(std::slice::from_ref(&(0..0x1_0000))).unwrap();
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
     let irq = Irq::new(|_, _| {});
     let mut root = RootComplex::new(ECAM..ECAM + 0x1000_0000);
     let mut switch = Switch::new("sw0", 2, 2, &irq);

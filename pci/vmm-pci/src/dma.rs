@@ -6,10 +6,8 @@
 //! addresses.
 
 mod in_flight;
-mod ram;
 
 pub use in_flight::InFlight;
-pub use ram::{private_ram, ram};
 
 use in_flight::{AllReaders, Readers};
 use log::warn;

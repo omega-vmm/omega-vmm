@@ -102,7 +102,7 @@ fn function(ram: &GuestMemoryMmap) -> (dma::Memory, Told) {
 
 impl Checked {
     fn new() -> Self {
-        let ram = ram(std::slice::from_ref(&(0..RAM))).unwrap();
+        let ram = guest_ram::shared(std::slice::from_ref(&(0..RAM))).unwrap();
         for n in 0..8 {
             ram.write_obj(target(n), GuestAddress(target(n))).unwrap();
         }

@@ -7,7 +7,7 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestAddress};
-use vmm_pci::dma::{self, ram};
+use vmm_pci::dma;
 use vmm_pci::{Bdf, Irq};
 use vmm_vtd::RemappingUnit;
 
@@ -64,7 +64,7 @@ enum Register {
 
 fuzz_target!(|input: (bool, Vec<Op>)| {
     let (caching, ops) = input;
-    let ram = ram(std::slice::from_ref(&(0..PAGES << 12))).unwrap();
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..PAGES << 12))).unwrap();
     let unit = RemappingUnit::new(ram.clone(), Irq::new(|_, _| {}), caching);
     let functions = [dma::memory(&ram), dma::memory(&ram)];
     let at = |n: u16| Bdf::from_id(n);

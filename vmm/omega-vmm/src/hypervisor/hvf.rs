@@ -38,7 +38,7 @@ use vcpu::{Ran, Vcpu};
 use vm_device::device_manager::IoManager;
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::{self, Device};
-use vmm_pci::{IoEvents, Irq, dma};
+use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 
 /// The first macOS whose framework has a GIC.
@@ -133,7 +133,7 @@ impl Vm {
             "the VM's memory does not fit below its devices', at {} GiB",
             mmio64.start >> 30
         );
-        let mem = dma::private_ram(&ram)?;
+        let mem = guest_ram::private(&ram)?;
         let machine = Arc::new(RwLock::new(Machine(false)));
         let lines = Lines::new({
             let machine = Arc::clone(&machine);
