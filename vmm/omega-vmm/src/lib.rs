@@ -81,6 +81,7 @@ pub fn run(
         shared,
         topology.count(),
     );
+    let _devices = Devices(Arc::clone(&device_manager));
     let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
     let mut uart = None;
@@ -155,11 +156,20 @@ pub fn run(
         stopped = reboot();
     }
     drop(stdin);
-    device_manager.remove_devices();
     if let Some(path) = api_socket {
         drop(std::fs::remove_file(path));
     }
     Ok(exit_status(stopped?))
+}
+
+/// Removes every device when dropped, however the VM ends: the API may hold
+/// the `DeviceManager` for longer.
+struct Devices(Arc<DeviceManager>);
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        self.0.remove_devices();
+    }
 }
 
 fn exit_status(exit: Exit) -> u8 {
