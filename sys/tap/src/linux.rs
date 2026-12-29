@@ -1,9 +1,4 @@
-//! Tap interfaces: Ethernet frames to and from the host's network stack.
-//! Empty but on Linux.
-
-#![cfg(target_os = "linux")]
-#![deny(missing_docs)]
-
+use crate::VNET_HDR_LEN;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -19,18 +14,6 @@ const IFF_ATTACH_QUEUE: i16 = 0x0200;
 const IFF_DETACH_QUEUE: i16 = 0x0400;
 const IFF_NO_PI: i16 = 0x1000;
 const IFF_VNET_HDR: i16 = 0x4000;
-
-/// `struct virtio_net_hdr_v1`, which a virtio tap puts before each frame.
-pub const VNET_HDR_LEN: usize = 12;
-
-/// Offload for `set_offload`: partial checksums.
-pub const TUN_F_CSUM: u32 = 0x01;
-/// Offload for `set_offload`: TCP segmentation over IPv4.
-pub const TUN_F_TSO4: u32 = 0x02;
-/// Offload for `set_offload`: TCP segmentation over IPv6.
-pub const TUN_F_TSO6: u32 = 0x04;
-/// Offload for `set_offload`: TCP segmentation with ECN.
-pub const TUN_F_TSO_ECN: u32 = 0x08;
 
 #[repr(C)]
 struct IfReq {

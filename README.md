@@ -92,7 +92,8 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 | [`virtio/`](virtio) | Virtio devices, and a driver and conformance suite to test them |
 | [`vfio/`](vfio) | Passthrough by VFIO and vfio-user |
 | [`iommu/`](iommu) | Intel VT-d |
-| [`net/`](net), [`nvme/`](nvme), [`sys/`](sys) | Tap interfaces, NVMe definitions and host event primitives |
+| [`nvme/`](nvme) | NVMe definitions |
+| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces |
 | [`e2e/`](e2e), [`fuzz/`](fuzz) | End-to-end tests and fuzz targets |
 
 ## Contributing

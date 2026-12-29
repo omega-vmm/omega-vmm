@@ -8,7 +8,6 @@
 //! wire carries whole frames alone, without the virtio header.
 
 mod socket;
-#[cfg_attr(target_os = "macos", path = "net/no_tap.rs")]
 mod tap;
 
 use super::{

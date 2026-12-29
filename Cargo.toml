@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "net/*", "nvme/*", "vmm/*", "e2e/*", "sys/*"]
+members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "nvme/*", "vmm/*", "e2e/*", "sys/*"]
 
 [workspace.package]
 edition = "2024"
@@ -15,7 +15,7 @@ pci-host = { path = "pci/pci-host" }
 pci-irq = { path = "pci/pci-irq" }
 pci-spec = { path = "pci/pci-spec" }
 pcie-link = { path = "pci/pcie-link" }
-tap = { path = "net/tap" }
+tap = { path = "sys/tap" }
 vfio-function = { path = "vfio/vfio-function" }
 virtio-host = { path = "virtio/virtio-host" }
 virtio-spec = { path = "virtio/virtio-spec" }
