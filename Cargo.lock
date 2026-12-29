@@ -225,6 +225,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "e2e-bench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "e2e-harness",
+ "e2e-protocol",
+]
+
+[[package]]
 name = "e2e-guest"
 version = "0.0.0"
 dependencies = [
@@ -264,7 +274,6 @@ name = "e2e-runner"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "clap",
  "e2e-protocol",
 ]
 

@@ -31,6 +31,7 @@ const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=e2e-agent";
 /// What a guest boots. It is to run `e2e-agent`, and to power off once
 /// that exits.
 struct System {
+    vmm: PathBuf,
     kernel: PathBuf,
     initramfs: PathBuf,
     cmdline: &'static str,
@@ -40,6 +41,7 @@ impl System {
     /// The guest image.
     fn image() -> Self {
         Self {
+            vmm: vmm(),
             kernel: build().join("vmlinuz"),
             initramfs: build().join("guest.cpio"),
             cmdline: CMDLINE,
@@ -47,7 +49,8 @@ impl System {
     }
 }
 
-/// A guest that is up. Dropped, it is killed, and its timeline printed.
+/// A guest that is up. Dropped before it is powered off, it is killed, and
+/// its timeline printed.
 #[derive(Debug)]
 pub struct Vm {
     vmm: RefCell<Child>,
@@ -56,6 +59,8 @@ pub struct Vm {
     listener: UnixListener,
     /// Whether the guest failed to answer, which it then never will.
     lost: Cell<bool>,
+    /// Whether it powered off as it should.
+    done: Cell<bool>,
     /// How long the guest may take to answer.
     patience: Duration,
     timeline: Timeline,
@@ -73,6 +78,15 @@ impl Vm {
         Self::start(TempDir::new()?, &System::image(), &args)
     }
 
+    /// `boot`, with another omega-vmm than this checkout's `vmm`.
+    pub fn boot_on(vmm: &Path, args: &str) -> Result<Self> {
+        let system = System {
+            vmm: vmm.to_owned(),
+            ..System::image()
+        };
+        Self::start(TempDir::new()?, &system, &format!("--no-reboot {args}"))
+    }
+
     /// `boot`, of a guest that may `reboot`.
     pub fn boot_to_reboot(args: &str) -> Result<Self> {
         Self::start(TempDir::new()?, &System::image(), args)
@@ -84,6 +98,7 @@ impl Vm {
         let image = build().join("cloudimg");
         let disks = ubuntu::disks(&image, &build(), &dir.0)?;
         let system = System {
+            vmm: vmm(),
             kernel: image.join("vmlinuz"),
             initramfs: image.join("initrd"),
             cmdline: ubuntu::CMDLINE,
@@ -98,7 +113,7 @@ impl Vm {
         let listener = UnixListener::bind(dir.0.join(format!("vsock_{PORT}")))?;
         listener.set_nonblocking(true)?;
 
-        let mut command = Command::new(program("omega-vmm"));
+        let mut command = Command::new(&system.vmm);
         (command.arg("--kernel").arg(&system.kernel))
             .arg("--initramfs")
             .arg(&system.initramfs)
@@ -129,6 +144,7 @@ impl Vm {
                     agent: agent.into(),
                     listener,
                     lost: Cell::new(false),
+                    done: Cell::new(false),
                     patience: PATIENCE,
                     timeline,
                     readers,
@@ -136,7 +152,8 @@ impl Vm {
                 })
             }
             Err(e) => {
-                finish(&mut vmm, readers, &timeline);
+                finish(&mut vmm, readers);
+                println!("{timeline}");
                 Err(anyhow!("{e:#}\n{}", timeline.vmm_log()))
             }
         }
@@ -288,6 +305,7 @@ impl Vm {
         self.agent.borrow().get_ref().shutdown(Shutdown::Both)?;
         let status = self.exited(PATIENCE)?.context("the guest is still on")?;
         ensure!(status.success(), "omega-vmm: {status}");
+        self.done.set(true);
         Ok(())
     }
 
@@ -357,18 +375,20 @@ impl Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         let readers = std::mem::take(&mut self.readers);
-        finish(self.vmm.get_mut(), readers, &self.timeline);
+        finish(self.vmm.get_mut(), readers);
+        if !self.done.get() {
+            println!("{}", self.timeline);
+        }
     }
 }
 
-/// Stops `vmm`, if it runs, and prints all it came to.
-fn finish(vmm: &mut Child, readers: Vec<JoinHandle<()>>, timeline: &Timeline) {
+/// Stops `vmm`, if it runs, and reads the last of what it wrote.
+fn finish(vmm: &mut Child, readers: Vec<JoinHandle<()>>) {
     drop(vmm.kill());
     drop(vmm.wait());
     for reader in readers {
         drop(reader.join());
     }
-    println!("{timeline}");
 }
 
 /// The connection of the guest that `vmm` boots.
@@ -408,6 +428,11 @@ fn top() -> &'static Path {
 /// or this checkout's build/.
 pub fn build() -> PathBuf {
     env::var_os("E2E_BUILD").map_or_else(|| top().join("build"), PathBuf::from)
+}
+
+/// The omega-vmm of this checkout.
+pub fn vmm() -> PathBuf {
+    program("omega-vmm")
 }
 
 /// A program `cargo xtask vmm` builds, in `E2E_BIN`, or where cargo leaves it.

@@ -18,4 +18,4 @@ mod vm;
 
 pub use peer::Peer;
 pub use temp::TempFile;
-pub use vm::{Vm, build};
+pub use vm::{Vm, build, vmm};

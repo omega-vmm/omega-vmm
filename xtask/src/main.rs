@@ -31,22 +31,28 @@ enum Task {
         #[arg(long, default_value_t = 60)]
         seconds: u32,
     },
-    /// Build omega-vmm, omega-remote and the e2e runner, and on macOS sign
-    /// omega-vmm.
+    /// Build omega-vmm and omega-remote, and on macOS sign omega-vmm.
     Vmm,
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
-    /// Boot guests to test the VMM: `e2e TEST`, or without TEST vm.
+    /// Boot guests to test the VMM, with the tests of e2e/harness.
     E2e {
-        /// The tests of e2e/harness are vm, but for those of nested and
-        /// ubuntu, which need more; what follows chooses among them. bench
-        /// is no test: `e2e bench --help`.
+        /// Runs the tests with this in their names. Two sets need more, and
+        /// run only by name: nested, guests of guests, and ubuntu, Ubuntu's
+        /// cloud image. What follows is as after `cargo test --`.
         #[arg(
-            value_name = "TEST",
+            value_name = "FILTER",
             trailing_var_arg = true,
             allow_hyphen_values = true
         )]
-        test: Vec<OsString>,
+        args: Vec<OsString>,
+    },
+    /// Measure the VMM's virtio devices, beside another build's: see
+    /// `bench --help`.
+    #[command(disable_help_flag = true)]
+    Bench {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
     /// Boot Ubuntu's cloud image from virtio-blk and give its console
     /// (examples/ubuntu.sh).
@@ -64,7 +70,8 @@ fn main() -> Result<()> {
         Task::Fuzz { seconds } => fuzz(seconds),
         Task::Vmm => vmm(),
         Task::Guest => guest(),
-        Task::E2e { test } => e2e(&test),
+        Task::E2e { args } => e2e(&args),
+        Task::Bench { args } => bench(&args),
         Task::Ubuntu => {
             vmm()?;
             script("tools/fetch.sh", ["ubuntu"])?;
@@ -111,16 +118,7 @@ fn fuzz(seconds: u32) -> Result<()> {
 }
 
 fn vmm() -> Result<()> {
-    cargo([
-        "build",
-        "--release",
-        "-p",
-        "omega-vmm",
-        "-p",
-        "vmm-api",
-        "-p",
-        "e2e-runner",
-    ])?;
+    cargo(["build", "--release", "-p", "omega-vmm", "-p", "vmm-api"])?;
     if MACOS {
         // Only a program with the entitlement may use Hypervisor.framework.
         run(at_top("codesign").args([
@@ -140,49 +138,38 @@ fn guest() -> Result<()> {
     script("tools/mkinitramfs.sh", ["build/guest.cpio"])
 }
 
-/// Runs `test`, a test and its arguments, or without one `vm`.
-fn e2e(test: &[OsString]) -> Result<()> {
+fn e2e(args: &[OsString]) -> Result<()> {
     vmm()?;
-    let (name, args) = match test.split_first() {
-        Some((name, args)) if name != "vm" => (name, args),
-        vm => {
-            guest()?;
-            return vm_tests(vm.map_or(&[], |(_, args)| args));
-        }
-    };
     guest()?;
-    if name == "nested" || name == "ubuntu" {
-        // Those tests are ignored unless asked for.
-        let filter = if name == "nested" {
+    let mut test = at_top("cargo");
+    test.args(["test", "-p", "e2e-harness", "--test", "vm", "--"]);
+    let args = match args.split_first() {
+        Some((name, args)) if name == "nested" => {
             script("tools/mknested.sh", ["build/nested.cpio"])?;
-            "nested::"
-        } else {
+            test.args(["nested::", "--include-ignored"]);
+            args
+        }
+        Some((name, args)) if name == "ubuntu" => {
             script("tools/fetch.sh", ["ubuntu"])?;
-            "ubuntu::"
-        };
-        let chosen = [filter, "--include-ignored"].map(OsString::from);
-        return vm_tests(&[&chosen, args].concat());
-    }
-    let mut command = runner();
-    command.arg(name).args(args);
-    if name == "bench" && !MACOS {
+            test.args(["ubuntu::", "--include-ignored"]);
+            args
+        }
+        _ => args,
+    };
+    run(test.args(args))
+}
+
+fn bench(args: &[OsString]) -> Result<()> {
+    vmm()?;
+    guest()?;
+    cargo(["build", "--release", "-p", "e2e-bench"])?;
+    // In the caller's directory, to which the paths it is given are relative.
+    let mut bench = Command::new(Path::new(TOP).join("target/release/e2e-bench"));
+    if !MACOS {
         // Its disk is to be in memory.
-        command.env("TMPDIR", "/dev/shm");
+        bench.env("TMPDIR", "/dev/shm");
     }
-    run(&mut command)
-}
-
-/// Runs the tests of e2e/harness that `args`, those of a test program, choose.
-fn vm_tests(args: &[OsString]) -> Result<()> {
-    run(at_top("cargo")
-        .args(["test", "-p", "e2e-harness", "--test", "vm", "--"])
-        .args(args))
-}
-
-/// The e2e runner, in the caller's directory, to which the paths it is given
-/// are relative.
-fn runner() -> Command {
-    Command::new(Path::new(TOP).join("target/release/e2e"))
+    run(bench.args(args))
 }
 
 fn cargo<const N: usize>(args: [&str; N]) -> Result<()> {

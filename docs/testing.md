@@ -9,12 +9,12 @@ task.
 | --- | --- |
 | `cargo test` | Unit and conformance tests, without a VM |
 | `cargo xtask e2e` | Boots guests to test topology, devices, metrics and reboots |
-| `cargo xtask e2e vm hotplug` | Runs those of these tests with `hotplug` in their names |
+| `cargo xtask e2e hotplug` | Runs those of these tests with `hotplug` in their names |
 | `cargo xtask e2e nested` | Runs guests inside a guest. On a Mac, this also tests arm64 KVM |
 | `cargo xtask e2e ubuntu` | Boots an Ubuntu cloud image |
 | `cargo xtask fuzz` | Fuzzes what a guest or linked device controls, with cargo-fuzz |
 | `cargo kani -p pcie-link -p vmm-pci` | Checks proofs of the bit-level PCI Express code, with Kani |
-| `cargo xtask e2e bench --base omega-vmm` | Compares device performance with another build |
+| `cargo xtask bench --base omega-vmm` | Compares device performance with another build |
 
 ## Tests that boot guests
 
@@ -31,7 +31,7 @@ vm.power_off()
 
 Use `vm.eventually` for what the guest does in its own time, never a sleep.
 
-`cargo test` leaves them out. `cargo xtask e2e vm` builds what they need and
+`cargo test` leaves them out. `cargo xtask e2e` builds what they need and
 runs them; what follows it chooses among them, as after `cargo test --`.
 
 A test that fails prints the last of what the host, the guest, its console and
