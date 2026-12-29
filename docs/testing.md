@@ -9,8 +9,7 @@ task.
 | --- | --- |
 | `cargo test` | Unit and conformance tests, without a VM |
 | `cargo xtask e2e` | Boots guests to test topology, devices, metrics and reboots |
-| `cargo xtask e2e virtio` | Runs one of those tests |
-| `cargo xtask e2e vm hotplug` | Runs those of the newer tests, described below, with `hotplug` in their names |
+| `cargo xtask e2e vm hotplug` | Runs those of these tests with `hotplug` in their names |
 | `cargo xtask e2e nested` | Runs guests inside a guest. On a Mac, this also tests arm64 KVM |
 | `cargo xtask e2e ubuntu` | Boots an Ubuntu cloud image |
 | `cargo xtask fuzz` | Fuzzes what a guest or linked device controls, with cargo-fuzz |
@@ -19,7 +18,7 @@ task.
 
 ## Tests that boot guests
 
-New ones are `#[test]`s in [`e2e/harness/tests/vm/`](../e2e/harness/tests/vm).
+They are `#[test]`s in [`e2e/harness/tests/vm/`](../e2e/harness/tests/vm).
 Each boots a VM of its own and does everything from the host:
 
 ```rust

@@ -1,11 +1,7 @@
-//! virtio-vsock: the host echoes what the guest sends to its port
-//! `ECHO`; then, at step `vsock`, the guest echoes what the host sends to
-//! the guest's port `LISTEN`.
+//! virtio-vsock: one side echoes what the other sends.
 
-use crate::check::{ok, step};
+use crate::check::ok;
 use anyhow::{Context, Result, ensure};
-use e2e_protocol::step::VSOCK;
-use e2e_protocol::vsock::{ECHO, LEN, LISTEN};
 use pci_host::pattern;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -14,8 +10,12 @@ use std::thread;
 
 pub(crate) const HOST_CID: u32 = 2;
 
-pub fn run() -> Result<()> {
-    let stream = connect(HOST_CID, ECHO).context("connecting to the host")?;
+/// How much `send` does.
+const LEN: usize = 1 << 20;
+
+/// Sends to the host's `port`, which must echo it.
+pub fn send(port: u32) -> Result<()> {
+    let stream = connect(HOST_CID, port).context("connecting to the host")?;
     let mut writer = stream.try_clone()?;
     let data = pattern(7, LEN);
     let sent = data.clone();
@@ -34,9 +34,12 @@ pub fn run() -> Result<()> {
         back.len()
     );
     ok(format_args!("{LEN} bytes echoed by the host"));
+    Ok(())
+}
 
-    let listener = listen(LISTEN)?;
-    step(VSOCK);
+/// Echoes what the first to connect to `port` sends.
+pub fn echo(port: u32) -> Result<()> {
+    let listener = listen(port)?;
     let stream = accept(&listener).context("accepting the host")?;
     let n = io::copy(&mut &stream, &mut &stream).context("echoing")?;
     shutdown_write(&stream)?;

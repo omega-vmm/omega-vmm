@@ -39,8 +39,8 @@ if [[ $ARCH == x86_64 ]]; then
     install_modules "$root/lib/modules" 90 kvm_amd kvm_intel
 else
     # KVM is built into an arm64 kernel.
-    bin=$(build_guest omega-vmm vmm-api e2e-runner)
-    cp "$bin"/{omega-remote,e2e} "$top/e2e/guest/nested-suite" "$root/bin/"
+    bin=$(build_guest omega-vmm vmm-api)
+    cp "$bin/omega-remote" "$top/e2e/guest/nested-suite" "$root/bin/"
     tests "$root/nested/tests" --workspace
     tests "$root/nested/vm" -p e2e-harness --test vm
 fi

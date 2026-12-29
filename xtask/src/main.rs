@@ -36,8 +36,7 @@ enum Task {
     Vmm,
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
-    /// Boot guests to test the VMM: `e2e TEST`, or without TEST virtio
-    /// and vm.
+    /// Boot guests to test the VMM: `e2e TEST`, or without TEST vm.
     E2e {
         /// Another TEST is nested, ubuntu or bench; what follows is its own,
         /// as `e2e help` of target/release has it. The tests of
@@ -141,20 +140,18 @@ fn guest() -> Result<()> {
     script("tools/mkinitramfs.sh", ["build/guest.cpio"])
 }
 
-/// Runs `test`, a test and its arguments, or without one `virtio` and `vm`.
+/// Runs `test`, a test and its arguments, or without one `vm`.
 fn e2e(test: &[OsString]) -> Result<()> {
     vmm()?;
-    let Some(name) = test.first() else {
-        guest()?;
-        run(runner().arg("virtio"))?;
-        return vm_tests(&[]);
+    let (name, args) = match test.split_first() {
+        Some((name, args)) if name != "vm" => (name, args),
+        vm => {
+            guest()?;
+            return vm_tests(vm.map_or(&[], |(_, args)| args));
+        }
     };
-    if name == "vm" {
-        guest()?;
-        return vm_tests(&test[1..]);
-    }
     let mut command = runner();
-    command.args(test);
+    command.arg(name).args(args);
     if name == "ubuntu" {
         script("tools/fetch.sh", ["ubuntu"])?;
     } else {

@@ -8,8 +8,5 @@ for t in /nested/tests/*; do
     echo "e2e: ok   unit tests of ${t##*/}"
 done
 e2e-guest tap omega-mq0
-# Behind a prefix, for the lines to be the guest's own only here.
-e2e --build /nested virtio 2>&1 | sed 's/^/nested: /'
-echo "e2e: ok   virtio, in a nested guest"
 E2E_BUILD=/nested E2E_BIN=/bin /nested/vm/vm-bin --test-threads=2 2>&1 | sed 's/^/nested: /'
 echo "e2e: ok   e2e/harness, in a nested guest"

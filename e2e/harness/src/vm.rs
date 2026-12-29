@@ -150,6 +150,11 @@ impl Vm {
         self.dir.0.join("vsock")
     }
 
+    /// omega-vmm's process ID.
+    pub fn pid(&self) -> u32 {
+        self.vmm.borrow().id()
+    }
+
     /// The text of the guest's file `path`, without surrounding blanks.
     pub fn read(&self, path: &str) -> Result<String> {
         let text = self.ask(&Request::Read(path.into()))?;
@@ -236,7 +241,7 @@ impl Vm {
     /// Sends omega-vmm SIGTERM; the status it exits with.
     pub fn terminate(&self) -> Result<ExitStatus> {
         self.timeline.add(Source::Host, "SIGTERM".to_owned());
-        let pid = self.vmm.borrow().id().to_string();
+        let pid = self.pid().to_string();
         let kill = Command::new("kill").arg(pid).status()?;
         ensure!(kill.success(), "kill: {kill}");
         self.exited(PATIENCE)?.context("omega-vmm still runs")
