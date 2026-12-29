@@ -1,36 +1,33 @@
 use super::*;
-use pcie_link::{Addr, Stream, Upstream};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use crate::ErrorMessage;
+use std::io;
 
-struct Nothing;
+/// A device that never says anything. Of a size, so that no two are one.
+#[derive(Debug)]
+struct Silent(#[expect(dead_code, reason = "for its size")] u8);
 
-impl Upstream for Nothing {
-    fn read(&mut self, _: Bdf, _: u64, _: &mut [u8]) -> bool {
+impl Peer for Silent {
+    fn config_request(&self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
         false
     }
-    fn write(&mut self, _: Bdf, _: u64, _: &[u8]) {}
-    fn is_msi(&self, _: u64) -> bool {
+    fn memory_request(&self, _: u64, _: Access<'_>) {}
+    fn forward(&self, _: Vec<u32>) -> io::Result<()> {
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
         false
     }
-    fn msi(&mut self, _: u64, _: u32) {}
+    fn close(&self) {}
+    fn begin_reset(&self) {}
+    fn send_reset(&self) {}
+    fn await_reset(&self) {}
+    fn settle(&self) {}
+    fn requesters(&self, _: Bdf, _: &mut Vec<(Bdf, Arc<Requester>)>) {}
+    fn take_errors(&self, _: &mut Vec<ErrorMessage>) {}
 }
 
-/// A link to a device that never says anything, for as long as the test
-/// runs.
-fn link() -> Arc<DownstreamPort> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    static DEVICES: Mutex<Vec<Stream>> = Mutex::new(Vec::new());
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let sock = std::env::temp_dir().join(format!("pci-fabric-{}-{n}.sock", std::process::id()));
-    let addr = Addr::Unix(sock.clone());
-    let listener = addr.listen().unwrap();
-    let device = std::thread::spawn(move || listener.accept().unwrap());
-    let port = DownstreamPort::connect(&addr, Duration::ZERO, Nothing).unwrap();
-    DEVICES.lock().unwrap().push(device.join().unwrap());
-    drop(std::fs::remove_file(&sock));
-    Arc::new(port)
+fn link() -> Arc<dyn Peer> {
+    Arc::new(Silent(0))
 }
 
 fn bridge(window: RangeInclusive<u64>, buses: RangeInclusive<u8>) -> Bridge {
@@ -38,6 +35,7 @@ fn bridge(window: RangeInclusive<u64>, buses: RangeInclusive<u8>) -> Bridge {
         windows: vec![window],
         buses: Some(buses),
         bus_master: true,
+        ari: false,
     }
 }
 
@@ -49,6 +47,8 @@ fn port(id: &str, window: RangeInclusive<u64>, bus: u8, acs: u32, below: Node) -
         acs,
         iommu: true,
         below: Some(Box::new(below)),
+        unlinked: None,
+        errors: Arc::default(),
     }
 }
 
@@ -59,7 +59,7 @@ const B_BAR: u64 = 0xc010_0000;
 const RAM: u64 = 0x1000;
 
 /// Devices A and B below one switch, each port with `acs` on.
-fn switched(acs: u32) -> (Routing, Arc<DownstreamPort>, Arc<DownstreamPort>) {
+fn switched(acs: u32) -> (Routing, Arc<dyn Peer>, Arc<dyn Peer>) {
     let (a, b) = (link(), link());
     let ports = vec![
         port(
@@ -87,11 +87,13 @@ fn switched(acs: u32) -> (Routing, Arc<DownstreamPort>, Arc<DownstreamPort>) {
         acs: 0,
         iommu: true,
         below: Some(Box::new(switch)),
+        unlinked: None,
+        errors: Arc::default(),
     };
     (Routing::new(vec![root_port]), a, b)
 }
 
-fn is_peer(d: &Destination, link: &Arc<DownstreamPort>) -> bool {
+fn is_peer(d: &Destination, link: &Arc<dyn Peer>) -> bool {
     matches!(d, Destination::Peer(l) if Arc::ptr_eq(l, link))
 }
 
@@ -152,7 +154,7 @@ fn a_request_for_its_own_port_needs_upstream_forwarding() {
 #[test]
 fn what_no_port_below_the_switch_claims_is_unsupported() {
     let (mut r, a, _) = switched(0);
-    let Node::Port { below, .. } = &mut r.root_ports[0] else {
+    let Node::Port { below, .. } = &mut r.roots[0].devices[0] else {
         panic!("a root port above a switch")
     };
     let Some(Node::Switch { upstream, .. }) = below.as_deref_mut() else {
@@ -165,7 +167,7 @@ fn what_no_port_below_the_switch_claims_is_unsupported() {
 #[test]
 fn bus_master_enable_gates_requests_from_below() {
     let (mut r, a, _) = switched(0);
-    let Node::Port { bridge, .. } = &mut r.root_ports[0] else {
+    let Node::Port { bridge, .. } = &mut r.roots[0].devices[0] else {
         panic!("a root port above a switch")
     };
     bridge.bus_master = false;

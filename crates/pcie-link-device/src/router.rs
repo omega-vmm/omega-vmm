@@ -1,16 +1,18 @@
+use crate::LinkDevice;
 use crate::function::Functions;
 use log::warn;
-use pci::dma::{self, Requester};
+use pci::dma::{self, InFlight, Readers, Requester};
 use pci::{Bdf, MsiSender};
 use pci_fabric::ErrorMessage;
-use pci_fabric::routing::{AcsViolation, Destination, Routing};
+use pci_fabric::Peer;
+use pci_fabric::routing::{AcsViolation, Current, Destination, Routing};
 use pci_spec::aer::Severity;
 use pci_spec::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest};
-use pcie_link::{DownstreamPort, Route, Upstream};
+use pcie_link::{Route, Upstream};
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, Permissions};
 
 /// The most Error Messages that wait for the hierarchy to route them: a
@@ -19,14 +21,19 @@ const ERRORS_MAX: usize = 64;
 
 /// What the device's requests reach.
 pub(crate) struct Router {
-    pub(crate) link: Arc<OnceLock<Weak<DownstreamPort>>>,
-    pub(crate) routing: Arc<RwLock<Routing>>,
+    pub(crate) device: Arc<OnceLock<Weak<LinkDevice>>>,
+    pub(crate) routing: Arc<Current>,
     pub(crate) functions: Arc<Functions>,
     pub(crate) ram: GuestMemoryMmap,
     pub(crate) msi_sender: MsiSender,
     pub(crate) msi: RangeInclusive<u64>,
     pub(crate) errors: Arc<Mutex<Vec<ErrorMessage>>>,
     pub(crate) events: Box<dyn Fn(Event) + Send>,
+    /// Requests that reach memory by a routing they have read: `settle`
+    /// waits for them.
+    pub(crate) serving: Arc<Readers>,
+    /// The one `route` last let through.
+    pub(crate) in_flight: Option<InFlight>,
 }
 
 /// What a link reports to the VMM, from a thread that cannot lock the
@@ -46,6 +53,10 @@ pub enum Event {
 }
 
 impl Router {
+    fn device(&self) -> Option<Arc<LinkDevice>> {
+        self.device.get()?.upgrade()
+    }
+
     fn memory(&self, requester: Bdf) -> Option<dma::Memory> {
         let mem = self
             .functions
@@ -71,7 +82,12 @@ impl Router {
 
     /// The peer the Root Complex sends `req` down to, at the address the
     /// IOMMU translates it to.
-    fn root_complex(&self, routing: &Routing, req: &DeviceRequest, iommu: bool) -> Option<Route> {
+    fn root_complex(
+        &self,
+        routing: &Routing,
+        req: &DeviceRequest,
+        iommu: bool,
+    ) -> Option<(Arc<dyn Peer>, DeviceRequest)> {
         let (requester, addr, translated) = req.memory()?;
         if !translated && self.msi.contains(&addr) {
             return None;
@@ -95,11 +111,11 @@ impl Router {
         if translated && self.ats(requester).is_none() {
             return None;
         }
-        Some(forward(&peer, &req.untranslated(at)))
+        Some((peer, req.untranslated(at)))
     }
 }
 
-fn forward(peer: &DownstreamPort, req: &DeviceRequest) -> Route {
+fn forward(peer: &dyn Peer, req: &DeviceRequest) -> Route {
     log::debug!("{req} -> peer");
     match peer.forward(req.encode()) {
         Ok(()) => Route::Forwarded,
@@ -115,29 +131,47 @@ impl Upstream for Router {
         let Some((requester, addr, translated)) = req.memory() else {
             return Route::RootComplex;
         };
-        let Some(link) = self.link.get().and_then(Weak::upgrade) else {
+        let Some(device) = self.device() else {
             return Route::RootComplex;
         };
-        let routing = self.routing.read().unwrap();
-        match routing.upstream(&link, requester, addr, translated) {
-            Destination::Peer(peer) => forward(&peer, req),
-            Destination::UnsupportedRequest => Route::Rejected(CplStatus::UnsupportedRequest),
+        let in_flight = self.serving.begin();
+        if device.link.in_reset() {
+            return Route::Rejected(CplStatus::UnsupportedRequest);
+        }
+        let link: Arc<dyn Peer> = device;
+        let routing = self.routing.get();
+        let (peer, req) = match routing.upstream(&link, requester, addr, translated) {
+            Destination::Peer(peer) => (peer, req.clone()),
+            Destination::UnsupportedRequest => {
+                return Route::Rejected(CplStatus::UnsupportedRequest);
+            }
             Destination::AcsViolation { port } => {
                 (self.events)(Event::AcsViolation(AcsViolation {
                     port,
                     header: tlp::header(&req.encode()),
                     completed: matches!(req, DeviceRequest::Read { .. }),
                 }));
-                Route::Rejected(CplStatus::CompleterAbort)
+                return Route::Rejected(CplStatus::CompleterAbort);
             }
             Destination::RootComplex { iommu } => {
-                (self.root_complex(&routing, req, iommu)).unwrap_or(Route::RootComplex)
+                let Some(forwarded) = self.root_complex(&routing, req, iommu) else {
+                    self.in_flight = Some(in_flight);
+                    return Route::RootComplex;
+                };
+                forwarded
             }
-        }
+        };
+        // What waits for this device's requests is not to wait for the peer.
+        drop(in_flight);
+        forward(&*peer, &req)
+    }
+
+    fn served(&mut self) {
+        self.in_flight = None;
     }
 
     fn route_completion(&mut self, cpl: Completion) {
-        let link = self.routing.read().unwrap().requester(cpl.requester);
+        let link = self.routing.get().requester(cpl.requester);
         let sent = link.map_or_else(
             || Err(io::ErrorKind::NotFound.into()),
             |link| link.forward(cpl.encode()),
@@ -195,6 +229,9 @@ impl Upstream for Router {
     }
 
     fn error(&mut self, source: Bdf, severity: Severity) {
+        if self.device().is_some_and(|d| d.link.in_reset()) {
+            return;
+        }
         let mut errors = self.errors.lock().unwrap();
         if errors.len() < ERRORS_MAX {
             errors.push(ErrorMessage { severity, source });
@@ -204,9 +241,12 @@ impl Upstream for Router {
     }
 
     fn poisoned(&mut self, tlp: &[u32]) {
-        let link = self.link.get().and_then(Weak::upgrade);
-        let routing = self.routing.read().unwrap();
-        if let Some(port) = link.and_then(|link| routing.port(&link).map(str::to_owned)) {
+        let routing = self.routing.get();
+        let Some(device) = self.device() else {
+            return;
+        };
+        let link: Arc<dyn Peer> = device;
+        if let Some(port) = routing.port(&link).map(str::to_owned) {
             let header = tlp::header(tlp);
             (self.events)(Event::Poisoned { port, header });
         }

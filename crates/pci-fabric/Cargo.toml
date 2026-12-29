@@ -9,8 +9,6 @@ log.workspace = true
 metrics.workspace = true
 pci.workspace = true
 pci-spec.workspace = true
-pcie-link.workspace = true
-vm-memory.workspace = true
 
 [lints]
 workspace = true

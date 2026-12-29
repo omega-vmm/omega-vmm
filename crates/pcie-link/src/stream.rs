@@ -4,6 +4,7 @@ use crate::macos;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 /// A listening socket of an `Addr`.
 #[derive(Debug)]
@@ -56,6 +57,14 @@ impl Stream {
             Self::Unix(s) => Self::Unix(s.try_clone()?),
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
         })
+    }
+
+    /// Has a write fail that finds no room for this long.
+    pub(crate) fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(Some(timeout)),
+            Self::Tcp(s) => s.set_write_timeout(Some(timeout)),
+        }
     }
 
     /// Ends a read of the stream, in any thread, as the far end closing it

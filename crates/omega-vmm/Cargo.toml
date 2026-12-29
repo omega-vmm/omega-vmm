@@ -33,6 +33,8 @@ vfio-device.workspace = true
 
 [dev-dependencies]
 omega-remote.workspace = true
+pci-spec.workspace = true
+pcie-link.workspace = true
 
 [lints]
 workspace = true

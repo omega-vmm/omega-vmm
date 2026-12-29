@@ -1,4 +1,6 @@
 use super::*;
+use crate::tlp::{self, Request};
+use pci_spec::Bdf;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,4 +76,105 @@ fn parses_addresses() {
     for bad in ["/tmp/a.sock", "unix:", "tcp:5000", "udp:h:1"] {
         assert!(bad.parse::<Addr>().is_err(), "{bad}");
     }
+}
+
+/// Memory that is not there.
+struct Nothing(mpsc::Sender<&'static str>);
+
+impl Upstream for Nothing {
+    fn read(&mut self, _: Bdf, _: u64, _: &mut [u8]) -> bool {
+        false
+    }
+    fn write(&mut self, _: Bdf, _: u64, _: &[u8]) {}
+    fn is_msi(&self, _: u64) -> bool {
+        false
+    }
+    fn msi(&mut self, _: u64, _: u32) {}
+    fn link_down(&mut self) {
+        self.0.send("down").unwrap();
+    }
+}
+
+/// A port, the device's end of its link, and what tells of the link going
+/// down.
+fn connected(
+    name: &str,
+    timeout: Duration,
+) -> (DownstreamPort, Stream, mpsc::Receiver<&'static str>) {
+    let sock = std::env::temp_dir().join(format!("pcie-link-{name}-{}.sock", std::process::id()));
+    let addr = Addr::Unix(sock.clone());
+    let listener = addr.listen().unwrap();
+    let device = std::thread::spawn(move || listener.accept().unwrap());
+    let (tx, down) = mpsc::channel();
+    let port = DownstreamPort::connect_with(&addr, Duration::ZERO, Nothing(tx), timeout).unwrap();
+    std::fs::remove_file(sock).unwrap();
+    (port, device.join().unwrap(), down)
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[test]
+fn a_device_that_reads_nothing_loses_its_link() {
+    let (port, _device, down) = connected("unread", Duration::from_millis(100));
+    let write = Request::write(0x1000, &[0; 64]);
+    while port.post(&write).is_ok() {}
+    assert_eq!(down.recv_timeout(WAIT), Ok("down"));
+    assert!(port.is_closed());
+}
+
+#[test]
+fn closing_a_link_ends_a_send_and_a_request() {
+    let (port, _device, down) = connected("close", Duration::from_mins(1));
+    let (tx, ended) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(port.request(&Request::read(0x1000, 4)).is_err());
+            while port.post(&Request::write(0x1000, &[0; 64])).is_ok() {}
+            tx.send(()).unwrap();
+        });
+        let sender = tx.clone();
+        s.spawn(|| {
+            let tx = sender;
+            while port.post(&Request::write(0x1000, &[0; 64])).is_ok() {}
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ended.try_recv().is_err(), "both wait");
+        port.close();
+        for _ in 0..2 {
+            ended.recv_timeout(WAIT).unwrap();
+        }
+    });
+    drop(port);
+    assert!(down.try_recv().is_err(), "the port took it down");
+}
+
+#[test]
+fn a_reset_ends_requests_and_holds_later_ones() {
+    let (port, mut device, _down) = connected("reset", WAIT);
+    let read = Request::read(0x1000, 4);
+    let next = |device: &mut Stream| Message::read(device).unwrap().unwrap();
+    std::thread::scope(|s| {
+        let before = s.spawn(|| port.request(&read));
+        assert!(matches!(next(&mut device), Message::Tlp(_)));
+        port.begin_reset();
+        assert!(before.join().unwrap().is_err(), "ended by the reset");
+        let after = s.spawn(|| port.request(&read));
+        std::thread::sleep(Duration::from_millis(100));
+        port.send_reset().unwrap();
+        assert_eq!(next(&mut device), Message::Reset, "before any request");
+        assert!(port.in_reset());
+        assert!(port.forward(vec![0; 3]).is_err());
+        Message::Reset.write(&mut device).unwrap();
+        port.await_reset().unwrap();
+        let Message::Tlp(tlp) = next(&mut device) else {
+            panic!("a second reset");
+        };
+        let (_, requester, tag) = Request::decode(&tlp).unwrap();
+        for cpl in tlp::read_completions(Bdf::new(1, 0, 0), requester, tag, 0x1000, &[7; 4]) {
+            Message::Tlp(cpl).write(&mut device).unwrap();
+        }
+        let cpl = after.join().unwrap().unwrap();
+        assert_eq!(cpl.data, [0x0707_0707]);
+    });
 }

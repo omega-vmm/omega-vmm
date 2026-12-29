@@ -294,8 +294,6 @@ dependencies = [
  "metrics",
  "pci",
  "pci-spec",
- "pcie-link",
- "vm-memory",
 ]
 
 [[package]]

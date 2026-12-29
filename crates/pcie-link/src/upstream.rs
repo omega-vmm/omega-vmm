@@ -24,6 +24,9 @@ pub trait Upstream {
         _ = req;
         Route::RootComplex
     }
+    /// The request `route` was last given has been carried out, but for its
+    /// completion.
+    fn served(&mut self) {}
     /// Routes `cpl`, for a peer's request, by its Requester ID.
     fn route_completion(&mut self, cpl: Completion) {
         warn!("dropped: {cpl} for {}", cpl.requester);
@@ -74,7 +77,11 @@ pub trait Upstream {
 /// Serves a request from the device; returns the completions to send back.
 pub fn serve<H: Upstream + ?Sized>(upstream: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
     match DeviceRequest::decode(tlp) {
-        Ok(req) => complete(upstream, &req),
+        Ok(req) => {
+            let cpls = complete(upstream, &req);
+            upstream.served();
+            cpls
+        }
         Err(e) => refuse(upstream, &e),
     }
 }

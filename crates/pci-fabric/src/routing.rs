@@ -1,21 +1,61 @@
-//! How requests from devices on PCI Express links route (§6.12.1.1), as
-//! configuration last left the hierarchy: by address through the switches,
-//! with ACS, up to the Root Complex; completions by ID.
+//! How requests route, as configuration last left the hierarchy.
+//!
+//! A CPU's go down to a device, by address or by bus; and those of devices on PCI
+//! Express links (§6.12.1.1) by address through the switches, with ACS, up
+//! to the Root Complex, and their completions by ID.
 
-use pci::Bdf;
+use crate::Peer;
+use crate::device::Slot;
+use metrics::{Count, Counter, Value};
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use pci_spec::acs;
-use pcie_link::DownstreamPort;
+use pci_spec::aer::Error;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-/// The root ports, and what is below them.
+/// The root buses, and what is on and below them.
 #[derive(Clone, Debug, Default)]
 pub struct Routing {
-    root_ports: Vec<Node>,
+    roots: Vec<Root>,
 }
 
-/// A device that routes requests from below: a port, a switch or a link.
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    /// None until the buses are numbered.
+    pub number: Option<u8>,
+    pub devices: Vec<Node>,
+}
+
+/// The routing as it is now. A request routes by what it is as the request
+/// begins, whatever configuration does meanwhile.
+#[derive(Debug, Default)]
+pub struct Current(RwLock<Arc<Routing>>);
+
+impl Current {
+    pub fn get(&self) -> Arc<Routing> {
+        Arc::clone(&self.0.read().unwrap())
+    }
+
+    /// Has requests that begin from now on route by `new`; returns what
+    /// those before may still.
+    pub fn set(&self, new: Routing) -> Arc<Routing> {
+        std::mem::replace(&mut *self.0.write().unwrap(), Arc::new(new))
+    }
+}
+
+/// How many of each error a port has detected.
+#[derive(Debug, Default)]
+pub struct ErrorCounts([Counter; Error::ALL.len()]);
+
+impl ErrorCounts {
+    pub(crate) fn add(&self, error: Error) {
+        self.0[error as usize].add(1);
+    }
+}
+
+/// What a request can route to, or through.
 #[derive(Clone, Debug)]
 pub enum Node {
     /// A Root Port or a Switch Downstream Port.
@@ -27,13 +67,26 @@ pub enum Node {
         /// Whether an IOMMU translates its requests, for a Root Port.
         iommu: bool,
         below: Option<Box<Self>>,
+        /// What is in its slot while the link is down.
+        unlinked: Option<Box<Self>>,
+        errors: Arc<ErrorCounts>,
     },
     Switch {
         upstream: Bridge,
         ports: Vec<Self>,
     },
     /// A device on a PCI Express link.
-    Link(Arc<DownstreamPort>),
+    Link(Arc<dyn Peer>),
+    Device(Arc<Slot>),
+}
+
+/// What a configuration request goes to.
+#[derive(Debug)]
+pub(crate) enum Target {
+    /// A port or a switch, which is the hierarchy's.
+    Bridge,
+    Device(Arc<Slot>, ConfigRequest),
+    Link(Arc<dyn Peer>, ConfigRequest),
 }
 
 /// The requests and buses that a bridge forwards.
@@ -44,6 +97,8 @@ pub struct Bridge {
     /// Secondary to Subordinate Bus Number.
     pub buses: Option<RangeInclusive<u8>>,
     pub bus_master: bool,
+    /// Whether ARI makes the device number part of the function number.
+    pub ari: bool,
 }
 
 /// Where a request from below goes.
@@ -53,7 +108,7 @@ pub enum Destination {
     RootComplex {
         iommu: bool,
     },
-    Peer(Arc<DownstreamPort>),
+    Peer(Arc<dyn Peer>),
     UnsupportedRequest,
     /// Blocked by the ingress port `port`, which completes a non-posted
     /// request with CA (§6.12.5).
@@ -72,7 +127,7 @@ pub struct AcsViolation {
 }
 
 struct Request<'a> {
-    link: &'a Arc<DownstreamPort>,
+    link: &'a Arc<dyn Peer>,
     requester: Bdf,
     addr: u64,
     translated: bool,
@@ -85,26 +140,123 @@ type Hop = ControlFlow<Destination, bool>;
 const UR: Destination = Destination::UnsupportedRequest;
 
 impl Bridge {
-    fn forwards(&self, addr: u64) -> bool {
+    pub(crate) fn forwards(&self, addr: u64) -> bool {
         self.windows.iter().any(|w| w.contains(&addr))
     }
 
     fn has_bus(&self, bus: u8) -> bool {
         self.buses.as_ref().is_some_and(|b| b.contains(&bus))
     }
+
+    /// How `bdf` crosses the link below: the device on it is device 0
+    /// unless ARI makes its device number part of the function number.
+    pub(crate) fn route(&self, bdf: Bdf) -> Option<ConfigRequest> {
+        let buses = self.buses.as_ref()?;
+        if bdf.bus == *buses.start() {
+            (bdf.devfn < 8 || self.ari).then_some(ConfigRequest::Type0 {
+                bus: bdf.bus,
+                function: bdf.devfn,
+            })
+        } else {
+            buses
+                .contains(&bdf.bus)
+                .then_some(ConfigRequest::Type1(bdf))
+        }
+    }
+
+    /// Where the device on the link below is.
+    fn below_at(&self) -> Option<Bdf> {
+        let buses = self.buses.as_ref()?;
+        Some(Bdf::new(*buses.start(), 0, 0))
+    }
+
+    /// Drops the doorbells from `from` on that this would not forward.
+    fn retain(&self, out: &mut Vec<Doorbell>, from: usize) {
+        let mut below = out.split_off(from);
+        below.retain(|d| self.forwards(d.addr));
+        out.append(&mut below);
+    }
 }
 
 impl Routing {
-    /// Routing through `root_ports`, each a [`Node::Port`].
-    pub const fn new(root_ports: Vec<Node>) -> Self {
-        Self { root_ports }
+    /// Routing with `devices` on bus 0.
+    pub fn new(devices: Vec<Node>) -> Self {
+        let number = Some(0);
+        Self::from_roots(vec![Root { number, devices }])
+    }
+
+    pub(crate) const fn from_roots(roots: Vec<Root>) -> Self {
+        Self { roots }
+    }
+
+    fn devices(&self) -> impl Iterator<Item = &Node> {
+        self.roots.iter().flat_map(|r| &r.devices)
+    }
+
+    /// A CPU's memory request; false if nothing claims `addr`.
+    pub(crate) fn memory_request(&self, addr: u64, mut access: Access<'_>) -> bool {
+        (self.devices()).any(|d| d.memory_request(addr, access.reborrow()))
+    }
+
+    /// What answers a configuration request for `bdf`.
+    pub(crate) fn config(&self, bdf: Bdf) -> Option<Target> {
+        let root = (self.roots.iter())
+            .filter_map(|r| Some((r.number?, &r.devices)))
+            .take_while(|&(number, _)| number <= bdf.bus)
+            .last();
+        let (number, devices) = root?;
+        on_bus(number, devices, bdf)
+    }
+
+    /// Each doorbell that a CPU's memory write would reach.
+    pub fn doorbells(&self) -> Vec<Doorbell> {
+        let mut out = Vec::new();
+        self.devices().for_each(|d| d.doorbells(&mut out));
+        out
+    }
+
+    /// The functions whose requests an IOMMU translates.
+    pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
+        let mut out = Vec::new();
+        for root in &self.roots {
+            for (at, d) in root
+                .number
+                .map(|n| at(n, &root.devices))
+                .into_iter()
+                .flatten()
+            {
+                if matches!(d, Node::Port { iommu: true, .. }) {
+                    d.requesters(at, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// What every device has counted.
+    pub fn counts(&self) -> Vec<Count> {
+        let mut out = Vec::new();
+        self.devices().for_each(|d| d.counts(&mut out));
+        out.extend(self.translated().iter().map(|(at, requester)| Count {
+            name: "iommu_dma_refused_total",
+            labels: vec![("function", format!("0000:{at}"))],
+            value: Value::Total(requester.refused()),
+        }));
+        out
+    }
+
+    /// The links whose devices' requests route by this.
+    pub(crate) fn links(&self) -> Vec<Arc<dyn Peer>> {
+        let mut out = Vec::new();
+        self.devices().for_each(|d| d.links(&mut out));
+        out
     }
 
     /// Where a memory request from `requester` for `addr`, received on
     /// `link`, goes.
     pub fn upstream(
         &self,
-        link: &Arc<DownstreamPort>,
+        link: &Arc<dyn Peer>,
         requester: Bdf,
         addr: u64,
         translated: bool,
@@ -115,7 +267,7 @@ impl Routing {
             addr,
             translated,
         };
-        match self.root_ports.iter().find(|p| p.has(link)) {
+        match self.devices().find(|p| p.has(link)) {
             Some(p @ Node::Port { iommu, .. }) => match p.received(&req) {
                 Continue(_) => Destination::RootComplex { iommu: *iommu },
                 Break(d) => d,
@@ -125,38 +277,166 @@ impl Routing {
     }
 
     /// The ID of the port above `link`.
-    pub fn port(&self, link: &Arc<DownstreamPort>) -> Option<&str> {
-        self.root_ports.iter().find_map(|p| p.above(link))
+    pub fn port(&self, link: &Arc<dyn Peer>) -> Option<&str> {
+        self.devices().find_map(|p| p.above(link))
     }
 
     /// The device a request the Root Complex sends down for `addr` reaches.
-    pub fn downstream(&self, addr: u64) -> Option<Arc<DownstreamPort>> {
-        self.root_ports.iter().find_map(|p| p.down(addr))
+    pub fn downstream(&self, addr: u64) -> Option<Arc<dyn Peer>> {
+        self.devices().find_map(|p| p.down(addr))
     }
 
     /// The link a completion for `requester` goes down.
-    pub fn requester(&self, requester: Bdf) -> Option<Arc<DownstreamPort>> {
-        self.root_ports.iter().find_map(|p| p.by_id(requester))
+    pub fn requester(&self, requester: Bdf) -> Option<Arc<dyn Peer>> {
+        self.devices().find_map(|p| p.by_id(requester))
     }
 }
 
+/// Each of the devices of bus `number`, with its address.
+fn at(number: u8, devices: &[Node]) -> impl Iterator<Item = (Bdf, &Node)> {
+    (devices.iter().enumerate()).map(move |(i, d)| (Bdf::new(number, i as u8, 0), d))
+}
+
+/// What of the devices on bus `number`, or below, a configuration request
+/// for `bdf` goes to.
+fn on_bus(number: u8, devices: &[Node], bdf: Bdf) -> Option<Target> {
+    if bdf.bus == number {
+        let to = ConfigRequest::Type0 {
+            bus: number,
+            function: bdf.devfn & 7,
+        };
+        return devices.get(usize::from(bdf.devfn >> 3))?.target(to);
+    }
+    let (bridge, below) = devices.iter().find_map(|d| match d {
+        Node::Port { bridge, below, .. } if bridge.has_bus(bdf.bus) => Some((bridge, below)),
+        Node::Port { .. } | Node::Switch { .. } | Node::Link(_) | Node::Device(_) => None,
+    })?;
+    below.as_ref()?.target(bridge.route(bdf)?)
+}
+
 impl Node {
-    fn has(&self, link: &Arc<DownstreamPort>) -> bool {
+    /// What of this, or below it, `to` goes to, having crossed the link
+    /// above.
+    fn target(&self, to: ConfigRequest) -> Option<Target> {
+        match (self, to) {
+            (Self::Device(d), _) => Some(Target::Device(Arc::clone(d), to)),
+            (Self::Link(l), _) => Some(Target::Link(Arc::clone(l), to)),
+            (Self::Switch { upstream, ports }, ConfigRequest::Type1(bdf)) => {
+                on_bus(*upstream.buses.as_ref()?.start(), ports, bdf)
+            }
+            (Self::Port { .. } | Self::Switch { .. }, _) => Some(Target::Bridge),
+        }
+    }
+
+    fn memory_request(&self, addr: u64, mut access: Access<'_>) -> bool {
+        match self {
+            Self::Port { bridge, below, .. } => {
+                bridge.forwards(addr)
+                    && (below.as_ref()).is_some_and(|b| b.memory_request(addr, access))
+            }
+            Self::Switch { upstream, ports } => {
+                upstream.forwards(addr)
+                    && (ports.iter()).any(|p| p.memory_request(addr, access.reborrow()))
+            }
+            Self::Link(l) => {
+                l.memory_request(addr, access);
+                true
+            }
+            Self::Device(d) => (d.with(|d| d.memory_request(addr, access))).unwrap_or(false),
+        }
+    }
+
+    fn doorbells(&self, out: &mut Vec<Doorbell>) {
+        let from = out.len();
+        match self {
+            Self::Port { bridge, below, .. } => {
+                if let Some(below) = below {
+                    below.doorbells(out);
+                    bridge.retain(out, from);
+                }
+            }
+            Self::Switch { upstream, ports } => {
+                for port in ports {
+                    port.doorbells(out);
+                }
+                upstream.retain(out, from);
+            }
+            Self::Link(_) => {}
+            Self::Device(d) => drop(d.with(|d| d.doorbells(out))),
+        }
+    }
+
+    /// Appends the functions at or below this, which is at `this`.
+    fn requesters(&self, this: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        match self {
+            Self::Port { bridge, below, .. } => {
+                if let (Some(below), Some(this)) = (below, bridge.below_at()) {
+                    below.requesters(this, out);
+                }
+            }
+            Self::Switch { upstream, ports } => {
+                if let Some(this) = upstream.below_at() {
+                    at(this.bus, ports).for_each(|(this, p)| p.requesters(this, out));
+                }
+            }
+            Self::Link(l) => l.requesters(this, out),
+            Self::Device(d) => drop(d.with(|d| d.requesters(this, out))),
+        }
+    }
+
+    fn counts(&self, out: &mut Vec<Count>) {
+        match self {
+            Self::Port {
+                id,
+                below,
+                unlinked,
+                errors,
+                ..
+            } => {
+                // Errors not seen yet too: a rate needs the 0 before the first.
+                out.extend(Error::ALL.iter().map(|&error| Count {
+                    name: "pcie_port_errors_total",
+                    labels: vec![("port", id.clone()), ("error", error.to_string())],
+                    value: Value::Total(errors.0[error as usize].get()),
+                }));
+                below.iter().chain(unlinked).for_each(|d| d.counts(out));
+            }
+            Self::Switch { ports, .. } => ports.iter().for_each(|p| p.counts(out)),
+            Self::Link(_) => {}
+            Self::Device(d) => drop(d.with(|d| d.counts(out))),
+        }
+    }
+
+    fn links(&self, out: &mut Vec<Arc<dyn Peer>>) {
+        match self {
+            Self::Port {
+                below, unlinked, ..
+            } => below.iter().chain(unlinked).for_each(|d| d.links(out)),
+            Self::Switch { ports, .. } => ports.iter().for_each(|p| p.links(out)),
+            Self::Link(l) => out.push(Arc::clone(l)),
+            Self::Device(_) => {}
+        }
+    }
+
+    fn has(&self, link: &Arc<dyn Peer>) -> bool {
         match self {
             Self::Port { below, .. } => below.as_ref().is_some_and(|b| b.has(link)),
             Self::Switch { ports, .. } => ports.iter().any(|p| p.has(link)),
             Self::Link(l) => Arc::ptr_eq(l, link),
+            Self::Device(_) => false,
         }
     }
 
-    fn above(&self, link: &Arc<DownstreamPort>) -> Option<&str> {
+    fn above(&self, link: &Arc<dyn Peer>) -> Option<&str> {
         match self {
             Self::Port { id, below, .. } => match below.as_deref()? {
                 Self::Link(l) => Arc::ptr_eq(l, link).then_some(id),
-                below @ (Self::Port { .. } | Self::Switch { .. }) => below.above(link),
+                below @ (Self::Port { .. } | Self::Switch { .. } | Self::Device(_)) => {
+                    below.above(link)
+                }
             },
             Self::Switch { ports, .. } => ports.iter().find_map(|p| p.above(link)),
-            Self::Link(_) => None,
+            Self::Link(_) | Self::Device(_) => None,
         }
     }
 
@@ -189,7 +469,7 @@ impl Node {
         )
     }
 
-    fn down(&self, addr: u64) -> Option<Arc<DownstreamPort>> {
+    fn down(&self, addr: u64) -> Option<Arc<dyn Peer>> {
         match self {
             Self::Port { bridge, below, .. } => {
                 below.as_ref().filter(|_| bridge.forwards(addr))?.down(addr)
@@ -198,10 +478,11 @@ impl Node {
                 .then(|| ports.iter().find_map(|p| p.down(addr)))
                 .flatten(),
             Self::Link(link) => Some(Arc::clone(link)),
+            Self::Device(_) => None,
         }
     }
 
-    fn by_id(&self, requester: Bdf) -> Option<Arc<DownstreamPort>> {
+    fn by_id(&self, requester: Bdf) -> Option<Arc<dyn Peer>> {
         match self {
             Self::Port { bridge, below, .. } => match below.as_deref()? {
                 Self::Link(link) => bridge
@@ -209,12 +490,12 @@ impl Node {
                     .as_ref()
                     .is_some_and(|b| *b.start() == requester.bus)
                     .then(|| Arc::clone(link)),
-                below @ (Self::Port { .. } | Self::Switch { .. }) => below
+                below @ (Self::Port { .. } | Self::Switch { .. } | Self::Device(_)) => below
                     .by_id(requester)
                     .filter(|_| bridge.has_bus(requester.bus)),
             },
             Self::Switch { ports, .. } => ports.iter().find_map(|p| p.by_id(requester)),
-            Self::Link(_) => None,
+            Self::Link(_) | Self::Device(_) => None,
         }
     }
 }

@@ -11,15 +11,15 @@ use pci::config_space::PortType;
 use pci::dma::mappings_max;
 use pci_fabric::Node;
 use pci_fabric::port::Port;
-use pci_fabric::routing::Routing;
+use pci_fabric::routing::Current;
 use pci_fabric::switch::Switch;
 use pcie_link_device::{Event, LinkDevice};
 use seccomp::Seccomp;
 use std::num::NonZeroU8;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, RwLock};
 use virtio_device::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 use vm_config::{Mac, Wire};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
@@ -45,7 +45,7 @@ pub(crate) struct DeviceFactory {
     /// The next slot number.
     slots: AtomicU16,
     /// How requests from the devices on links route.
-    routing: Arc<RwLock<Routing>>,
+    routing: Arc<Current>,
     /// What devices on links signal: one may be gone without being
     /// unplugged, have an error, or a port blocked its request.
     events: Sender<Event>,
@@ -124,15 +124,15 @@ impl DeviceFactory {
                 );
                 let events = self.events.clone();
                 let events = Box::new(move |e| drop(events.send(e)));
-                let dev = LinkDevice::connect(
+                LinkDevice::connect(
                     l.addr.clone(),
                     self.msi_sender.clone(),
                     &self.mem,
                     self.msi.clone(),
                     Arc::clone(&self.routing),
                     events,
-                )?;
-                Box::new(dev).into()
+                )?
+                .into()
             }
             #[cfg(target_os = "linux")]
             vm_config::Device::VfioUser(v) => {

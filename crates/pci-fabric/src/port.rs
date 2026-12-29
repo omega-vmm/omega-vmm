@@ -1,10 +1,9 @@
 use crate::bridge::Bridge;
-use crate::{ErrorMessage, Node, PciDevice, ROOT_PORT, routing};
+use crate::routing::ErrorCounts;
+use crate::{ErrorMessage, Node, ROOT_PORT, routing};
 use log::info;
-use metrics::{Count, Value};
 use pci::config_space::{PciId, PortType};
-use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
+use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
 use std::fmt::Debug;
@@ -29,7 +28,7 @@ pub struct Port<C = ()> {
     iommu: bool,
     acs: u16,
     /// How often it detected each error, by `Error`; kept as it resets.
-    errors: [u64; Error::ALL.len()],
+    errors: Arc<ErrorCounts>,
 }
 
 /// What is in a slot, and what whoever put it there keeps of it.
@@ -96,7 +95,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             asserted: false,
             iommu: false,
             acs: cap,
-            errors: [0; Error::ALL.len()],
+            errors: Arc::default(),
         }
     }
 
@@ -120,10 +119,10 @@ impl<C: Debug + Send + 'static> Port<C> {
         occupant.map(|o| &o.node)
     }
 
-    fn below_mut(&mut self) -> Option<&mut dyn PciDevice> {
+    fn below_mut(&mut self) -> Option<&mut Node<C>> {
         let up = self.link_up();
         let occupant = self.occupant.as_mut().filter(|_| up);
-        occupant.map(|o| o.node.device_mut())
+        occupant.map(|o| &mut o.node)
     }
 
     /// What is in the slot, as it was put there.
@@ -184,6 +183,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             return;
         }
         info!("{}: device replaced", self.id);
+        self.empty();
         self.occupant = Some(Occupant { node, config });
         self.pending = Pending::Nothing;
         if self.link_up() {
@@ -218,7 +218,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     /// guest hears presence and link state change together, and a Surprise
     /// Down error.
     pub fn detect_removal(&mut self) {
-        if (self.occupant.as_ref()).is_some_and(|o| !o.node.device().present()) {
+        if (self.occupant.as_ref()).is_some_and(|o| !o.node.present()) {
             info!("{}: surprise removal", self.id);
             self.remove();
             self.sync_link();
@@ -239,8 +239,8 @@ impl<C: Debug + Send + 'static> Port<C> {
         detected
     }
 
-    const fn count(&mut self, error: Error) {
-        self.errors[error as usize] += 1;
+    fn count(&self, error: Error) {
+        self.errors.add(error);
     }
 
     /// The Root Complex's `route_errors` delivers the message it sends.
@@ -258,9 +258,16 @@ impl<C: Debug + Send + 'static> Port<C> {
         self.bridge.poisoned(header);
     }
 
+    /// Takes out what is in the slot, which the registers do not say.
+    pub(crate) fn empty(&mut self) {
+        if let Some(o) = self.occupant.take() {
+            o.node.remove();
+        }
+    }
+
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
-        self.occupant = None;
+        self.empty();
         self.pending = Pending::Nothing;
         self.slot_event(pcie::SLOT_PDS, false);
         self.slot_event(pcie::SLOT_PDC, true);
@@ -278,7 +285,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             return;
         }
         if up && let Some(o) = &mut self.occupant {
-            o.node.device_mut().reset();
+            o.node.reset();
         }
         info!("{}: link {}", self.id, if up { "up" } else { "down" });
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
@@ -363,7 +370,10 @@ impl<C: Debug + Send + 'static> Port<C> {
             bridge: self.bridge.routing(),
             acs: self.bridge.cfg.u32(self.acs + acs::CAP) >> 16,
             iommu: self.iommu,
-            below: self.below().and_then(Node::routing).map(Box::new),
+            below: self.below().map(|n| Box::new(n.routing())),
+            unlinked: (self.occupant.as_ref().filter(|_| !self.link_up()))
+                .map(|o| Box::new(o.node.routing())),
+            errors: Arc::clone(&self.errors),
         }
     }
 
@@ -373,17 +383,20 @@ impl<C: Debug + Send + 'static> Port<C> {
             o.node.ports(self.below_at(), out);
         }
     }
-}
 
-impl<C: Debug + Send + 'static> PciDevice for Port<C> {
-    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+    pub(crate) fn config_request(
+        &mut self,
+        to: ConfigRequest,
+        off: u16,
+        access: Access<'_>,
+    ) -> bool {
         match to {
             ConfigRequest::Type0 { function: 0, .. } => {
                 let write = access.is_write();
                 if self.bridge.access(off, access)
                     && let Some(o) = &mut self.occupant
                 {
-                    o.node.device_mut().reset();
+                    o.node.reset();
                 }
                 if write {
                     self.sync_link();
@@ -393,7 +406,7 @@ impl<C: Debug + Send + 'static> PciDevice for Port<C> {
             }
             ConfigRequest::Type0 { .. } => false,
             ConfigRequest::Type1(bdf) => {
-                let to = self.bridge.route(bdf);
+                let to = self.bridge.routing().route(bdf);
                 match (to, self.below_mut()) {
                     (Some(to), Some(dev)) => dev.config_request(to, off, access),
                     _ => false,
@@ -402,47 +415,24 @@ impl<C: Debug + Send + 'static> PciDevice for Port<C> {
         }
     }
 
-    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
-        self.bridge.forwards(addr)
-            && self
-                .below_mut()
-                .is_some_and(|d| d.memory_request(addr, access))
-    }
-
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.bridge.reset();
         self.asserted = false;
         self.pending = Pending::Nothing;
         if let Some(o) = &mut self.occupant {
-            o.node.device_mut().reset();
+            o.node.reset();
             self.power_on();
         }
     }
 
-    fn doorbells(&self, out: &mut Vec<Doorbell>) {
-        if let Some(dev) = self.below() {
-            let from = out.len();
-            dev.device().doorbells(out);
-            forwarded(&self.bridge, out, from);
-        }
-    }
-
-    fn requesters(&self, _at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        if let Some(dev) = self.below()
-            && let Some(at) = self.below_at()
-        {
-            dev.device().requesters(at, out);
-        }
-    }
-
-    fn set_forwarded(&mut self, forwarded: bool) {
+    pub(crate) fn set_forwarded(&mut self, forwarded: bool) {
         let forwarded = forwarded && self.bridge.bus_master();
         if let Some(o) = &mut self.occupant {
-            o.node.device_mut().set_forwarded(forwarded);
+            o.node.set_forwarded(forwarded);
         }
     }
 
-    fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
+    pub(crate) fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
         let mut received = Vec::new();
         if let Some(at) = self.below_at()
             && let Some(dev) = self.below_mut()
@@ -452,23 +442,4 @@ impl<C: Debug + Send + 'static> PciDevice for Port<C> {
         self.bridge.route_errors(at, received, out);
         self.update_irq();
     }
-
-    /// Errors not seen yet too: a rate needs the 0 before the first.
-    fn counts(&self, out: &mut Vec<Count>) {
-        out.extend(Error::ALL.iter().map(|&error| Count {
-            name: "pcie_port_errors_total",
-            labels: vec![("port", self.id.clone()), ("error", error.to_string())],
-            value: Value::Total(self.errors[error as usize]),
-        }));
-        if let Some(o) = &self.occupant {
-            o.node.device().counts(out);
-        }
-    }
-}
-
-/// Drops the doorbells from `from` on that `bridge` would not forward.
-pub(super) fn forwarded(bridge: &Bridge, out: &mut Vec<Doorbell>, from: usize) {
-    let mut below = out.split_off(from);
-    below.retain(|d| bridge.forwards(d.addr));
-    out.append(&mut below);
 }

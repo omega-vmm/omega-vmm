@@ -8,14 +8,14 @@ use metrics::Count;
 use pci::{Access, Bdf, Doorbell, Doorbells};
 use pci_fabric::Node;
 use pci_fabric::port::{self, Port};
-use pci_fabric::root::RootComplex;
-use pci_fabric::routing::Routing;
+use pci_fabric::root::{Hierarchy, RootComplex};
+use pci_fabric::routing::Current;
 use pcie_link_device::Event;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use virtio_device::Endpoints;
 use vm_config::{State, Status};
@@ -62,9 +62,14 @@ enum Iommu {
 ///
 /// It claims PCI configuration I/O ports, ECAM and the device memory
 /// windows. Each port keeps the configuration of what is in it.
+///
+/// A change is done once the call that makes it returns: a register write,
+/// or a device plugged in or out. The hierarchy changes first, and then,
+/// with it unlocked, the doorbells and the IOMMU follow. They follow what the
+/// hierarchy is by then, so of two changes at once the later prevails.
 #[derive(Debug)]
 pub(crate) struct Fabric {
-    root: Mutex<RootComplex<vm_config::Device>>,
+    root: RootComplex<vm_config::Device>,
     ecam: Range<u64>,
     /// The root buses' devices but for those the VMM adds itself, their
     /// ports empty: they stay as they were booted.
@@ -75,8 +80,8 @@ pub(crate) struct Fabric {
     doorbells: Mutex<Vec<Doorbell>>,
     /// The IOMMU, if a root port has one.
     iommu: OnceLock<Iommu>,
-    /// How requests from the devices on links route, for their links.
-    routing: Arc<RwLock<Routing>>,
+    /// For one thread at a time to tell the IOMMU of its functions.
+    translated: Mutex<()>,
 }
 
 impl Fabric {
@@ -84,18 +89,18 @@ impl Fabric {
     /// doorbells it can, by `registry`.
     pub(crate) fn new(ecam: Range<u64>, registry: Arc<dyn Doorbells>) -> Arc<Self> {
         Arc::new(Self {
-            root: Mutex::new(RootComplex::new(ecam.clone())),
+            root: RootComplex::new(ecam.clone()),
             ecam,
             booted: OnceLock::new(),
             registry,
             doorbells: Mutex::default(),
             iommu: OnceLock::new(),
-            routing: Arc::default(),
+            translated: Mutex::new(()),
         })
     }
 
-    pub(crate) const fn routing(&self) -> &Arc<RwLock<Routing>> {
-        &self.routing
+    pub(crate) const fn routing(&self) -> &Arc<Current> {
+        self.root.routing()
     }
 
     /// Starts a thread that acts on what devices on links send to what this
@@ -123,19 +128,20 @@ impl Fabric {
             Event::Poisoned { port, header } => {
                 self.port_error(&port, |port| port.poisoned(header));
             }
-            Event::Error => self.root.lock().unwrap().route_errors(),
+            Event::Error => self.root.route_errors(),
         }
     }
 
     fn detect_removals(&self) {
-        let mut root = self.root.lock().unwrap();
+        let mut root = self.root.change();
         for status in root.ports() {
             if let Some(port) = root.port_mut(&status.id) {
                 port.detect_removal();
             }
         }
-        root.route_errors();
-        self.sync(&root);
+        drop(root);
+        self.root.route_errors();
+        self.follow();
     }
 
     /// Has port `id` log an error, and routes the message it sends; None if
@@ -145,9 +151,8 @@ impl Fabric {
         id: &str,
         log: impl FnOnce(&mut Port<vm_config::Device>) -> R,
     ) -> Option<R> {
-        let mut root = self.root.lock().unwrap();
-        let logged = log(root.port_mut(id)?);
-        root.route_errors();
+        let logged = self.root.change().port_mut(id).map(log)?;
+        self.root.route_errors();
         Some(logged)
     }
 
@@ -157,21 +162,20 @@ impl Fabric {
         id: &str,
         change: impl FnOnce(&mut Port<vm_config::Device>) -> R,
     ) -> Option<R> {
-        let mut root = self.root.lock().unwrap();
-        let changed = change(root.port_mut(id)?);
-        self.sync(&root);
+        let changed = self.root.change().port_mut(id).map(change)?;
+        self.follow();
         Some(changed)
     }
 
     /// Puts a device the VMM makes itself in the next slot of bus 0.
     pub(crate) fn add(&self, device: Node<vm_config::Device>) -> anyhow::Result<()> {
-        self.root.lock().unwrap().add(0, device)?;
+        self.root.change().add(0, device)?;
         Ok(())
     }
 
     /// The IOMMU as ACPI describes it.
     pub(crate) fn iommu(&self) -> Option<acpi::Iommu> {
-        let root = self.root.lock().unwrap();
+        let root = self.root.hierarchy();
         Some(match self.iommu.get()? {
             &Iommu::Virtio { at, .. } => acpi::Iommu::Virtio(at, root.iommu_buses()),
             Iommu::Intel(at, _) => acpi::Iommu::Intel(*at, root.iommu_ports()),
@@ -186,21 +190,22 @@ impl Fabric {
         }
     }
 
-    /// Tells the hypervisor, the IOMMU and the links what `root` now
-    /// reaches.
-    fn sync(&self, root: &RootComplex<vm_config::Device>) {
-        self.sync_doorbells(root.doorbells());
-        *self.routing.write().unwrap() = root.routing();
+    /// Has the hypervisor signal the doorbells that are now reached, and no
+    /// others, and the IOMMU translate the functions there now are.
+    fn follow(&self) {
+        self.sync_doorbells();
+        let _translated = self.translated.lock().unwrap();
+        let now = || self.root.routing().get().translated();
         match self.iommu.get() {
-            Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(root.translated()),
-            Some(Iommu::Intel(_, unit)) => unit.sync(root.translated()),
+            Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(now()),
+            Some(Iommu::Intel(_, unit)) => unit.sync(now()),
             None => {}
         }
     }
 
-    /// Has the hypervisor signal the doorbells `now`, and no others.
-    fn sync_doorbells(&self, now: Vec<Doorbell>) {
+    fn sync_doorbells(&self) {
         let mut was = self.doorbells.lock().unwrap();
+        let now = self.root.routing().get().doorbells();
         for d in was.iter().filter(|d| !now.contains(d)) {
             self.registry.unregister(d);
         }
@@ -212,7 +217,7 @@ impl Fabric {
 
     /// Each host bridge's NUMA node and buses, once booted.
     pub(crate) fn host_bridges(&self) -> Vec<(u8, RangeInclusive<u8>)> {
-        self.root.lock().unwrap().host_bridges()
+        self.root.hierarchy().host_bridges()
     }
 
     /// Adds the root buses' devices, of `factory`'s making: a root port on
@@ -231,7 +236,7 @@ impl Fabric {
             .iter()
             .map(|dev| factory.build(dev, Placement::RootBus))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut root = self.root.lock().unwrap();
+        let mut root = self.root.change();
         let mut translated = false;
         for (dev, built) in pci.iter().zip(built) {
             let mut numa = 0;
@@ -258,7 +263,8 @@ impl Fabric {
                 .map_err(|_| anyhow!("the devices boot once"))?;
         }
         root.number_buses()?;
-        self.sync(&root);
+        drop(root);
+        self.follow();
         let booted = pci.iter().map(vm_config::Device::with_empty_ports);
         self.booted
             .set(booted.collect())
@@ -267,47 +273,37 @@ impl Fabric {
 
     /// Resets every device in place, and numbers the buses again.
     pub(crate) fn reset(&self) -> anyhow::Result<()> {
-        let mut root = self.root.lock().unwrap();
-        root.reset();
+        self.root.reset();
         // The devices' doorbells and DMA end before the IOMMU lets go.
-        self.sync(&root);
+        self.follow();
         if let Some(unit) = self.remapping_unit() {
             unit.reset();
         }
-        root.number_buses()?;
-        self.sync(&root);
+        self.root.change().number_buses()?;
+        self.follow();
         Ok(())
-    }
-
-    /// A configuration write can change what the bridges forward.
-    fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex<vm_config::Device>)) {
-        let mut root = self.root.lock().unwrap();
-        f(&mut root);
-        if config_write {
-            self.sync(&root);
-        }
     }
 
     /// Removes every device, as each may have a socket to remove or requests
     /// in flight; a vCPU that still runs finds none.
     pub(crate) fn remove_devices(&self) {
-        *self.root.lock().unwrap() = RootComplex::new(self.ecam.clone());
+        self.root.change().clear();
     }
 
     /// The root buses' devices, with what is now in each port.
     pub(crate) fn config(&self) -> Vec<vm_config::Device> {
-        let root = self.root.lock().unwrap();
+        let root = self.root.hierarchy();
         let booted = self.booted.get().into_iter().flatten();
         booted.map(|dev| with_ports(&root, dev)).collect()
     }
 
     /// What the devices have counted.
     pub(crate) fn counts(&self) -> Vec<Count> {
-        self.root.lock().unwrap().counts()
+        self.root.routing().get().counts()
     }
 
     pub(crate) fn ports(&self) -> Vec<Status> {
-        let root = self.root.lock().unwrap();
+        let root = self.root.hierarchy();
         let ports = root.ports().into_iter();
         ports.map(|port| status(&root, port)).collect()
     }
@@ -341,7 +337,7 @@ impl Fabric {
 }
 
 /// `dev`, with what is in each port of `root` at or below it.
-fn with_ports(root: &RootComplex<vm_config::Device>, dev: &vm_config::Device) -> vm_config::Device {
+fn with_ports(root: &Hierarchy<vm_config::Device>, dev: &vm_config::Device) -> vm_config::Device {
     let mut dev = dev.clone();
     for (id, below) in dev.ports_mut() {
         *below = (root.port(&id).and_then(Port::config)).map(|d| Box::new(with_ports(root, d)));
@@ -350,7 +346,7 @@ fn with_ports(root: &RootComplex<vm_config::Device>, dev: &vm_config::Device) ->
 }
 
 /// `port` of `root`, as the REST API gives it.
-fn status(root: &RootComplex<vm_config::Device>, port: port::Status) -> Status {
+fn status(root: &Hierarchy<vm_config::Device>, port: port::Status) -> Status {
     Status {
         address: port.address.map(|a| format!("0000:{a}")),
         slot: port.slot,
@@ -368,27 +364,349 @@ fn status(root: &RootComplex<vm_config::Device>, port: port::Status) -> Status {
 
 impl DeviceMmio for Fabric {
     fn mmio_read(&self, base: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {
-        let addr = base.0 + offset;
-        self.access(false, |root| root.mmio(addr, Access::Read(data)));
+        self.root.mmio(base.0 + offset, Access::Read(data));
     }
 
     fn mmio_write(&self, base: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
         let addr = base.0 + offset;
-        let config_write = self.ecam.contains(&addr);
-        self.access(config_write, |root| root.mmio(addr, Access::Write(data)));
+        self.root.mmio(addr, Access::Write(data));
+        if self.ecam.contains(&addr) {
+            self.follow();
+        }
     }
 }
 
 /// `CONFIG_ADDRESS`, and then `CONFIG_DATA`.
 impl DevicePio for Fabric {
     fn pio_read(&self, base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
-        let port = base.0 + offset;
-        self.access(false, |root| root.pio(port, Access::Read(data)));
+        self.root.pio(base.0 + offset, Access::Read(data));
     }
 
     fn pio_write(&self, base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
-        let port = base.0 + offset;
-        let config_write = offset >= 4;
-        self.access(config_write, |root| root.pio(port, Access::Write(data)));
+        self.root.pio(base.0 + offset, Access::Write(data));
+        if offset >= 4 {
+            self.follow();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypervisor::Arch;
+    use machine::Arch as _;
+    use pci::recording_msi_sender;
+    use pci_spec::{self as spec, BRIDGE_SBR, CMD_BUS_MASTER, CMD_MEM, pcie};
+    use pcie_link::tlp::DeviceRequest;
+    use pcie_link::{Addr, Message, Stream};
+    use seccomp::Seccomp;
+    use serde_json::json;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::Receiver;
+    use std::time::{Duration, Instant};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    const COMMAND: u64 = spec::COMMAND as u64;
+    const BAR0: u64 = spec::BAR0 as u64;
+    const BRIDGE_CONTROL: u64 = spec::BRIDGE_CONTROL as u64;
+
+    const ROOT_PORT: Bdf = Bdf::new(0, 1, 0);
+    /// Of the disk, after the host bridge and the root port.
+    const DISK: Bdf = Bdf::new(0, 2, 0);
+    /// Of the device on the link, below the root port.
+    const LINKED: Bdf = Bdf::new(1, 0, 0);
+
+    /// What a vCPU or the API does, by name.
+    type Other = (&'static str, fn(&Fabric));
+
+    /// A fabric with a disk, and a root port with a device on a link that
+    /// takes requests and answers none. What it returns gives the link once
+    /// a request has come: until that drops, the link is up.
+    fn with_a_stalled_peer(dir: &Path) -> (Arc<Fabric>, Receiver<Stream>) {
+        let socket = dir.join("link.sock");
+        let listener = Addr::Unix(socket.clone()).listen().unwrap();
+        let (tx, stalled) = mpsc::channel();
+        thread::spawn(move || {
+            let mut link = listener.accept().unwrap();
+            Message::read(&mut link).unwrap().unwrap();
+            tx.send(link).unwrap();
+        });
+        let image = dir.join("disk.img");
+        std::fs::write(&image, [0; 512]).unwrap();
+        let pci = json!([
+            {"type": "root_port", "id": "rp0",
+             "device": {"type": "pcie_link", "addr": format!("unix:{}", socket.display())}},
+            {"type": "disk", "path": image},
+        ]);
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        (boot(pci, &mem, Arc::new(())), stalled)
+    }
+
+    /// A machine of `pci` and `mem`.
+    fn boot(
+        pci: serde_json::Value,
+        mem: &GuestMemoryMmap,
+        doorbells: Arc<dyn Doorbells>,
+    ) -> Arc<Fabric> {
+        let fabric = Fabric::new(Arch::MAP.ecam, doorbells);
+        let (msi_sender, mem) = (recording_msi_sender().0, mem.clone());
+        let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
+        let pci = serde_json::from_value(pci).unwrap();
+        fabric
+            .boot(&factory, pci, vm_config::Iommu::Virtio)
+            .unwrap();
+        fabric
+    }
+
+    /// Where the function's first capability is, a port's PCI Express one.
+    fn capability(fabric: &Fabric, at: Bdf) -> u64 {
+        let mut pointer = [0];
+        let function = MmioAddress(Arch::MAP.ecam.start + (u64::from(at.id()) << 12));
+        fabric.mmio_read(function, spec::CAP_PTR.into(), &mut pointer);
+        pointer[0].into()
+    }
+
+    /// The function's ID, read as a vCPU reads it.
+    fn id(fabric: &Fabric, at: Bdf) -> u32 {
+        let mut id = [0; 4];
+        let function = MmioAddress(Arch::MAP.ecam.start + (u64::from(at.id()) << 12));
+        fabric.mmio_read(function, 0, &mut id);
+        u32::from_le_bytes(id)
+    }
+
+    /// A write of a vCPU's to the function's register at `reg`.
+    fn write(fabric: &Fabric, at: Bdf, reg: u64, value: u32) {
+        let function = MmioAddress(Arch::MAP.ecam.start + (u64::from(at.id()) << 12));
+        fabric.mmio_write(function, reg, &value.to_le_bytes());
+    }
+
+    /// Has a vCPU do `access`, which waits for the peer, and checks that
+    /// everything else goes on meanwhile.
+    fn nothing_waits_for(name: &str, access: fn(&Fabric)) {
+        let dir = std::env::temp_dir().join(format!("omega-vmm-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fabric, stalled) = with_a_stalled_peer(&dir);
+        let vcpu = {
+            let fabric = Arc::clone(&fabric);
+            thread::spawn(move || access(&fabric))
+        };
+        let link = stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+        // For the vCPU to fill the socket, if it is to.
+        thread::sleep(Duration::from_millis(500));
+        assert!(!vcpu.is_finished(), "it waits for the peer");
+
+        let (tx, done) = mpsc::channel();
+        let others: [Other; 4] = [
+            ("another device's read", |f| assert_ne!(id(f, DISK), !0)),
+            ("another device's write", |f| write(f, DISK, 4, 0)),
+            ("the metrics", |f| assert!(!f.counts().is_empty())),
+            ("the ports", |f| assert_eq!(f.ports().len(), 1)),
+        ];
+        for (name, other) in others {
+            let (fabric, tx) = (Arc::clone(&fabric), tx.clone());
+            thread::spawn(move || {
+                other(&fabric);
+                tx.send(name).unwrap();
+            });
+        }
+        let answered: BTreeSet<_> = (0..others.len())
+            .map_while(|_| done.recv_timeout(Duration::from_secs(2)).ok())
+            .collect();
+        // The link goes down, which ends the wait whatever held it up.
+        drop(link);
+        vcpu.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(answered, others.map(|(name, _)| name).into());
+    }
+
+    #[test]
+    fn nothing_waits_for_a_peer_that_does_not_answer() {
+        nothing_waits_for("answer", |f| assert_eq!(id(f, LINKED), !0));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_peer_that_does_not_read() {
+        nothing_waits_for("read", |f| {
+            let window = Arch::MAP.mmio32.start;
+            // The root port's memory window, of 1 MiB, and Memory Space.
+            let base = (window >> 16) as u32;
+            write(f, ROOT_PORT, 0x20, base << 16 | base);
+            write(f, ROOT_PORT, 4, 2);
+            for _ in 0..1 << 16 {
+                f.mmio_write(MmioAddress(window), 0, &[0; 8]);
+            }
+        });
+    }
+
+    /// A machine with a device on a link, whose end of it the test has.
+    fn with_a_peer(name: &str) -> (Arc<Fabric>, GuestMemoryMmap, Stream) {
+        let socket = std::env::temp_dir().join(format!("omega-{name}-{}.sock", std::process::id()));
+        let listener = Addr::Unix(socket.clone()).listen().unwrap();
+        let link = thread::spawn(move || listener.accept().unwrap());
+        let pci = json!([
+            {"type": "root_port", "id": "rp0",
+             "device": {"type": "pcie_link", "addr": format!("unix:{}", socket.display())}},
+        ]);
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let fabric = boot(pci, &mem, Arc::new(()));
+        std::fs::remove_file(socket).unwrap();
+        (fabric, mem, link.join().unwrap())
+    }
+
+    /// A write of the device on the link's to memory.
+    fn dma(link: &mut Stream, addr: u64, value: u32) -> std::io::Result<()> {
+        let data = value.to_le_bytes().to_vec();
+        let write = DeviceRequest::Write {
+            requester: LINKED,
+            addr,
+            data,
+            translated: false,
+        };
+        Message::Tlp(write.encode()).write(link)
+    }
+
+    fn until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "it never happens");
+            thread::yield_now();
+        }
+    }
+
+    const AT: u64 = 0x2000;
+
+    #[test]
+    fn no_dma_lands_once_bus_mastering_is_off() {
+        let (fabric, mem, mut link) = with_a_peer("bus-master");
+        let device = thread::spawn(move || {
+            // Until the link goes down.
+            (1..).try_for_each(|n| dma(&mut link, AT, n)).unwrap_err();
+        });
+        let value = || mem.read_obj::<u32>(GuestAddress(AT)).unwrap();
+        for _ in 0..200 {
+            let before = value();
+            write(&fabric, ROOT_PORT, COMMAND, CMD_BUS_MASTER);
+            until(|| value() != before);
+            write(&fabric, ROOT_PORT, COMMAND, 0);
+            let last = value();
+            thread::sleep(Duration::from_micros(500));
+            assert_eq!(value(), last);
+        }
+        fabric.remove_devices();
+        device.join().unwrap();
+    }
+
+    #[test]
+    fn a_device_in_reset_makes_nothing_wait_and_reaches_nothing() {
+        let (fabric, mem, mut link) = with_a_peer("reset");
+        write(&fabric, ROOT_PORT, COMMAND, CMD_BUS_MASTER);
+        let began = Instant::now();
+        write(&fabric, ROOT_PORT, BRIDGE_CONTROL, BRIDGE_SBR);
+        write(&fabric, ROOT_PORT, BRIDGE_CONTROL, 0);
+        assert_eq!(fabric.ports().len(), 1);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(Message::read(&mut link).unwrap(), Some(Message::Reset));
+        dma(&mut link, AT, 1).unwrap();
+        Message::Reset.write(&mut link).unwrap();
+        dma(&mut link, AT + 4, 2).unwrap();
+        let value = |at| mem.read_obj::<u32>(GuestAddress(at)).unwrap();
+        until(|| value(AT + 4) == 2);
+        assert_eq!(value(AT), 0, "sent in reset");
+    }
+
+    #[test]
+    fn unplugging_a_device_ends_the_wait_for_it() {
+        let (fabric, _, mut link) = with_a_peer("unplug");
+        let vcpu = {
+            let fabric = Arc::clone(&fabric);
+            thread::spawn(move || id(&fabric, LINKED))
+        };
+        Message::read(&mut link).unwrap().unwrap();
+        // Its slot off, it goes at once.
+        let slot = capability(&fabric, ROOT_PORT) + u64::from(pcie::SLOTCTL);
+        let began = Instant::now();
+        write(&fabric, ROOT_PORT, slot, pcie::SLOT_POWER_OFF);
+        assert_eq!(fabric.change_port("rp0", Port::unplug), Some(true));
+        assert_eq!(vcpu.join().unwrap(), !0);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(fabric.port("rp0").unwrap().state, State::Empty);
+        assert_eq!(Message::read(&mut link).unwrap(), None, "the link is down");
+    }
+
+    /// The doorbells the hypervisor would signal.
+    #[derive(Debug, Default)]
+    struct Registered(Mutex<BTreeSet<u64>>);
+
+    impl Doorbells for Registered {
+        fn register(&self, doorbell: &Doorbell) {
+            assert!(self.0.lock().unwrap().insert(doorbell.addr), "twice");
+        }
+
+        fn unregister(&self, doorbell: &Doorbell) {
+            assert!(self.0.lock().unwrap().remove(&doorbell.addr), "not there");
+        }
+    }
+
+    /// Two vCPUs each move a disk's BAR while a third reads where both go:
+    /// it finds the one disk or the other there, or nothing, and a doorbell
+    /// is where its BAR is by the time the write that moves it returns.
+    #[test]
+    fn bars_and_doorbells_move_together() {
+        let dir = std::env::temp_dir().join(format!("omega-vmm-bars-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = |sectors: usize| {
+            let image = dir.join(format!("{sectors}.img"));
+            std::fs::write(&image, vec![0; 512 * sectors]).unwrap();
+            json!({"type": "disk", "path": image})
+        };
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let registered = Arc::new(Registered::default());
+        let doorbells = Arc::<Registered>::clone(&registered);
+        let fabric = boot(json!([disk(1), disk(2)]), &mem, doorbells);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Each disk has two places, 64 KiB apart, that the other has not.
+        let place = |n: u64, away: bool| {
+            Arch::MAP.mmio32.start + 0x10_0000 + n * 0x1_0000 + u64::from(away) * 0x2_0000
+        };
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let movers = [0, 1].map(|n| {
+                let (fabric, registered) = (&fabric, &registered);
+                s.spawn(move || {
+                    let disk = Bdf::new(0, 1 + n as u8, 0);
+                    write(fabric, disk, COMMAND, CMD_MEM);
+                    for i in 0..2000 {
+                        let (to, from) = (place(n, i % 2 == 0), place(n, i % 2 != 0));
+                        write(fabric, disk, BAR0, to as u32);
+                        let now = registered.0.lock().unwrap().clone();
+                        let is_at = |bar: u64| now.range(bar..bar + 0x8000).next().is_some();
+                        assert!(is_at(to), "moved");
+                        assert!(!is_at(from), "gone");
+                    }
+                })
+            });
+            let reader = s.spawn(|| {
+                let mut found = 0;
+                while !done.load(Ordering::Relaxed) {
+                    for (n, away) in [(0, false), (0, true), (1, false), (1, true)] {
+                        // The disk's capacity, in its configuration.
+                        let mut sectors = [0; 8];
+                        fabric.mmio_read(MmioAddress(place(n, away)), 0x2000, &mut sectors);
+                        let sectors = u64::from_le_bytes(sectors);
+                        assert!([n + 1, !0].contains(&sectors), "{sectors:#x}");
+                        found += u64::from(sectors != !0);
+                    }
+                }
+                assert!(found > 0);
+            });
+            let moved = movers.map(thread::ScopedJoinHandle::join);
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+            for mover in moved {
+                mover.unwrap();
+            }
+        });
     }
 }

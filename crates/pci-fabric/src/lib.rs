@@ -9,15 +9,17 @@ mod bus;
 mod device;
 mod ids;
 mod node;
+mod peer;
 pub mod port;
 pub mod root;
 pub mod routing;
 pub mod switch;
 
 pub use aer::ErrorMessage;
-pub use device::PciDevice;
+pub use device::{PciDevice, Slot};
 pub(crate) use ids::{DOWNSTREAM_PORT, HOST_BRIDGE, ROOT_PORT, UPSTREAM_PORT};
 pub use node::Node;
+pub use peer::Peer;
 
 #[cfg(test)]
 mod tests;

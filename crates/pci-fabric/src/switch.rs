@@ -1,13 +1,10 @@
 use crate::bridge::Bridge;
 use crate::bus::Bus;
-use crate::port::{self, Port, Status};
-use crate::{DOWNSTREAM_PORT, ErrorMessage, Node, PciDevice, UPSTREAM_PORT, routing};
-use metrics::Count;
+use crate::port::{Port, Status};
+use crate::{DOWNSTREAM_PORT, ErrorMessage, UPSTREAM_PORT, routing};
 use pci::config_space::PortType;
-use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
+use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use std::fmt::Debug;
-use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a
 /// hot-plug slot named `<id>.<n>`.
@@ -38,6 +35,10 @@ impl<C: Debug + Send + 'static> Switch<C> {
         }
     }
 
+    pub(crate) fn remove(self) {
+        self.ports.remove();
+    }
+
     pub(crate) fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
         let last = match u8::try_from(next) {
             Ok(internal) => self.ports.number_buses(internal, next),
@@ -56,20 +57,22 @@ impl<C: Debug + Send + 'static> Switch<C> {
     }
 
     pub(crate) fn routing(&self) -> routing::Node {
-        let ports = self.ports.0.iter().filter_map(Node::routing);
         routing::Node::Switch {
             upstream: self.upstream.routing(),
-            ports: ports.collect(),
+            ports: self.ports.routing(),
         }
     }
 
     pub(crate) fn ports(&self, out: &mut Vec<Status>) {
         self.ports.ports(self.upstream.secondary(), out);
     }
-}
 
-impl<C: Debug + Send + 'static> PciDevice for Switch<C> {
-    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+    pub(crate) fn config_request(
+        &mut self,
+        to: ConfigRequest,
+        off: u16,
+        access: Access<'_>,
+    ) -> bool {
         match to {
             ConfigRequest::Type0 { function: 0, .. } => {
                 if self.upstream.access(off, access) {
@@ -85,37 +88,17 @@ impl<C: Debug + Send + 'static> PciDevice for Switch<C> {
         }
     }
 
-    fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool {
-        self.upstream.forwards(addr) && self.ports.memory_request(addr, access)
-    }
-
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.upstream.reset();
         self.ports.reset();
     }
 
-    fn doorbells(&self, out: &mut Vec<Doorbell>) {
-        let from = out.len();
-        self.ports.doorbells(out);
-        port::forwarded(&self.upstream, out, from);
-    }
-
-    fn requesters(&self, _at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        if let Some(bus) = self.upstream.secondary() {
-            self.ports.requesters(bus, out);
-        }
-    }
-
-    fn counts(&self, out: &mut Vec<Count>) {
-        self.ports.counts(out);
-    }
-
-    fn set_forwarded(&mut self, forwarded: bool) {
+    pub(crate) fn set_forwarded(&mut self, forwarded: bool) {
         self.ports
             .set_forwarded(forwarded && self.upstream.bus_master());
     }
 
-    fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
+    pub(crate) fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
         let mut received = Vec::new();
         if let Some(bus) = self.upstream.secondary() {
             self.ports.route_errors(bus, &mut received);

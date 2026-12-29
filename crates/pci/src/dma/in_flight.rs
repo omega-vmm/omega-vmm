@@ -43,10 +43,11 @@ const fn parity(epoch: u64) -> usize {
     (epoch % 2) as usize
 }
 
-/// The I/O in flight through one `Memory`, on cache lines of its own.
+/// The I/O in flight through one `Memory`, or by one device, on cache lines
+/// of its own.
 #[derive(Debug, Default)]
 #[repr(align(128))]
-pub(super) struct Readers {
+pub struct Readers {
     epochs: Mutex<Epochs>,
     /// No I/O of some epoch is left.
     drained: Condvar,
@@ -60,7 +61,8 @@ struct Epochs {
 }
 
 impl Readers {
-    pub(super) fn begin(self: &Arc<Self>) -> InFlight {
+    /// Begins I/O, which looks up what it uses once this returns.
+    pub fn begin(self: &Arc<Self>) -> InFlight {
         let mut epochs = self.epochs.lock().unwrap();
         let epoch = epochs.now;
         epochs.count[parity(epoch)] += 1;
@@ -72,7 +74,7 @@ impl Readers {
 
     /// Waits for the I/O that has begun. Not for two changes at once: the
     /// epoch before this one is to have none left.
-    fn synchronize(&self) {
+    pub fn synchronize(&self) {
         let mut epochs = self.epochs.lock().unwrap();
         let before = parity(epochs.now);
         epochs.now += 1;
