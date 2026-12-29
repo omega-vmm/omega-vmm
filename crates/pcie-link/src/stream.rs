@@ -61,9 +61,17 @@ impl Stream {
 
     /// Has a write fail that finds no room for this long.
     pub(crate) fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
-        match self {
+        let set = match self {
             Self::Unix(s) => s.set_write_timeout(Some(timeout)),
             Self::Tcp(s) => s.set_write_timeout(Some(timeout)),
+        };
+        match set {
+            // macOS has it that the far end has closed the connection: a
+            // write fails at once, and a read says so.
+            Err(e) if cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput => {
+                Ok(())
+            }
+            set => set,
         }
     }
 
@@ -102,5 +110,18 @@ impl Write for Stream {
             Self::Unix(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_whose_far_end_has_closed_takes_a_timeout() {
+        let (near, far) = UnixStream::pair().unwrap();
+        drop(far);
+        let near = Stream::Unix(near);
+        near.set_write_timeout(Duration::from_secs(1)).unwrap();
     }
 }
