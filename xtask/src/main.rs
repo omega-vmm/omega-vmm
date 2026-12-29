@@ -89,13 +89,17 @@ fn lint() -> Result<()> {
 }
 
 fn clippy(target: Option<&str>) -> Result<()> {
-    let mut command = at_top("cargo");
-    // The tests that boot guests are no target unless named.
-    command.args(["clippy", "--all-targets", "--test", "vm"]);
-    if let Some(target) = target {
-        command.args(["--target", target]);
+    // The tests that boot guests are no target unless named, and with
+    // --all-targets not even then.
+    for targets in [&["--all-targets"][..], &["--test", "vm"]] {
+        let mut command = at_top("cargo");
+        command.arg("clippy").args(targets);
+        if let Some(target) = target {
+            command.args(["--target", target]);
+        }
+        run(command.args(["--", "-D", "warnings"]))?;
     }
-    run(command.args(["--", "-D", "warnings"]))
+    Ok(())
 }
 
 fn fuzz(seconds: u32) -> Result<()> {
