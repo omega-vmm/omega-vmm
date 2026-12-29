@@ -106,7 +106,8 @@ pub(super) fn write(mem: &GuestMemoryMmap, ram: &[Range<u64>], rsdp: u64) -> Res
         .collect();
     let vendor = put(&vendor)?.start;
     // Version 1, length 8, and the services there are, or Linux would call
-    // the others too. SetTime is not one, but Linux has no clock without.
+    // the others too. SetTime only returns EFI_UNSUPPORTED, but is named:
+    // Linux 6.8 has rtc-efi, its clock, only if both of them are.
     let rt_properties = put(&[1, 0, 8, 0, GET_TIME | SET_TIME, 0, 0, 0])?.start;
     let mut configuration = Vec::new();
     for (guid, at) in [(ACPI_20_TABLE, rsdp), (RT_PROPERTIES_TABLE, rt_properties)] {
