@@ -18,7 +18,7 @@ use super::{
 use event::epoll::EventSet;
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
-use socket::Socket;
+use socket::{OwnPath, Socket};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
@@ -89,6 +89,9 @@ pub struct Net {
     mac: [u8; 6],
     /// One per queue pair.
     links: Vec<Arc<Link>>,
+    /// Not in the link: that may drop on its worker, which may not remove
+    /// files.
+    _own: Option<OwnPath>,
     /// False for a socket standing in for a tap, which has no offloads.
     tap: bool,
     queue_max_sizes: Vec<u16>,
@@ -106,6 +109,14 @@ enum Link {
 }
 
 impl Link {
+    /// What its worker is.
+    const fn thread(&self) -> Thread {
+        match self {
+            Self::Tap(_) => Thread::Net,
+            Self::Socket(_) => Thread::NetSocket,
+        }
+    }
+
     /// How much of what is in guest memory it does not carry.
     const fn skipped(&self) -> usize {
         match self {
@@ -205,9 +216,12 @@ impl Net {
     /// On the Unix datagram socket at `path`, which its other end has bound,
     /// from one in the same directory.
     pub fn socket(path: &Path, mac: [u8; 6]) -> io::Result<Self> {
-        let link = Link::Socket(Socket::connect(path)?);
+        let (socket, own) = Socket::connect(path)?;
         let name = path.display().to_string();
-        Ok(Self::on(name, mac, vec![link], false))
+        Ok(Self {
+            _own: Some(own),
+            ..Self::on(name, mac, vec![Link::Socket(socket)], false)
+        })
     }
 
     fn on(name: String, mac: [u8; 6], links: Vec<Link>, tap: bool) -> Self {
@@ -220,6 +234,7 @@ impl Net {
             mac,
             counts: links.iter().map(|_| Arc::default()).collect(),
             links: links.into_iter().map(Arc::new).collect(),
+            _own: None,
             tap,
             queue_max_sizes,
         }
@@ -317,7 +332,7 @@ impl VirtioDevice for Net {
                 iovecs: IoVecs::default(),
                 counts: Arc::clone(&self.counts[n]),
             };
-            workers.spawn(Thread::Net, format!("net{n}"), pair)?;
+            workers.spawn(link.thread(), format!("net{n}"), pair)?;
         }
         if let Some(vq) = queues.next() {
             workers.spawn(Thread::NetCtrl, "net-ctrl".into(), Ctrl { vq, steering })?;

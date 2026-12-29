@@ -44,8 +44,10 @@ pub enum Thread {
     /// The virtio-iommu, which maps DMA for devices bound to vfio-pci or
     /// over vfio-user.
     Iommu,
-    /// A virtio-net queue pair.
+    /// A virtio-net queue pair on a tap.
     Net,
+    /// A virtio-net queue pair on a Unix datagram socket.
+    NetSocket,
     /// The virtio-net control queue.
     NetCtrl,
     /// virtio-vsock.

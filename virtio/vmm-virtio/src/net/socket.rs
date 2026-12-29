@@ -38,12 +38,11 @@ pub(super) struct Socket {
     path: PathBuf,
     /// While the other end is gone, when this last tried to connect.
     gone: Mutex<Option<Instant>>,
-    _own: OwnPath,
 }
 
-/// The path this end is bound to, removed when this drops.
+/// The path a `Socket` is bound to, removed when this drops.
 #[derive(Debug)]
-struct OwnPath(PathBuf);
+pub(super) struct OwnPath(PathBuf);
 
 impl Drop for OwnPath {
     fn drop(&mut self) {
@@ -53,7 +52,7 @@ impl Drop for OwnPath {
 
 impl Socket {
     /// Connects to `path`, from a path beside it that no other has.
-    pub(super) fn connect(path: &Path) -> io::Result<Self> {
+    pub(super) fn connect(path: &Path) -> io::Result<(Self, OwnPath)> {
         let at = |path: &Path| {
             let path = path.display().to_string();
             move |e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}"))
@@ -81,15 +80,15 @@ impl Socket {
             fd: socket,
             path: path.to_owned(),
             gone: Mutex::new(None),
-            _own: own,
         };
         new.greet().map_err(at(path))?;
-        Ok(new)
+        Ok((new, own))
     }
 
     fn greet(&self) -> io::Result<()> {
         self.fd.connect(&self.path)?;
-        self.fd.send(HELLO).map(|_| ())
+        // Not std's `send`, which does not say what system call it makes.
+        socket2::SockRef::from(&self.fd).send(HELLO).map(|_| ())
     }
 
     /// Reads a frame into `buffers`, which have room for the longest,

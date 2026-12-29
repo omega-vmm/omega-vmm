@@ -8,18 +8,18 @@ mod arch;
 use crate::{Seccomp, Thread};
 use libc::{
     AF_UNIX, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FIONBIO, FIONREAD, PR_SET_NAME,
-    PR_SET_NO_NEW_PRIVS, SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime, SYS_clock_nanosleep,
-    SYS_clone, SYS_clone3, SYS_close, SYS_connect, SYS_epoll_create1, SYS_epoll_ctl,
-    SYS_epoll_pwait, SYS_eventfd2, SYS_exit, SYS_exit_group, SYS_fcntl, SYS_fstat, SYS_futex,
-    SYS_getdents64, SYS_getpeername, SYS_getpid, SYS_getrandom, SYS_getsockname, SYS_getsockopt,
-    SYS_gettid, SYS_gettimeofday, SYS_io_uring_enter, SYS_io_uring_register, SYS_io_uring_setup,
-    SYS_ioctl, SYS_listen, SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect, SYS_mremap, SYS_munmap,
-    SYS_newfstatat, SYS_openat, SYS_prctl, SYS_pread64, SYS_pwrite64, SYS_read, SYS_readv,
-    SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall, SYS_rseq, SYS_rt_sigaction, SYS_rt_sigprocmask,
-    SYS_rt_sigreturn, SYS_sched_getaffinity, SYS_sched_yield, SYS_seccomp, SYS_sendmmsg,
-    SYS_sendmsg, SYS_sendto, SYS_set_robust_list, SYS_setsockopt, SYS_shutdown, SYS_sigaltstack,
-    SYS_socket, SYS_statx, SYS_tgkill, SYS_tkill, SYS_uname, SYS_write, SYS_writev, TCGETS, TCSETS,
-    TIOCGWINSZ, c_long,
+    PR_SET_NO_NEW_PRIVS, SO_ERROR, SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime,
+    SYS_clock_nanosleep, SYS_clone, SYS_clone3, SYS_close, SYS_connect, SYS_epoll_create1,
+    SYS_epoll_ctl, SYS_epoll_pwait, SYS_eventfd2, SYS_exit, SYS_exit_group, SYS_fcntl, SYS_fstat,
+    SYS_futex, SYS_getdents64, SYS_getpeername, SYS_getpid, SYS_getrandom, SYS_getsockname,
+    SYS_getsockopt, SYS_gettid, SYS_gettimeofday, SYS_io_uring_enter, SYS_io_uring_register,
+    SYS_io_uring_setup, SYS_ioctl, SYS_listen, SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect,
+    SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_openat, SYS_prctl, SYS_pread64, SYS_pwrite64,
+    SYS_read, SYS_readv, SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall, SYS_rseq,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sched_getaffinity, SYS_sched_yield,
+    SYS_seccomp, SYS_sendmmsg, SYS_sendmsg, SYS_sendto, SYS_set_robust_list, SYS_setsockopt,
+    SYS_shutdown, SYS_sigaltstack, SYS_socket, SYS_statx, SYS_tgkill, SYS_tkill, SYS_uname,
+    SYS_write, SYS_writev, TCGETS, TCSETS, TIOCGWINSZ, c_long,
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -55,7 +55,7 @@ const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
 const TUNSETQUEUE: u32 = 0x4004_54d9;
 
 /// A system call allowed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
     Any(c_long),
     /// Only if the low 32 bits of argument `.1` are `.2`.
@@ -114,14 +114,16 @@ const IOMMU: &[Rule] = &[
     Any(SYS_sendmsg),
 ];
 
-/// The socket a network device may be on, `connect` being to its other end
-/// again.
-const NET: &[Rule] = &[
+const NET: &[Rule] = &[Any(SYS_readv)];
+
+/// `connect` is to the other end again, once it is back. The address is in
+/// memory, which a filter does not see, but with no `socket` it is only for
+/// sockets the VMM has open. `sendto` is `send`, with no address.
+const NET_SOCKET: &[Rule] = &[
     Any(SYS_connect),
-    Any(SYS_getsockopt),
-    Any(SYS_readv),
+    Arg(SYS_getsockopt, 2, SO_ERROR as u32),
     Any(SYS_recvmsg),
-    Any(SYS_sendto),
+    Arg(SYS_sendto, 5, 0),
 ];
 
 const NET_CTRL: &[Rule] = &[ioctl(TUNSETQUEUE)];
@@ -208,7 +210,16 @@ const VMM: &[Rule] = &[
 /// than killed.
 const OPEN: &[Rule] = &[Any(SYS_openat)];
 
-const WORKERS: [&[Rule]; 7] = [WORKER, arch::WORKER, BLK, IOMMU, NET, NET_CTRL, VSOCK];
+const WORKERS: [&[Rule]; 8] = [
+    WORKER,
+    arch::WORKER,
+    BLK,
+    IOMMU,
+    NET,
+    NET_SOCKET,
+    NET_CTRL,
+    VSOCK,
+];
 
 impl Thread {
     fn rules(self) -> Vec<Rule> {
@@ -219,6 +230,7 @@ impl Thread {
             Self::Console => &[WORKER, arch::WORKER],
             Self::Iommu => &[WORKER, arch::WORKER, IOMMU],
             Self::Net => &[WORKER, arch::WORKER, NET],
+            Self::NetSocket => &[WORKER, arch::WORKER, NET_SOCKET],
             Self::NetCtrl => &[WORKER, arch::WORKER, NET_CTRL],
             Self::Vsock => &[WORKER, arch::WORKER, VSOCK],
         };

@@ -65,6 +65,74 @@ fn the_vmm_sets_up_devices() {
     assert!(!killed("the_vmm_sets_up_devices", Thread::Vmm, call));
 }
 
+/// A tap's worker has nothing of a socket's, nor the other way around.
+#[test]
+fn a_tap_and_a_socket_differ_in_their_calls_alone() {
+    let without = |a: Thread, b: Thread| {
+        let b = b.rules();
+        let mut only = a.rules();
+        only.retain(|r| !b.contains(r));
+        only
+    };
+    assert_eq!(without(Thread::Net, Thread::NetSocket), [Any(SYS_readv)]);
+    assert_eq!(
+        without(Thread::NetSocket, Thread::Net),
+        [
+            Any(SYS_connect),
+            Arg(SYS_getsockopt, 2, SO_ERROR as u32),
+            Any(SYS_recvmsg),
+            Arg(SYS_sendto, 5, 0),
+        ]
+    );
+    for thread in [Thread::Net, Thread::NetSocket, Thread::Vcpu] {
+        assert_eq!(without(thread, Thread::Vmm), []);
+    }
+    for worker in [Thread::Net, Thread::NetSocket] {
+        assert_eq!(without(worker, Thread::Vcpu), []);
+    }
+}
+
+#[test]
+fn a_tap_worker_connects_nothing() {
+    // SAFETY: a null address of no length is refused.
+    let call = || _ = unsafe { libc::connect(-1, std::ptr::null(), 0) };
+    assert!(killed("a_tap_worker_connects_nothing", Thread::Net, call));
+}
+
+#[test]
+fn a_socket_worker_connects_again() {
+    let call = || {
+        let null = std::ptr::null_mut::<libc::c_void>();
+        let mut len = 0;
+        // SAFETY: a descriptor that is not open is refused, here and below.
+        unsafe { libc::connect(-1, null.cast(), 0) };
+        // SAFETY: as above.
+        unsafe { libc::send(-1, null, 0, 0) };
+        // SAFETY: as above.
+        unsafe { libc::getsockopt(-1, libc::SOL_SOCKET, SO_ERROR, null, &raw mut len) };
+        let mut msg = std::mem::MaybeUninit::<libc::msghdr>::zeroed();
+        // SAFETY: as above, and the C library may write to `msg`.
+        unsafe { libc::recvmsg(-1, msg.as_mut_ptr(), 0) };
+    };
+    let name = "a_socket_worker_connects_again";
+    assert!(!killed(name, Thread::NetSocket, call));
+}
+
+#[test]
+fn a_socket_worker_sends_to_no_address() {
+    let call = || {
+        let to = libc::sockaddr {
+            sa_family: AF_UNIX as u16,
+            sa_data: [0; 14],
+        };
+        let len = size_of_val(&to) as u32;
+        // SAFETY: the address is as long as `len` says.
+        unsafe { libc::sendto(-1, std::ptr::null(), 0, 0, &raw const to, len) };
+    };
+    let name = "a_socket_worker_sends_to_no_address";
+    assert!(killed(name, Thread::NetSocket, call));
+}
+
 /// As a guest starts a device: the vCPU spawns its worker.
 #[test]
 fn a_vcpu_spawns_every_worker() {
@@ -74,6 +142,7 @@ fn a_vcpu_spawns_every_worker() {
             Thread::Console,
             Thread::Iommu,
             Thread::Net,
+            Thread::NetSocket,
             Thread::NetCtrl,
             Thread::Vsock,
         ] {
