@@ -1,9 +1,8 @@
 //! What the VMM and the hypervisor count, in Prometheus's text format. The
 //! counts of vCPUs, and the hypervisor's, start again when the guest reboots.
 
-use crate::hypervisor::Statistics;
 use crate::vcpu_exits::{self, ExitDurations};
-use std::fmt::{Display, Write};
+use std::fmt::{Debug, Display, Write};
 use std::sync::{Arc, Mutex};
 use vmm_pci::{Count, Counter, Durations, Value};
 
@@ -18,9 +17,13 @@ pub(crate) struct Metrics {
 pub(crate) struct Running {
     /// Each vCPU's.
     pub exits: Vec<Arc<ExitDurations>>,
-    /// The VM's, and its vCPUs'; none that the hypervisor
-    /// does not give.
-    pub hypervisor: Vec<Statistics>,
+    /// The VM's, and its vCPUs', where the hypervisor has some.
+    pub hypervisor: Vec<Box<dyn Statistics>>,
+}
+
+/// What a hypervisor counts.
+pub(crate) trait Statistics: Debug + Send {
+    fn write(&self, out: &mut Text);
 }
 
 impl Metrics {

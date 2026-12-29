@@ -1,7 +1,7 @@
 //! KVM's part for arm64: the `GICv3`, with the `GICv2m` frame that turns
 //! devices' messages into its SPIs, and CPUs that PSCI starts and stops.
 
-use super::Handled;
+use super::{Handled, Ran};
 use crate::arch::acpi::{Conduit, Firmware};
 use crate::arch::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
 use crate::arch::topology::Topology;
@@ -243,8 +243,10 @@ impl DeviceMmio for MsiFrame {
 )]
 pub(super) fn handle(exit: VcpuExit<'_>, _: &IoManager) -> Result<Handled> {
     Ok(match exit {
-        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _) => Handled::Stop(Exit::Shutdown),
-        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _) => Handled::Stop(Exit::Reset),
+        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _) => {
+            Handled::Ran(Ran::Stop(Exit::Shutdown))
+        }
+        VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_RESET, _) => Handled::Ran(Ran::Stop(Exit::Reset)),
         VcpuExit::Unsupported(KVM_EXIT_ARM_NISV) => Handled::Inject(abort),
         exit => bail!("unhandled vCPU exit {exit:?}"),
     })

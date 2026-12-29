@@ -12,61 +12,26 @@ mod power;
 mod syndrome;
 mod vcpu;
 
-use super::{Exit, Exits, Failures, foremost};
+use super::{Failures, Memory};
 use crate::arch::acpi::{Conduit, Firmware};
-use crate::arch::layout::{self, FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
-use crate::arch::mmio64;
+use crate::arch::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use crate::arch::topology::Topology;
 use crate::devices::line::Line;
-use crate::metrics::{Metrics, Running, Text};
-use crate::vcpu_exits::{Device as Accessed, ExitDurations};
 use anyhow::{Result, bail, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
 use log::warn;
 use power::{Power, Start};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-use vcpu::{Ran, Vcpu};
-use vm_device::device_manager::IoManager;
-use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vcpu::{Seed, Shared, Vcpu};
+use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_api::config::{self, Device};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 
 /// The first macOS whose framework has a GIC.
 const MACOS: u32 = 15;
-
-/// There are none.
-#[derive(Debug)]
-pub(crate) enum Statistics {}
-
-impl Statistics {
-    #[expect(clippy::unused_self, reason = "there is none to call it on")]
-    pub(crate) const fn write(&self, _: &mut Text) {}
-}
-
-/// Refuses what this host cannot do for `vm`.
-pub(crate) fn check_host(vm: &config::Vm, seccomp: Seccomp) -> Result<()> {
-    ensure!(
-        seccomp == Seccomp::Off,
-        "--seccomp: macOS has no system call filters"
-    );
-    ensure!(
-        !vm.shared_memory,
-        "--shared-memory: vfio-user and VFIO devices need Linux"
-    );
-    if let Some(dev) = vm.pci.iter().find(|d| Device::maps_memory(d)) {
-        bail!("{dev}: vfio-user and VFIO devices need Linux");
-    }
-    Ok(())
-}
 
 /// The doorbells, each by its address.
 type Doorbells = Arc<RwLock<BTreeMap<u64, Arc<EventFd>>>>;
@@ -84,19 +49,28 @@ pub(crate) struct Vm {
     ipa_bits: u32,
     el2: bool,
     topology: Topology,
-    pub mem: GuestMemoryMmap,
-    pub mmio64: Range<u64>,
+    memory: Memory,
 }
 
-impl Vm {
-    /// With `size` bytes of RAM, which nothing else can map. The guest has
-    /// EL2 only if `nested`.
-    pub(crate) fn new(
-        size: u64,
-        _shared: bool,
-        nested: Option<bool>,
-        topology: Topology,
-    ) -> Result<Self> {
+impl super::Vm for Vm {
+    type Vcpu = Vcpu;
+
+    fn check_host(vm: &config::Vm, seccomp: Seccomp) -> Result<()> {
+        ensure!(
+            seccomp == Seccomp::Off,
+            "--seccomp: macOS has no system call filters"
+        );
+        ensure!(
+            !vm.shared_memory,
+            "--shared-memory: vfio-user and VFIO devices need Linux"
+        );
+        if let Some(dev) = vm.pci.iter().find(|d| Device::maps_memory(d)) {
+            bail!("{dev}: vfio-user and VFIO devices need Linux");
+        }
+        Ok(())
+    }
+
+    fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self> {
         let version = host::version()?;
         ensure!(
             version >= MACOS,
@@ -124,14 +98,7 @@ impl Vm {
             ffi::hv_vm_config_get_max_ipa_size,
             "the guest's address size",
         )?;
-        let mmio64 = mmio64(ipa_bits);
-        let ram = layout::ram(size);
-        ensure!(
-            ram.iter().all(|r| r.end <= mmio64.start),
-            "the VM's memory does not fit below its devices', at {} GiB",
-            mmio64.start >> 30
-        );
-        let mem = guest_ram::private(&ram)?;
+        let memory = Memory::new(size, shared, ipa_bits)?;
         let vm = Self {
             machine: Arc::new(RwLock::new(Machine(false))),
             doorbells: Arc::default(),
@@ -139,13 +106,96 @@ impl Vm {
             ipa_bits,
             el2,
             topology,
-            mem,
-            mmio64,
+            memory,
         };
         vm.create(&mut vm.machine.write().unwrap())?;
         Ok(vm)
     }
 
+    fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    fn firmware(&self) -> Firmware {
+        Firmware {
+            conduit: if self.el2 { Conduit::Smc } else { Conduit::Hvc },
+            // An Apple CPU has two.
+            unified_l1: false,
+        }
+    }
+
+    fn irq(&self) -> Irq {
+        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
+        Irq::new(move |addr, data| {
+            let machine = machine.read().unwrap();
+            if machine.0 {
+                // SAFETY: it takes any message, and there is a VM.
+                let result = unsafe { ffi::hv_gic_send_msi(addr, data) };
+                if let Err(e) = check(result, "sending it") {
+                    bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
+                }
+            }
+        })
+    }
+
+    fn io_events(&self) -> IoEvents {
+        let doorbells = Arc::clone(&self.doorbells);
+        IoEvents::new(move |d, on| {
+            let mut doorbells = doorbells.write().unwrap();
+            if on {
+                doorbells.insert(d.addr, Arc::clone(&d.fd));
+            } else if doorbells
+                .get(&d.addr)
+                .is_some_and(|fd| Arc::ptr_eq(fd, &d.fd))
+            {
+                doorbells.remove(&d.addr);
+            }
+        })
+    }
+
+    /// Raising it waits only for a reset, during which there are no vCPUs.
+    fn line(&self, irq: u32) -> Result<Line> {
+        let machine = Arc::clone(&self.machine);
+        Ok(Line::new(move || {
+            let machine = machine.read().unwrap();
+            if machine.0 {
+                // SAFETY: it takes any number, and there is a VM.
+                let result = unsafe { ffi::hv_gic_set_spi(irq, true) };
+                if let Err(e) = check(result, "raising an interrupt") {
+                    warn!("{e}");
+                }
+            }
+        }))
+    }
+
+    fn vcpus(&self, entry: u64) -> Result<Vec<Seed>> {
+        let start = Start {
+            entry,
+            context: FDT.start,
+        };
+        let count = self.topology.count();
+        let shared = Arc::new(Shared {
+            doorbells: Arc::clone(&self.doorbells),
+            power: Power::new(count, start),
+            undefined: Mutex::default(),
+        });
+        let seed = |n| Seed {
+            n,
+            el2: self.el2,
+            shared: Arc::clone(&shared),
+        };
+        Ok((0..count).map(seed).collect())
+    }
+
+    fn reset(&self) -> Result<()> {
+        let mut machine = self.machine.write().unwrap();
+        machine.destroy()?;
+        self.create(&mut machine)
+    }
+}
+
+impl Vm {
+    /// Makes the process's VM, which must have none.
     fn create(&self, machine: &mut Machine) -> Result<()> {
         let config = Config::new(ffi::hv_vm_config_create, "a VM's configuration")?;
         config.set(ffi::hv_vm_config_set_ipa_size, self.ipa_bits)?;
@@ -174,7 +224,7 @@ impl Vm {
         check(set, "the MSIs' interrupts")?;
         // SAFETY: as above.
         check(unsafe { ffi::hv_gic_create(gic.0) }, "creating the GIC")?;
-        for r in self.mem.iter() {
+        for r in self.memory.ram.iter() {
             // SAFETY: the mapping is RAM's alone, and `drop` destroys the VM
             // before it goes.
             let mapped = unsafe {
@@ -188,143 +238,6 @@ impl Vm {
             check(mapped, "mapping the VM's memory")?;
         }
         Ok(())
-    }
-
-    /// Resets all but the RAM, by a new VM. Its vCPUs must have stopped.
-    pub(crate) fn reset(&self) -> Result<()> {
-        let mut machine = self.machine.write().unwrap();
-        machine.destroy()?;
-        self.create(&mut machine)
-    }
-
-    /// How firmware describes the VM, where that is the hypervisor's to say.
-    pub(crate) const fn firmware(&self) -> Firmware {
-        Firmware {
-            conduit: if self.el2 { Conduit::Smc } else { Conduit::Hvc },
-            // An Apple CPU has two.
-            unified_l1: false,
-        }
-    }
-
-    pub(crate) fn irq(&self) -> Irq {
-        let (machine, bad) = (Arc::clone(&self.machine), Arc::clone(&self.bad_msis));
-        Irq::new(move |addr, data| {
-            let machine = machine.read().unwrap();
-            if machine.0 {
-                // SAFETY: it takes any message, and there is a VM.
-                let result = unsafe { ffi::hv_gic_send_msi(addr, data) };
-                if let Err(e) = check(result, "sending it") {
-                    bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
-                }
-            }
-        })
-    }
-
-    /// The framework's devices are all its own.
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "another hypervisor has some for the VMM"
-    )]
-    pub(crate) const fn register(&self, _: &mut IoManager) -> Result<()> {
-        Ok(())
-    }
-
-    /// Doorbells that a vCPU's write signals before any lock of the devices.
-    pub(crate) fn io_events(&self) -> IoEvents {
-        let doorbells = Arc::clone(&self.doorbells);
-        IoEvents::new(move |d, on| {
-            let mut doorbells = doorbells.write().unwrap();
-            if on {
-                doorbells.insert(d.addr, Arc::clone(&d.fd));
-            } else if doorbells
-                .get(&d.addr)
-                .is_some_and(|fd| Arc::ptr_eq(fd, &d.fd))
-            {
-                doorbells.remove(&d.addr);
-            }
-        })
-    }
-
-    /// Interrupt `irq`. Only a reset, which no vCPU is there for, keeps one
-    /// that raises it waiting.
-    #[expect(clippy::unnecessary_wraps, reason = "another hypervisor can fail")]
-    pub(crate) fn line(&self, irq: u32) -> Result<Line> {
-        let machine = Arc::clone(&self.machine);
-        Ok(Line::new(move || {
-            let machine = machine.read().unwrap();
-            if machine.0 {
-                // SAFETY: it takes any number, and there is a VM.
-                let result = unsafe { ffi::hv_gic_set_spi(irq, true) };
-                if let Err(e) = check(result, "raising an interrupt") {
-                    warn!("{e}");
-                }
-            }
-        }))
-    }
-
-    /// Runs the vCPUs until one fails or a device sends on `exit`, and stops
-    /// them. vCPU 0, the boot CPU, starts at `entry`.
-    pub(crate) fn run(
-        &self,
-        entry: u64,
-        io: &Arc<IoManager>,
-        (tx, rx): &Exits,
-        _: Seccomp,
-        metrics: Option<&Metrics>,
-    ) -> Result<Exit> {
-        let count = self.topology.count();
-        let shared = Arc::new(Shared {
-            io: Arc::clone(io),
-            doorbells: Arc::clone(&self.doorbells),
-            power: Power::new(count),
-            stop: AtomicBool::new(false),
-            undefined: Mutex::default(),
-        });
-        let mut vcpus = Vcpus {
-            shared: Arc::clone(&shared),
-            threads: Vec::new(),
-        };
-        let mut exits = Vec::new();
-        if metrics.is_some() {
-            exits.resize_with(count.into(), Arc::<ExitDurations>::default);
-        }
-        for n in 0..count {
-            let (tx, shared, el2) = (tx.clone(), Arc::clone(&shared), self.el2);
-            let exits = exits.get(usize::from(n)).map(Arc::clone);
-            let (made, id) = mpsc::channel();
-            let run = move || {
-                let exit = run_vcpu(n, el2, &made, &shared, exits.as_deref());
-                if let Some(exit) = exit.transpose() {
-                    drop(tx.send(exit));
-                }
-            };
-            let thread = thread::Builder::new().name(format!("vcpu{n}")).spawn(run)?;
-            vcpus.threads.push((thread, None));
-            // One at a time, so that the GIC has them in order. One that
-            // fails says why on `tx`.
-            let Ok(id) = id.recv() else { break };
-            vcpus.threads[usize::from(n)].1 = Some(id);
-        }
-        if let Some(metrics) = metrics {
-            metrics.set(Some(Running {
-                exits,
-                hypervisor: Vec::new(),
-            }));
-        }
-        let start = Start {
-            entry,
-            context: FDT.start,
-        };
-        if vcpus.threads.iter().all(|(_, id)| id.is_some()) {
-            shared.power.on(0, start);
-        }
-        let exit = rx.recv()?;
-        drop(vcpus);
-        if let Some(metrics) = metrics {
-            metrics.set(None);
-        }
-        foremost(exit, rx)
     }
 }
 
@@ -346,98 +259,6 @@ impl Drop for Vm {
         if let Err(e) = destroyed {
             warn!("{e}");
         }
-    }
-}
-
-/// What the vCPUs' threads have in common.
-struct Shared {
-    io: Arc<IoManager>,
-    doorbells: Doorbells,
-    power: Power,
-    stop: AtomicBool,
-    /// The system registers the guest was told are undefined, read or
-    /// written.
-    undefined: Mutex<BTreeSet<(u16, bool)>>,
-}
-
-/// The vCPUs' threads, each with its vCPU's ID once it has one; stopped when
-/// dropped.
-struct Vcpus {
-    shared: Arc<Shared>,
-    threads: Vec<(JoinHandle<()>, Option<u64>)>,
-}
-
-impl Drop for Vcpus {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.power.stop();
-        for (thread, id) in &self.threads {
-            // One that is not in the guest exits as it next enters; but one
-            // that is gone, or fails, does not.
-            while !thread.is_finished() {
-                if let Some(id) = id {
-                    // SAFETY: it reads the one ID, which may be of none.
-                    unsafe { ffi::hv_vcpus_exit(ptr::from_ref(id), 1) };
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-        for (thread, _) in self.threads.drain(..) {
-            // A thread that panics aborts the VMM.
-            drop(thread.join());
-        }
-    }
-}
-
-/// Makes vCPU `n`, sends its ID and runs it until it stops the VM; None if
-/// told to stop. Times each access it exits for, given `exits`.
-fn run_vcpu(
-    n: u8,
-    el2: bool,
-    made: &Sender<u64>,
-    shared: &Shared,
-    exits: Option<&ExitDurations>,
-) -> Result<Option<Exit>> {
-    let mut vcpu = Vcpu::new(n, el2)?;
-    made.send(vcpu.id())?;
-    while let Some(start) = shared.power.wait(n) {
-        vcpu.start(start)?;
-        loop {
-            let exit = vcpu.run()?;
-            if shared.stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let started = exits.map(|exits| (exits, Instant::now()));
-            let ran = vcpu.handle(&exit, shared)?;
-            match ran {
-                Ran::Access(device, access) => {
-                    if let Some((exits, started)) = started {
-                        exits.record(device, access, started.elapsed());
-                    }
-                }
-                Ran::Canceled | Ran::Nothing => {}
-                Ran::Off => break,
-                Ran::Stop(exit) => return Ok(Some(exit)),
-            }
-        }
-    }
-    Ok(None)
-}
-
-impl Shared {
-    fn write(&self, addr: u64, data: &[u8]) -> Accessed {
-        let doorbells = self.doorbells.read().unwrap();
-        if let Some(fd) = doorbells.get(&addr) {
-            // It fails only when it has more to say than it can count.
-            drop(fd.write(1));
-            return Accessed::at_address(addr, true);
-        }
-        drop(doorbells);
-        super::mmio_write(&self.io, addr, data)
-    }
-
-    fn read(&self, addr: u64, data: &mut [u8]) -> Accessed {
-        super::mmio_read(&self.io, addr, data)
     }
 }
 

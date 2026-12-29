@@ -6,7 +6,7 @@ mod boot;
 #[path = "x86_64/cpuid.rs"]
 mod cpuid;
 
-use super::Handled;
+use super::{Handled, Ran};
 use crate::arch::acpi::Firmware;
 use crate::arch::boot::registers;
 use crate::arch::topology::Topology;
@@ -109,22 +109,22 @@ pub(super) fn register(_: &mut IoManager, _: Irq) -> Result<()> {
     reason = "KVM has exits of every architecture"
 )]
 pub(super) fn handle(exit: VcpuExit<'_>, io: &IoManager) -> Result<Handled> {
-    Ok(match exit {
+    Ok(Handled::Ran(match exit {
         VcpuExit::IoIn(port, data) => {
             let claimed = io.pio_read(PioAddress(port), data).is_ok();
             if !claimed {
                 data.fill(0xff);
             }
-            Handled::Access(Device::at_port(port, claimed), Access::Read)
+            Ran::Access(Device::at_port(port, claimed), Access::Read)
         }
         VcpuExit::IoOut(port, data) => {
             let claimed = io.pio_write(PioAddress(port), data).is_ok();
             if !claimed {
                 debug!("unhandled out {port:#x} {data:x?}");
             }
-            Handled::Access(Device::at_port(port, claimed), Access::Write)
+            Ran::Access(Device::at_port(port, claimed), Access::Write)
         }
-        VcpuExit::Shutdown => Handled::Stop(Exit::Reset),
+        VcpuExit::Shutdown => Ran::Stop(Exit::Reset),
         exit => bail!("unhandled vCPU exit {exit:?}"),
-    })
+    }))
 }

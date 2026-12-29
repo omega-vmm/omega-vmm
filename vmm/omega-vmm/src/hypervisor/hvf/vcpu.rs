@@ -1,16 +1,20 @@
 //! One vCPU: its registers, and what the VMM does of each instruction that
 //! exits.
 
-use super::Shared;
+use super::Doorbells;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
-use super::power::{Outcome, Start};
+use super::power::{Outcome, Power, Start};
 use super::syndrome::{self, Abort, Class, Owner, SysReg};
 use crate::arch::topology::mpidr;
-use crate::hypervisor::Exit;
+use crate::hypervisor::{self, Ran, mmio_read, mmio_write};
 use crate::vcpu_exits::{Access, Device};
 use anyhow::{Result, bail};
 use log::{debug, warn};
+use std::collections::BTreeSet;
 use std::ptr;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use vm_device::device_manager::IoManager;
 
 const MPIDR_EL1: u16 = 0xc005;
 const ID_AA64PFR1_EL1: u16 = 0xc021;
@@ -72,33 +76,47 @@ const EL2: ExceptionRegs = ExceptionRegs {
     mode: EL2H,
 };
 
-/// What came of running the guest.
+/// What the vCPUs have in common.
 #[derive(Debug)]
-pub(super) enum Ran {
-    /// Told to, by `hv_vcpus_exit`.
-    Canceled,
-    /// An access to `device`, or none that is one.
-    Access(Device, Access),
-    Nothing,
-    /// The CPU is off.
-    Off,
-    Stop(Exit),
+pub(super) struct Shared {
+    pub doorbells: Doorbells,
+    pub power: Power,
+    /// The system registers the guest was told are undefined, read or
+    /// written.
+    pub undefined: Mutex<BTreeSet<(u16, bool)>>,
 }
+
+/// vCPU `n` of the VM there is, with EL2 if the VM has it.
+#[derive(Debug)]
+pub(crate) struct Seed {
+    pub(super) n: u8,
+    pub(super) el2: bool,
+    pub(super) shared: Arc<Shared>,
+}
+
+/// What stops a vCPU: its ID, and where it waits while off.
+#[derive(Debug)]
+pub(crate) struct Kicker(u64, Arc<Shared>);
 
 /// A vCPU, which only the thread that made it can use.
 #[derive(Debug)]
-pub(super) struct Vcpu {
+pub(crate) struct Vcpu {
     id: u64,
     exit: *const RawExit,
     n: u8,
     el2: bool,
+    /// Until PSCI turns it on.
+    off: bool,
     /// The registers a CPU needs reset to start again.
     reset: Vec<(u16, u64)>,
+    shared: Arc<Shared>,
 }
 
-impl Vcpu {
-    /// vCPU `n` of the VM there is, with EL2 if the VM has it.
-    pub(super) fn new(n: u8, el2: bool) -> Result<Self> {
+impl hypervisor::Vcpu for Vcpu {
+    type Seed = Seed;
+    type Kicker = Kicker;
+
+    fn new(Seed { n, el2, shared }: Seed) -> Result<Self> {
         let (mut id, mut exit) = (0, ptr::null());
         // SAFETY: it writes the ID and where the exits will be, and takes
         // no configuration.
@@ -109,7 +127,9 @@ impl Vcpu {
             exit,
             n,
             el2,
+            off: true,
             reset: Vec::new(),
+            shared,
         };
         vcpu.set_sys_reg(MPIDR_EL1, MPIDR_RES1 | mpidr(n))?;
         // The framework shows SME to a guest whose EL2 has not its registers,
@@ -130,13 +150,35 @@ impl Vcpu {
         Ok(vcpu)
     }
 
-    pub(super) const fn id(&self) -> u64 {
-        self.id
+    fn kicker(&self) -> Kicker {
+        Kicker(self.id, Arc::clone(&self.shared))
     }
 
+    fn run(&mut self, io: &IoManager, exited: impl FnOnce()) -> Result<Ran> {
+        if self.off {
+            let Some(start) = self.shared.power.wait(self.n) else {
+                return Ok(Ran::Nothing);
+            };
+            self.start(start)?;
+            self.off = false;
+        }
+        let exit = self.enter()?;
+        exited();
+        self.handle(&exit, io)
+    }
+
+    fn kick(Kicker(id, shared): &Kicker, _: &JoinHandle<()>) {
+        shared.power.stop();
+        // One that is not in the guest exits as it next enters.
+        // SAFETY: it reads the one ID, which may be of none.
+        unsafe { ffi::hv_vcpus_exit(ptr::from_ref(id), 1) };
+    }
+}
+
+impl Vcpu {
     /// As a CPU is that firmware starts: at the highest exception level it
     /// has, with its MMU and interrupts off.
-    pub(super) fn start(&self, start: Start) -> Result<()> {
+    fn start(&self, start: Start) -> Result<()> {
         for &(reg, value) in &self.reset {
             self.set_sys_reg(reg, value)?;
         }
@@ -146,9 +188,8 @@ impl Vcpu {
         self.set_reg(0, start.context)
     }
 
-    /// Runs the guest until it exits; `handle` then does what the exit is
-    /// for.
-    pub(super) fn run(&mut self) -> Result<RawExit> {
+    /// Runs the guest until it exits.
+    fn enter(&mut self) -> Result<RawExit> {
         // SAFETY: the vCPU is this thread's.
         check(unsafe { ffi::hv_vcpu_run(self.id) }, "running a vCPU")?;
         // SAFETY: the framework keeps it as long as the vCPU, and writes it
@@ -156,14 +197,14 @@ impl Vcpu {
         Ok(unsafe { self.exit.read() })
     }
 
-    pub(super) fn handle(&self, exit: &RawExit, shared: &Shared) -> Result<Ran> {
+    fn handle(&mut self, exit: &RawExit, io: &IoManager) -> Result<Ran> {
         match exit.reason {
-            ffi::EXIT_CANCELED => return Ok(Ran::Canceled),
+            ffi::EXIT_CANCELED => return Ok(Ran::Nothing),
             ffi::EXIT_EXCEPTION => {}
             reason => bail!("unhandled vCPU exit {reason}"),
         }
         match syndrome::decode(exit.syndrome) {
-            Class::Access(access) => self.access(exit.physical_address, access, shared),
+            Class::Access(access) => self.access(exit.physical_address, access, io),
             Class::Abort(abort) => {
                 if abort == Abort::CacheMaintenance {
                     self.advance()?;
@@ -185,14 +226,14 @@ impl Vcpu {
                     self.set_reg(0, u64::MAX)?;
                     return Ok(Ran::Nothing);
                 }
-                self.call(shared)
+                self.call()
             }
             Class::Smc => {
                 self.advance()?;
-                self.call(shared)
+                self.call()
             }
             Class::SysReg(access) => {
-                self.sys_reg_access(access, exit, shared)?;
+                self.sys_reg_access(access, exit)?;
                 Ok(Ran::Nothing)
             }
             Class::Wait => {
@@ -209,15 +250,15 @@ impl Vcpu {
     }
 
     /// A load or store of a device's.
-    fn access(&self, addr: u64, access: syndrome::Access, shared: &Shared) -> Result<Ran> {
+    fn access(&self, addr: u64, access: syndrome::Access, io: &IoManager) -> Result<Ran> {
         let mut data = [0; 8];
         let data = &mut data[..access.size];
         let ran = if access.write {
             let value = self.general(access.reg)?.to_le_bytes();
             data.copy_from_slice(&value[..access.size]);
-            Ran::Access(shared.write(addr, data), Access::Write)
+            Ran::Access(self.write(io, addr, data), Access::Write)
         } else {
-            let device = shared.read(addr, data);
+            let device = mmio_read(io, addr, data);
             self.set_general(access.reg, access.extend(data))?;
             Ran::Access(device, Access::Read)
         };
@@ -225,17 +266,33 @@ impl Vcpu {
         Ok(ran)
     }
 
-    fn call(&self, shared: &Shared) -> Result<Ran> {
+    /// A write of a device's, or of a doorbell, which wants no lock of the
+    /// devices.
+    fn write(&self, io: &IoManager, addr: u64, data: &[u8]) -> Device {
+        let doorbells = self.shared.doorbells.read().unwrap();
+        if let Some(fd) = doorbells.get(&addr) {
+            // It fails only when it has more to say than it can count.
+            drop(fd.write(1));
+            return Device::at_address(addr, true);
+        }
+        drop(doorbells);
+        mmio_write(io, addr, data)
+    }
+
+    fn call(&mut self) -> Result<Ran> {
         let mut args = [0; 4];
         for (n, arg) in (0..).zip(&mut args) {
             *arg = self.reg(n)?;
         }
-        Ok(match shared.power.call(self.n, args) {
+        Ok(match self.shared.power.call(self.n, args) {
             Outcome::Return(value) => {
                 self.set_reg(0, value.cast_unsigned())?;
                 Ran::Nothing
             }
-            Outcome::Off => Ran::Off,
+            Outcome::Off => {
+                self.off = true;
+                Ran::Nothing
+            }
             Outcome::Stop(exit) => Ran::Stop(exit),
         })
     }
@@ -244,7 +301,7 @@ impl Vcpu {
     /// is few of them. With EL2 it aborts the VMM, as of macOS 15.2, for a
     /// read of `MDRAR_EL1` or a write of `ICC_ASGI1R_EL1`, which never come
     /// here: `--nested`'s help says so. Linux does neither.
-    fn sys_reg_access(&self, access: SysReg, exit: &RawExit, shared: &Shared) -> Result<()> {
+    fn sys_reg_access(&self, access: SysReg, exit: &RawExit) -> Result<()> {
         match (access.owner(self.el2), access.write) {
             (Owner::Framework, true) => {
                 self.set_sys_reg(access.id, self.general(access.reg)?)?;
@@ -256,7 +313,7 @@ impl Vcpu {
             (Owner::Zero, false) => self.set_general(access.reg, 0)?,
             (Owner::Undefined, _) => {
                 // Once each: a guest that tries one may do so for ever.
-                let mut undefined = shared.undefined.lock().unwrap();
+                let mut undefined = self.shared.undefined.lock().unwrap();
                 if undefined.insert((access.id, access.write)) {
                     warn!("undefined {access} at {:#x}", self.reg(REG_PC)?);
                 }

@@ -1,7 +1,7 @@
 //! KVM's binary statistics of a VM and its vCPUs, whichever the host's
 //! kernel has: each says its own name, type and unit.
 
-use crate::metrics::Text;
+use crate::metrics::{Statistics, Text};
 use kvm_bindings::{
     KVM_STATS_BASE_MASK, KVM_STATS_BASE_POW2, KVM_STATS_TYPE_CUMULATIVE, KVM_STATS_TYPE_INSTANT,
     KVM_STATS_TYPE_LOG_HIST, KVM_STATS_TYPE_MASK, KVM_STATS_TYPE_PEAK, KVM_STATS_UNIT_BYTES,
@@ -23,7 +23,7 @@ const DESC: usize = 16;
 
 /// The statistics of a VM, or of each of its vCPUs.
 #[derive(Debug)]
-pub(crate) struct KvmStats {
+pub(super) struct KvmStats {
     /// Each with its samples' labels.
     files: Vec<(String, File)>,
     stats: Vec<Stat>,
@@ -54,12 +54,12 @@ struct Stat {
 }
 
 impl KvmStats {
-    pub(crate) fn vm(vm: &VmFd) -> io::Result<Self> {
+    pub(super) fn vm(vm: &VmFd) -> io::Result<Self> {
         Self::new("kvm_vm", vec![(String::new(), open(vm)?)])
     }
 
     /// By the vCPUs' numbers.
-    pub(crate) fn vcpus(vcpus: &[VcpuFd]) -> io::Result<Self> {
+    pub(super) fn vcpus(vcpus: &[VcpuFd]) -> io::Result<Self> {
         let files = (vcpus.iter().enumerate())
             .map(|(n, vcpu)| Ok((format!("vcpu=\"{n}\""), open(vcpu)?)))
             .collect::<io::Result<_>>()?;
@@ -81,8 +81,10 @@ impl KvmStats {
             data: (field(5).into(), len),
         })
     }
+}
 
-    pub(crate) fn write(&self, out: &mut Text) {
+impl Statistics for KvmStats {
+    fn write(&self, out: &mut Text) {
         let (at, len) = self.data;
         let mut values = Vec::new();
         for (labels, file) in &self.files {

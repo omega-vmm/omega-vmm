@@ -22,7 +22,7 @@ use arch::topology::Topology;
 use arch::{boot, platform};
 use device_manager::DeviceManager;
 use devices::serial::{SerialDevice, SerialInput};
-use hypervisor::{Exit, Vm as Hypervisor};
+use hypervisor::{Exit, Hypervisor, Memory, Vm as _};
 use log::{info, warn};
 use metrics::Metrics;
 use std::fs::File;
@@ -66,16 +66,17 @@ pub fn run(
         "only one of the serial port and the console can be on the terminal"
     );
     platform::check(config)?;
-    hypervisor::check_host(config, seccomp)?;
+    Hypervisor::check_host(config, seccomp)?;
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, topology, &layout::ram(config.memory.0))?;
     let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
     let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
+    let Memory { ram, mmio64 } = vm.memory();
     let device_manager = DeviceManager::new(
         vm.irq(),
-        vm.mem.clone(),
+        ram.clone(),
         vm.io_events(),
         seccomp,
         shared,
@@ -116,7 +117,7 @@ pub fn run(
 
     vm.register(&mut io)?;
     platform::register(&mut io, exit.0.clone())?;
-    platform::register_pci(&mut io, &device_manager, &vm.mmio64)?;
+    platform::register_pci(&mut io, &device_manager, mmio64)?;
 
     let io = Arc::new(io);
     let boot = || {
@@ -124,12 +125,12 @@ pub fn run(
             topology,
             numa: &nodes,
             host_bridges: device_manager.host_bridges(),
-            mmio64: vm.mmio64.clone(),
+            mmio64: mmio64.clone(),
             iommu: device_manager.iommu(),
             firmware: vm.firmware(),
         };
-        let rsdp = acpi::write(&vm.mem, platform)?;
-        let entry = boot::load(&vm.mem, config, rsdp)?;
+        let rsdp = acpi::write(ram, platform)?;
+        let entry = boot::load(ram, config, rsdp)?;
         vm.run(entry, &io, &exit, seccomp, metrics.as_deref())
     };
     let stdin = input

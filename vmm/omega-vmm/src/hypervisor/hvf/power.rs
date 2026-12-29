@@ -61,10 +61,12 @@ pub(super) struct Power {
 }
 
 impl Power {
-    /// With `count` CPUs, all off.
-    pub(super) fn new(count: u8) -> Self {
+    /// With `count` CPUs, all off but the first, which is to `start`.
+    pub(super) fn new(count: u8, start: Start) -> Self {
+        let mut cpus = vec![State::Off; count.into()];
+        cpus[0] = State::Pending(start);
         Self {
-            cpus: Mutex::new(Some(vec![State::Off; count.into()])),
+            cpus: Mutex::new(Some(cpus)),
             changed: Condvar::new(),
         }
     }
@@ -84,7 +86,7 @@ impl Power {
     }
 
     /// Starts CPU `n`, if it is off.
-    pub(super) fn on(&self, n: u8, start: Start) -> i64 {
+    fn on(&self, n: u8, start: Start) -> i64 {
         let mut cpus = self.cpus.lock().unwrap();
         let state = cpus.as_mut().and_then(|cpus| cpus.get_mut(usize::from(n)));
         let result = match state {
@@ -198,7 +200,7 @@ mod tests {
 
     #[test]
     fn a_cpu_goes_on_and_off() {
-        let power = Power::new(18);
+        let power = Power::new(18, START);
         let on = [(CPU_ON | SMC64).into(), 0x101, START.entry, START.context];
         let info = [(AFFINITY_INFO | SMC64).into(), 0x101, 0, 0];
         assert_eq!(call(&power, info), 1);
@@ -215,7 +217,7 @@ mod tests {
 
     #[test]
     fn a_cpu_that_is_not_there() {
-        let power = Power::new(2);
+        let power = Power::new(2, START);
         for target in [2, 0x100, 0x1_0000, 1 << 32, !0] {
             let on = [(CPU_ON | SMC64).into(), target, 0, 0];
             assert_eq!(call(&power, on), INVALID_PARAMETERS, "{target:#x}");
@@ -226,7 +228,8 @@ mod tests {
 
     #[test]
     fn stopping_ends_a_wait() {
-        let power = Arc::new(Power::new(1));
+        let power = Arc::new(Power::new(1, START));
+        assert_eq!(power.wait(0), Some(START));
         let waiter = Arc::clone(&power);
         let waiter = thread::spawn(move || waiter.wait(0));
         power.stop();
@@ -236,7 +239,7 @@ mod tests {
 
     #[test]
     fn what_there_is_and_is_not() {
-        let power = Power::new(1);
+        let power = Power::new(1, START);
         let features = |f: u32| call(&power, [FEATURES.into(), f.into(), 0, 0]);
         assert_eq!(call(&power, [VERSION.into(), 0, 0, 0]), VERSION_1_1);
         for f in [CPU_ON | SMC64, CPU_ON, SYSTEM_RESET, SMCCC_VERSION] {
