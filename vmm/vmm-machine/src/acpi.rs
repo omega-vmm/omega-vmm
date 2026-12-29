@@ -74,8 +74,10 @@ pub fn write<A: Arch>(mem: &GuestMemoryMmap, m: &Machine<A>, boot: Boot<A>) -> R
     A::fadt(&mut fadt, boot.firmware);
     let fadt = tables.put(&bytes(&fadt.finalize()))?;
 
+    // As far as the host bridges' _CRS: Linux takes no ECAM that covers less.
+    let last_bus = boot.host_bridges.last().map_or(0, |(_, b)| *b.end());
     let mut mcfg = MCFG::new(OEM, TABLE, 1);
-    mcfg.add_ecam(A::MAP.ecam.start, 0, 0, 255);
+    mcfg.add_ecam(A::MAP.ecam.start, 0, 0, last_bus);
     let mcfg = tables.put(&bytes(&mcfg))?;
 
     let mut xsdt = XSDT::new(OEM, TABLE, 1);

@@ -16,6 +16,8 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct RootComplex {
     roots: Vec<RootBus>,
+    /// The last bus numbered.
+    last: u8,
     cf8: u32,
     ecam: Range<u64>,
 }
@@ -59,6 +61,7 @@ impl RootComplex {
         };
         Self {
             roots: vec![bus0],
+            last: 0,
             cf8: 0,
             ecam,
         }
@@ -100,18 +103,26 @@ impl RootComplex {
         for root in &mut self.roots {
             let number = u8::try_from(next).map_err(|_| HierarchyError::NoBusNumbers)?;
             root.number = Some(number);
-            next = root.bus.number_buses(number, number.into()) + 1;
+            let last = root.bus.number_buses(number, number.into());
+            self.last = last.min(255) as u8;
+            next = last + 1;
         }
         Ok(())
     }
 
     /// Each host bridge's NUMA node and buses, once they are numbered: from
-    /// its root bus to the next host bridge's.
+    /// its root bus to the next host bridge's, or to the last that a slot
+    /// reserves. No bus is past that, and x86-64 Linux looks for 32 devices
+    /// on each it is told of, an exit each.
     pub fn host_bridges(&self) -> Vec<(u8, RangeInclusive<u8>)> {
         let numbered: Vec<(u8, u8)> = (self.roots.iter())
             .filter_map(|r| Some((r.node, r.number?)))
             .collect();
-        let ends = numbered.iter().skip(1).map(|&(_, n)| n - 1).chain([255]);
+        let ends = numbered
+            .iter()
+            .skip(1)
+            .map(|&(_, n)| n - 1)
+            .chain([self.last]);
         numbered
             .iter()
             .zip(ends)
