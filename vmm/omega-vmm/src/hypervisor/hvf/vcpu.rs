@@ -245,9 +245,13 @@ impl Vcpu {
     /// An access to a system register that the framework leaves to us.
     fn sys_reg_access(&self, access: SysReg, exit: &RawExit) -> Result<()> {
         match (access.id, access.write) {
-            // The framework has it, but does not take the guest's writes.
+            // The framework has it, but leaves the guest's accesses to us. KVM
+            // in the guest reads and writes it as it enters its own guests.
             (CNTHCTL_EL2, true) if self.el2 => {
                 self.set_sys_reg(CNTHCTL_EL2, self.general(access.reg)?)?;
+            }
+            (CNTHCTL_EL2, false) if self.el2 => {
+                self.set_general(access.reg, self.sys_reg(CNTHCTL_EL2)?)?;
             }
             // There are no limited ordering regions to turn off.
             (LORC_EL1, true) => {}
