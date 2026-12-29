@@ -314,3 +314,6 @@ fn dsdt(p: &Platform<'_>) -> Sdt {
     dsdt.append_slice(&arch::acpi::devices(topology));
     dsdt
 }
+
+#[cfg(test)]
+mod tests;

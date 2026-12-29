@@ -8,6 +8,8 @@ mod api;
 mod arch;
 mod device_manager;
 mod devices;
+#[cfg(test)]
+mod golden;
 mod hypervisor;
 mod initramfs;
 mod metrics;
