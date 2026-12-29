@@ -14,7 +14,7 @@ mod syndrome;
 mod vcpu;
 
 use super::{Exit, Exits, foremost};
-use crate::arch::acpi::Firmware;
+use crate::arch::acpi::{Conduit, Firmware};
 use crate::arch::layout::{self, FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use crate::arch::mmio64;
 use crate::arch::topology::Topology;
@@ -214,10 +214,10 @@ impl Vm {
 
     /// How firmware describes the VM, where that is the hypervisor's to say.
     pub(crate) const fn firmware(&self) -> Firmware {
-        if self.el2 {
-            Firmware::Smc
-        } else {
-            Firmware::Hvc
+        Firmware {
+            conduit: if self.el2 { Conduit::Smc } else { Conduit::Hvc },
+            // An Apple CPU has two.
+            unified_l1: false,
         }
     }
 

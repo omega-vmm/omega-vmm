@@ -28,9 +28,20 @@ const VIRTUAL_TIMER: u32 = 27;
 const EL2_TIMER: u32 = 26;
 const GIC_MAINTENANCE: u32 = 25;
 
+/// What the hypervisor has the tables say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Firmware {
+    pub conduit: Conduit,
+    /// Whether `CLIDR_EL1` has one L1 for both instructions and data, as KVM
+    /// makes up where neither needs maintenance. Linux takes the kinds of
+    /// cache from there and how many from the PPTT: if it finds fewer than
+    /// the PPTT has, it drops all that `CLIDR_EL1` lacks.
+    pub unified_l1: bool,
+}
+
 /// How the hypervisor has the guest call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Firmware {
+pub(crate) enum Conduit {
     /// PSCI by HVC.
     Hvc,
     /// PSCI by SMC: the guest has EL2, which takes an HVC itself.
@@ -38,9 +49,9 @@ pub(crate) enum Firmware {
 }
 
 pub(crate) fn fadt(fadt: &mut FADTBuilder, p: &Platform<'_>) {
-    let hvc = match p.firmware {
-        Firmware::Hvc => PSCI_USE_HVC,
-        Firmware::Smc => 0,
+    let hvc = match p.firmware.conduit {
+        Conduit::Hvc => PSCI_USE_HVC,
+        Conduit::Smc => 0,
     };
     fadt.arm_boot_arch = (PSCI_COMPLIANT | hvc).into();
 }
@@ -50,7 +61,7 @@ pub(crate) fn tables(p: &Platform<'_>) -> Vec<Vec<u8>> {
     vec![
         madt(p),
         gtdt().as_slice().to_vec(),
-        pptt(p.topology),
+        pptt(p.topology, p.firmware.unified_l1),
         spcr().as_slice().to_vec(),
     ]
 }
@@ -62,7 +73,7 @@ fn madt(p: &Platform<'_>) -> Vec<u8> {
             .cpu_interface_number(n.into())
             .acpi_processor_uid(n.into())
             .mpidr(mpidr(n));
-        if p.firmware == Firmware::Smc {
+        if p.firmware.conduit == Conduit::Smc {
             gicc = gicc.maintenance_interrupt(GIC_MAINTENANCE, Trigger::Level);
         }
         madt.add_structure(gicc);
@@ -120,7 +131,12 @@ fn gtdt() -> Sdt {
 /// socket's cores an L3: Linux balances load, and wakes, across CPUs by the
 /// last cache they share. How large they are is not known: the L3 is what
 /// the host's CPUs share, whatever that is.
-fn pptt(topology: Topology) -> Vec<u8> {
+fn pptt(topology: Topology, unified_l1: bool) -> Vec<u8> {
+    let l1: &[CacheType] = if unified_l1 {
+        &[CacheType::Unified]
+    } else {
+        &[CacheType::Data, CacheType::Instruction]
+    };
     let mut pptt = PPTT::new(OEM, TABLE, 1);
     let mut cpu = 0_u32;
     for socket in 0..topology.sockets() {
@@ -137,17 +153,18 @@ fn pptt(topology: Topology) -> Vec<u8> {
         let package = pptt.add_processor(package);
         for _ in 0..topology.cores() {
             let l2 = pptt.add_cache(cache(CacheType::Unified).to_node());
-            let l1 = [CacheType::Data, CacheType::Instruction]
-                .map(|kind| pptt.add_cache(cache(kind).next_level(&l2).to_node()));
+            let l1: Vec<_> = (l1.iter())
+                .map(|&kind| pptt.add_cache(cache(kind).next_level(&l2).to_node()))
+                .collect();
+            let with_l1 = |node| l1.iter().fold(node, ProcessorNode::add_cache);
             let node = |parent, id| ProcessorNode::new(Some(parent), id);
             if topology.threads() == 1 {
                 let core = node(&package, cpu).valid().leaf();
-                pptt.add_processor(core.add_cache(&l1[0]).add_cache(&l1[1]));
+                pptt.add_processor(with_l1(core));
                 cpu += 1;
                 continue;
             }
-            let core = node(&package, 0).add_cache(&l1[0]).add_cache(&l1[1]);
-            let core = pptt.add_processor(core);
+            let core = pptt.add_processor(with_l1(node(&package, 0)));
             for _ in 0..topology.threads() {
                 pptt.add_processor(node(&core, cpu).valid().thread().leaf());
                 cpu += 1;
@@ -241,14 +258,17 @@ impl acpi_tables::Aml for Raw {
 mod tests {
     use super::*;
 
-    fn platform(cpus: &str, firmware: Firmware) -> Platform<'static> {
+    fn platform(cpus: &str, conduit: Conduit) -> Platform<'static> {
         Platform {
             topology: Topology::new(cpus.parse().unwrap()).unwrap(),
             numa: &[],
             host_bridges: Vec::new(),
             mmio64: 0..0,
             iommu: None,
-            firmware,
+            firmware: Firmware {
+                conduit,
+                unified_l1: false,
+            },
         }
     }
 
@@ -272,7 +292,7 @@ mod tests {
 
     #[test]
     fn the_madt_has_the_gic_and_every_cpu() {
-        let table = madt(&platform("cores=17", Firmware::Hvc));
+        let table = madt(&platform("cores=17", Conduit::Hvc));
         let found = structures(&table, 44);
         let kinds: Vec<u8> = found.iter().map(|(_, s)| s[0]).collect();
         assert_eq!(kinds[..17], [0xb; 17]);
@@ -289,14 +309,14 @@ mod tests {
         ];
         assert_eq!(found[19].1, frame);
 
-        let nested = madt(&platform("1", Firmware::Smc));
+        let nested = madt(&platform("1", Conduit::Smc));
         assert_eq!(u32_at(structures(&nested, 44)[0].1, 56), 25);
     }
 
     /// The nodes above each CPU, its own first, with their flags; and the
     /// caches of each.
-    fn levels(cpus: &str) -> Vec<Vec<(u32, Vec<u32>)>> {
-        let table = pptt(platform(cpus, Firmware::Hvc).topology);
+    fn levels(cpus: &str, unified_l1: bool) -> Vec<Vec<(u32, Vec<u32>)>> {
+        let table = pptt(platform(cpus, Conduit::Hvc).topology, unified_l1);
         let nodes = structures(&table, 36);
         let node = |at: u32| nodes.iter().find(|(n, _)| *n == at as usize).unwrap().1;
         let leaf = 1 << 3;
@@ -324,7 +344,7 @@ mod tests {
         const PACKAGE: u32 = 1 << 0 | 1 << 1;
         const THREAD: u32 = 1 << 1 | 1 << 2 | 1 << 3;
         const CORE: u32 = 1 << 1 | 1 << 3;
-        let cpus = levels("sockets=2,cores=2,threads=2");
+        let cpus = levels("sockets=2,cores=2,threads=2", false);
         assert_eq!(cpus.len(), 8);
         for up in &cpus {
             let flags: Vec<u32> = up.iter().map(|(flags, _)| *flags).collect();
@@ -337,10 +357,11 @@ mod tests {
         assert_eq!(cpus[0][2], cpus[3][2], "cores share a socket");
         assert_ne!(cpus[3][2], cpus[4][2], "sockets do not share an L3");
 
-        let cpus = levels("2");
+        let cpus = levels("2", false);
         let flags: Vec<u32> = cpus[1].iter().map(|(flags, _)| *flags).collect();
         assert_eq!(flags, [CORE, PACKAGE]);
         assert_eq!(cpus[1][0].1.len(), 2);
+        assert_eq!(levels("2", true)[1][0].1.len(), 1, "one L1");
     }
 
     #[test]
@@ -359,16 +380,16 @@ mod tests {
 
     #[test]
     fn psci_is_called_as_the_guest_can() {
-        for (firmware, flags) in [(Firmware::Hvc, 3), (Firmware::Smc, 1)] {
+        for (conduit, flags) in [(Conduit::Hvc, 3), (Conduit::Smc, 1)] {
             let mut builder = FADTBuilder::new(OEM, TABLE, 1);
-            fadt(&mut builder, &platform("1", firmware));
+            fadt(&mut builder, &platform("1", conduit));
             assert_eq!(bytes(&builder.finalize())[129], flags);
         }
     }
 
     #[test]
     fn a_cpu_has_a_node_by_its_uid() {
-        let topology = platform("20", Firmware::Hvc).topology;
+        let topology = platform("20", Conduit::Hvc).topology;
         let gicc = cpu_affinity(topology, 17, 2);
         assert_eq!(gicc[..11], [3, 18, 2, 0, 0, 0, 17, 0, 0, 0, 1]);
         assert_eq!(gicc.len(), 18);
@@ -376,7 +397,7 @@ mod tests {
 
     #[test]
     fn each_cpu_is_in_its_socket() {
-        let aml = devices(platform("sockets=2,cores=2", Firmware::Hvc).topology);
+        let aml = devices(platform("sockets=2,cores=2", Conduit::Hvc).topology);
         let at = |name: &[u8]| aml.windows(4).position(|w| w == name).unwrap();
         let order = [b"SK00", b"CP00", b"CP01", b"SK01", b"CP02", b"CP03"].map(|n| at(n));
         assert!(order.is_sorted(), "{order:?}");

@@ -137,8 +137,8 @@ impl Vm {
     }
 
     /// How firmware describes the VM, where that is the hypervisor's to say.
-    pub(crate) const fn firmware(&self) -> Firmware {
-        arch::firmware(&self.cpu)
+    pub(crate) fn firmware(&self) -> Firmware {
+        arch::firmware(&self.cpu, &self.machine.read().unwrap().vcpus)
     }
 
     pub(crate) fn irq(&self) -> Irq {

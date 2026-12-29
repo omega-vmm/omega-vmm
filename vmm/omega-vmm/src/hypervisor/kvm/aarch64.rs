@@ -2,7 +2,7 @@
 //! devices' messages into its SPIs, and CPUs that PSCI starts and stops.
 
 use super::Handled;
-use crate::arch::acpi::Firmware;
+use crate::arch::acpi::{Conduit, Firmware};
 use crate::arch::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
 use crate::arch::topology::Topology;
 use crate::devices::mmio;
@@ -13,12 +13,13 @@ use kvm_bindings::{
     KVM_ARM_VCPU_PSCI_0_2, KVM_ARM_VCPU_PTRAUTH_ADDRESS, KVM_ARM_VCPU_PTRAUTH_GENERIC,
     KVM_ARM_VCPU_SVE, KVM_CAP_ARM_NISV_TO_USER, KVM_DEV_ARM_VGIC_CTRL_INIT,
     KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_NR_IRQS,
-    KVM_EXIT_ARM_NISV, KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_SIZE_U64, KVM_SYSTEM_EVENT_RESET,
-    KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
-    kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_enable_cap,
-    kvm_vcpu_events, kvm_vcpu_init,
+    KVM_EXIT_ARM_NISV, KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG, KVM_REG_SIZE_U64,
+    KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VGIC_V3_ADDR_TYPE_DIST,
+    KVM_VGIC_V3_ADDR_TYPE_REDIST, kvm_create_device, kvm_device_attr,
+    kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_enable_cap, kvm_vcpu_events, kvm_vcpu_init,
 };
 use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
+use log::warn;
 use std::mem;
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
@@ -32,6 +33,10 @@ const FIRST_SPI: u32 = 32;
 /// `KVM_SET_ONE_REG`'s X0 and PC, by their places in `struct kvm_regs`.
 const X0: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE as u64;
 const PC: u64 = X0 + 256 / 4;
+
+/// Its `CLIDR_EL1`, which is op0 to op2 of 3, 1, 0, 0 and 1.
+const CLIDR: u64 =
+    KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM64_SYSREG as u64 | 3 << 14 | 1 << 11 | 1;
 
 /// The `GICv2m` frame's registers.
 const MSI_TYPER: u64 = 0x008;
@@ -80,12 +85,25 @@ impl Cpu {
     }
 }
 
-pub(super) const fn firmware(cpu: &Cpu) -> Firmware {
-    if cpu.features & 1 << KVM_ARM_VCPU_HAS_EL2 == 0 {
-        Firmware::Hvc
-    } else {
-        Firmware::Smc
+pub(super) fn firmware(cpu: &Cpu, vcpus: &Vcpus) -> Firmware {
+    let mut clidr = [0; 8];
+    if let Some(Err(e)) = (vcpus.0.first()).map(|vcpu| vcpu.get_one_reg(CLIDR, &mut clidr)) {
+        // It costs the guest its view of the caches, no more.
+        warn!("CLIDR_EL1: {e}");
     }
+    Firmware {
+        conduit: if cpu.features & 1 << KVM_ARM_VCPU_HAS_EL2 == 0 {
+            Conduit::Hvc
+        } else {
+            Conduit::Smc
+        },
+        unified_l1: unified_l1(u64::from_le_bytes(clidr)),
+    }
+}
+
+/// Whether the first type of cache in `CLIDR_EL1` is 4, unified.
+const fn unified_l1(clidr: u64) -> bool {
+    clidr & 0b111 == 0b100
 }
 
 /// The vCPUs of a VM until it starts: its GIC is made for them, and takes
@@ -251,6 +269,15 @@ mod tests {
     const _: () = assert!(IRQS >= 64 && IRQS <= 1023 && IRQS.is_multiple_of(32));
     const _: () = assert!(FIRST_SPI <= COM1_IRQ && COM1_IRQ < POWER_BUTTON_IRQ);
     const _: () = assert!(POWER_BUTTON_IRQ < MSI_IRQS.start && MSI_IRQS.end <= IRQS);
+
+    #[test]
+    fn the_l1_kvm_makes_up() {
+        assert_eq!(CLIDR, 0x6030_0000_0013_c801);
+        assert!(unified_l1(0x0100_0004));
+        // Of instructions alone, above a unified L2; and one of each.
+        assert!(!unified_l1(0x0200_0021));
+        assert!(!unified_l1(0x0920_0003));
+    }
 
     #[test]
     fn the_msi_frame_says_which_are_msis() {

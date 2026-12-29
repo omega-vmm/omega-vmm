@@ -36,7 +36,7 @@ impl Cpu {
     }
 }
 
-pub(super) const fn firmware(_: &Cpu) -> Firmware {
+pub(super) const fn firmware(_: &Cpu, _: &Vcpus) -> Firmware {
     Firmware
 }
 
