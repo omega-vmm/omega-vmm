@@ -59,8 +59,8 @@ cargo xtask ubuntu
 
 Log in as `ubuntu` with the password `ubuntu`. Press Ctrl-A x to quit.
 
-To boot a kernel and disk of your own, with a bzImage on x86-64 or an Image on
-arm64:
+To boot a kernel and disk of your own, with a bzImage or vmlinux on x86-64 or an
+Image on arm64:
 
 ```sh
 target/release/omega-vmm \

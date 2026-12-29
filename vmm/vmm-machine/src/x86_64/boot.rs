@@ -1,15 +1,20 @@
-//! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+).
+//! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+), or
+//! of the vmlinux it is made of.
 
-use super::bzimage::{self, BzImage, INITRD_ADDR_MAX, refused};
+use super::bzimage::{self, BzImage, HEADER, INITRD_ADDR_MAX, refused};
 use super::layout::{
     ACPI_SHUTDOWN, BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4,
     RESET_VECTOR, ZERO_PAGE,
 };
 use super::power::RESET_VALUE;
+use super::vmlinux;
 use anyhow::{Context, Result, ensure};
 use linux_loader::cmdline::Cmdline;
 use linux_loader::loader::load_cmdline;
+use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
+use std::path::Path;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::Vm;
 
@@ -32,19 +37,52 @@ const RAMDISK_SIZE: usize = 0x21c;
 const CMD_LINE_PTR: usize = 0x228;
 const CMDLINE_SIZE: usize = 0x238;
 
-/// Loads the kernel, initramfs and command line; returns the entry point.
-pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
-    let (kernel, cmdline) = (&vm.kernel, vm.cmdline.as_str());
-    let ram: Vec<Range<u64>> = mem
-        .iter()
-        .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
-        .collect();
-    let image = std::fs::read(kernel).with_context(|| kernel.display().to_string())?;
-    let loading = || format!("loading {}", kernel.display());
+/// A kernel in the guest's memory.
+struct Kernel {
+    /// Its setup header, for the zero page.
+    header: [u8; HEADER.end - HEADER.start],
+    entry: u64,
+    end: u64,
+}
+
+fn load_kernel(mem: &GuestMemoryMmap, path: &Path) -> Result<Kernel> {
+    let name = || path.display().to_string();
+    let loading = || format!("loading {}", path.display());
+    let mut file = File::open(path).with_context(name)?;
+    let metadata = file.metadata().with_context(name)?;
+    let mut magic = [0; vmlinux::MAGIC.len()];
+    // A pipe can be read only once.
+    if metadata.is_file() && metadata.len() >= magic.len() as u64 {
+        file.read_exact(&mut magic).with_context(name)?;
+    }
+    if magic == vmlinux::MAGIC {
+        let kernel = vmlinux::load(mem, &mut file, HIMEM).with_context(loading)?;
+        return Ok(Kernel {
+            header: vmlinux::setup_header(),
+            entry: kernel.entry,
+            end: kernel.end,
+        });
+    }
+    let image = std::fs::read(path).with_context(name)?;
     let image = BzImage::parse(&image, HIMEM).with_context(loading)?;
     mem.write_slice(image.kernel, GuestAddress(image.start))
         .map_err(|_| refused("Unable to read bzImage compressed kernel"))
         .with_context(loading)?;
+    Ok(Kernel {
+        header: image.header,
+        entry: image.start + STARTUP_64,
+        end: image.end,
+    })
+}
+
+/// Loads the kernel, initramfs and command line; returns the entry point.
+pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
+    let cmdline = vm.cmdline.as_str();
+    let ram: Vec<Range<u64>> = mem
+        .iter()
+        .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
+        .collect();
+    let kernel = load_kernel(mem, &vm.kernel)?;
 
     let mut line = Cmdline::new(CMDLINE_MAX)?;
     line.insert_str(cmdline)?;
@@ -52,18 +90,19 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
 
     let mut page = [0; 0x1000];
     let mut set = |at: usize, value: &[u8]| page[at..at + value.len()].copy_from_slice(value);
-    set(bzimage::HEADER.start, &image.header);
+    set(HEADER.start, &kernel.header);
     set(ACPI_RSDP_ADDR, &rsdp.to_le_bytes());
     set(TYPE_OF_LOADER, &[0xff]);
     set(CMD_LINE_PTR, &(CMDLINE as u32).to_le_bytes());
     set(CMDLINE_SIZE, &(cmdline.len() as u32 + 1).to_le_bytes());
     if !vm.initramfs.is_empty() {
         let data = crate::initramfs::read(&vm.initramfs)?;
-        let top = ram[0].end.min(u64::from(image.u32_at(INITRD_ADDR_MAX)) + 1);
+        let highest = bzimage::u32_at(&kernel.header, INITRD_ADDR_MAX);
+        let top = ram[0].end.min(u64::from(highest) + 1);
         let at = top
             .checked_sub(data.len() as u64)
             .map(|at| at & !0xfff)
-            .filter(|at| *at >= image.end)
+            .filter(|at| *at >= kernel.end)
             .context("initramfs does not fit in low memory")?;
         mem.write_slice(&data, GuestAddress(at))?;
         set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
@@ -91,7 +130,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     mem.write_slice(&reset_code(), GuestAddress(RESET_VECTOR))?;
     write_page_tables(mem)?;
     mem.write_slice(&gdt().map(u64::to_le_bytes).concat(), GuestAddress(GDT))?;
-    Ok(image.start + STARTUP_64)
+    Ok(kernel.entry)
 }
 
 /// Writes ACPI's reset register. Linux without EFI reboots through the BIOS

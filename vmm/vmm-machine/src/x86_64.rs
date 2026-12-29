@@ -6,6 +6,7 @@ mod bzimage;
 pub mod layout;
 mod power;
 mod topology;
+mod vmlinux;
 
 pub use topology::{Leaf, Topology};
 

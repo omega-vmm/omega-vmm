@@ -44,8 +44,9 @@ struct Args {
                               "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
-    /// A bzImage; or for arm64 an Image, as it is, gzip compressed, or in the
-    /// EFI program vmlinuz.efi.
+    /// A bzImage, or the vmlinux in one, which starts sooner, as it has
+    /// nothing to decompress, but without KASLR; or for arm64 an Image, as it
+    /// is, gzip compressed, or in the EFI program vmlinuz.efi.
     #[arg(long, value_name = "PATH", required_unless_present = "config")]
     kernel: Option<PathBuf>,
     /// A cpio archive; give more to add or replace files.
