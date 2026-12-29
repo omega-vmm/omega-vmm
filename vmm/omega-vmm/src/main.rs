@@ -10,9 +10,10 @@ use vmm_api::config::{
 use vmm_api::flags::{self, Devices};
 use vmm_seccomp::Seccomp;
 
-/// Boot Linux on KVM with a PCI Express hierarchy: devices on links, over
-/// vfio-user or bound to vfio-pci on this host, and the VMM's own virtio-net,
-/// virtio-blk and virtio-vsock.
+/// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
+/// or bound to vfio-pci on this host, and the VMM's own virtio-net, virtio-blk
+/// and virtio-vsock. The guest is of this machine's architecture, x86-64 or
+/// arm64, and runs on KVM, or on macOS 15's Hypervisor.framework.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.
@@ -43,7 +44,8 @@ struct Args {
                               "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
-    /// A bzImage.
+    /// A bzImage; or for arm64 an Image, as it is, gzip compressed, or in the
+    /// EFI program vmlinuz.efi.
     #[arg(long, value_name = "PATH", required_unless_present = "config")]
     kernel: Option<PathBuf>,
     /// A cpio archive; give more to add or replace files.
@@ -55,22 +57,24 @@ struct Args {
     /// instead.
     #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY, conflicts_with = "numa")]
     memory: Size,
-    /// Let omega-remote plug in vfio-user and VFIO devices, which map the
-    /// guest's memory. The host's kernel by default gives such memory no
+    /// On Linux, let omega-remote plug in vfio-user and VFIO devices, which
+    /// map the guest's memory. The host's kernel by default gives such memory no
     /// huge pages; a VM that starts with such a device has it anyway.
     #[arg(long)]
     shared_memory: bool,
     /// N cores, or a topology: vCPU n is thread n % threads of its core,
-    /// the next vCPU the next thread or core. APIC IDs number each level
-    /// in a power of 2 and stop at 254.
+    /// the next vCPU the next thread or core. An x86-64 guest's APIC IDs
+    /// number each level in a power of 2 and stop at 254. An arm64 guest has
+    /// no dies, and on a Mac at most 64 vCPUs.
     #[arg(
         long,
         value_name = "N|[sockets=N,][dies=N,][cores=N,][threads=N]",
         default_value_t = DEFAULT_CPUS
     )]
     cpus: Cpus,
-    /// Let the guest run KVM guests of its own, or keep it from them; if not
-    /// given, it can where the host's KVM allows it.
+    /// Let the guest run KVM guests of its own, or keep it from them. If not
+    /// given, an x86-64 guest can where the host allows it, and an arm64
+    /// guest cannot.
     #[arg(long, value_name = "on|off", value_parser = BoolishValueParser::new())]
     nested: Option<bool>,
     /// A NUMA node, node n the nth: its vCPUs, as in cpus=0-3:8-11, its
@@ -88,7 +92,7 @@ struct Args {
     iommu: Iommu,
     #[command(flatten)]
     devices: Devices,
-    /// The serial port, COM1: stdin and stdout, a file it writes to, or none.
+    /// The serial port, ttyS0: stdin and stdout, a file it writes to, or none.
     #[arg(long, value_name = "tty|file=PATH|off", default_value = "tty")]
     serial: ConsoleOutput,
     /// The virtio console, hvc0.
@@ -102,7 +106,8 @@ struct Args {
     #[arg(long)]
     no_reboot: bool,
     /// Hold each thread to the system calls it needs once the guest runs,
-    /// or only log others to the kernel's log.
+    /// or only log others to the kernel's log; on by default. macOS has only
+    /// off.
     #[arg(
         long,
         value_enum,

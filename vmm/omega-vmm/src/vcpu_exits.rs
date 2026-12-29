@@ -86,7 +86,7 @@ impl ExitDurations {
 }
 
 /// Writes the durations of all the vCPUs together: a histogram for each
-/// would be most of the metrics, and KVM counts each one's exits.
+/// would be most of the metrics, and KVM itself counts each one's exits.
 pub(crate) fn write(vcpus: &[Arc<ExitDurations>], out: &mut Text) {
     out.metric(NAME, "histogram");
     for device in Device::ALL {
