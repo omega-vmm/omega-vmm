@@ -1,27 +1,36 @@
 //! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+).
 
+use super::bzimage::{self, BzImage, INITRD_ADDR_MAX, refused};
 use super::layout::{
     ACPI_SHUTDOWN, BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4,
     RESET_VECTOR, ZERO_PAGE,
 };
 use super::power::RESET_VALUE;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use linux_loader::cmdline::Cmdline;
-use linux_loader::configurator::linux::LinuxBootConfigurator;
-use linux_loader::configurator::{BootConfigurator, BootParams};
-use linux_loader::loader::bootparam::boot_params;
-use linux_loader::loader::{KernelLoader, bzimage::BzImage, load_cmdline};
-use std::fs::File;
+use linux_loader::loader::load_cmdline;
 use std::ops::Range;
-use vm_memory::{
-    Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::Vm;
 
 const E820_RAM: u32 = 1;
 const E820_RESERVED: u32 = 2;
 /// The 64-bit entry point, from the start of the protected-mode kernel.
 const STARTUP_64: u64 = 0x200;
+
+/// The zero page (Linux's Documentation/arch/x86/zero-page.rst): what it has
+/// besides a kernel's setup header.
+const ACPI_RSDP_ADDR: usize = 0x70;
+const E820_ENTRIES: usize = 0x1e8;
+const E820_TABLE: usize = 0x2d0;
+const E820_ENTRY: usize = 20;
+const E820_MAX: usize = 128;
+/// The fields of the header that a boot loader sets.
+const TYPE_OF_LOADER: usize = 0x210;
+const RAMDISK_IMAGE: usize = 0x218;
+const RAMDISK_SIZE: usize = 0x21c;
+const CMD_LINE_PTR: usize = 0x228;
+const CMDLINE_SIZE: usize = 0x238;
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
 pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
@@ -30,36 +39,35 @@ pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
         .collect();
-    let mut image = File::open(kernel).with_context(|| kernel.display().to_string())?;
-    let loaded = BzImage::load(mem, None, &mut image, Some(GuestAddress(HIMEM)))
-        .with_context(|| format!("loading {}", kernel.display()))?;
-    let Some(hdr) = loaded.setup_header else {
-        bail!("{} has no setup header", kernel.display());
-    };
+    let image = std::fs::read(kernel).with_context(|| kernel.display().to_string())?;
+    let loading = || format!("loading {}", kernel.display());
+    let image = BzImage::parse(&image, HIMEM).with_context(loading)?;
+    mem.write_slice(image.kernel, GuestAddress(image.start))
+        .map_err(|_| refused("Unable to read bzImage compressed kernel"))
+        .with_context(loading)?;
 
     let mut line = Cmdline::new(CMDLINE_MAX)?;
     line.insert_str(cmdline)?;
     load_cmdline(mem, GuestAddress(CMDLINE), &line)?;
 
-    let mut params = boot_params {
-        hdr,
-        acpi_rsdp_addr: rsdp,
-        ..Default::default()
-    };
-    params.hdr.type_of_loader = 0xff;
-    params.hdr.cmd_line_ptr = CMDLINE as u32;
-    params.hdr.cmdline_size = cmdline.len() as u32 + 1;
+    let mut page = [0; 0x1000];
+    let mut set = |at: usize, value: &[u8]| page[at..at + value.len()].copy_from_slice(value);
+    set(bzimage::HEADER.start, &image.header);
+    set(ACPI_RSDP_ADDR, &rsdp.to_le_bytes());
+    set(TYPE_OF_LOADER, &[0xff]);
+    set(CMD_LINE_PTR, &(CMDLINE as u32).to_le_bytes());
+    set(CMDLINE_SIZE, &(cmdline.len() as u32 + 1).to_le_bytes());
     if !vm.initramfs.is_empty() {
         let data = crate::initramfs::read(&vm.initramfs)?;
-        let top = ram[0].end.min(u64::from(hdr.initrd_addr_max) + 1);
+        let top = ram[0].end.min(u64::from(image.u32_at(INITRD_ADDR_MAX)) + 1);
         let at = top
             .checked_sub(data.len() as u64)
-            .filter(|a| *a >= loaded.kernel_end)
+            .filter(|a| *a >= image.end)
             .context("initramfs does not fit in low memory")?
             & !0xfff;
         mem.write_slice(&data, GuestAddress(at))?;
-        params.hdr.ramdisk_image = at as u32;
-        params.hdr.ramdisk_size = data.len() as u32;
+        set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
+        set(RAMDISK_SIZE, &(data.len() as u32).to_le_bytes());
     }
 
     let mut e820 = vec![(0, EBDA, E820_RAM), (EBDA, HIMEM - EBDA, E820_RESERVED)];
@@ -70,22 +78,20 @@ pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
             .map(|r| (r.start, r.end - r.start, E820_RAM)),
     );
     e820.push((ECAM.start, ECAM.end - ECAM.start, E820_RESERVED));
-    ensure!(e820.len() <= params.e820_table.len());
-    for (entry, &(addr, size, type_)) in params.e820_table.iter_mut().zip(&e820) {
-        entry.addr = addr;
-        entry.size = size;
-        entry.r#type = type_;
+    ensure!(e820.len() <= E820_MAX);
+    set(E820_ENTRIES, &[e820.len() as u8]);
+    for (n, &(addr, size, type_)) in e820.iter().enumerate() {
+        let at = E820_TABLE + n * E820_ENTRY;
+        set(at, &addr.to_le_bytes());
+        set(at + 8, &size.to_le_bytes());
+        set(at + 16, &type_.to_le_bytes());
     }
-    params.e820_entries = e820.len() as u8;
-    LinuxBootConfigurator::write_bootparams::<GuestMemoryMmap>(
-        &BootParams::new(&params, GuestAddress(ZERO_PAGE)),
-        mem,
-    )?;
+    mem.write_slice(&page, GuestAddress(ZERO_PAGE))?;
 
     mem.write_slice(&reset_code(), GuestAddress(RESET_VECTOR))?;
     write_page_tables(mem)?;
     mem.write_slice(&gdt().map(u64::to_le_bytes).concat(), GuestAddress(GDT))?;
-    Ok(loaded.kernel_load.raw_value() + STARTUP_64)
+    Ok(image.start + STARTUP_64)
 }
 
 /// Writes ACPI's reset register. Linux without EFI reboots through the BIOS

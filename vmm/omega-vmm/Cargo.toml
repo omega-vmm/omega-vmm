@@ -33,7 +33,7 @@ kvm-ioctls = "0.25.1"
 vmm-vfio.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-linux-loader = { version = "0.14.0", features = ["bzimage", "elf"] }
+linux-loader = { version = "0.14.0", default-features = false }
 vmm-vtd.workspace = true
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]

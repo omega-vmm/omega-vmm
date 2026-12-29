@@ -2,6 +2,7 @@
 
 pub(crate) mod acpi;
 pub(crate) mod boot;
+mod bzimage;
 pub(crate) mod layout;
 pub(crate) mod platform;
 mod power;

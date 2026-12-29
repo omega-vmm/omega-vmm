@@ -149,15 +149,24 @@ fn what_is_refused() {
     for (image, why) in [
         (vec![], INVALID),
         (bzimage()[..0x201].to_vec(), INVALID),
+        // Within the header, before and after all that says it is one.
+        (bzimage()[..0x202].to_vec(), INVALID),
+        (bzimage()[..0x211].to_vec(), INVALID),
+        (bzimage()[..0x212].to_vec(), UNDERFLOW),
+        (bzimage()[..0x216].to_vec(), UNDERFLOW),
+        (bzimage()[..0x26b].to_vec(), UNDERFLOW),
         (bzimage()[..0x300].to_vec(), UNDERFLOW),
+        (bzimage()[..0x3ff].to_vec(), UNDERFLOW),
         (with(0x202, b"HdrX"), INVALID),
         // Version 1.255 of the protocol, and a zImage.
         (with(0x206, &[0xff, 1]), INVALID),
         (with(0x211, &[0]), INVALID),
         // No sectors means 4.
         (with(0x1f1, &[0]), UNDERFLOW),
+        (with(0x1f1, &[0xff]), UNDERFLOW),
         // Loaded past RAM, and larger than it.
         (with(0x214, &(16_u32 << 20).to_le_bytes()), UNREADABLE),
+        (with(0x214, &[0xff; 4]), UNREADABLE),
         ([bzimage(), vec![1; 16 << 20]].concat(), UNREADABLE),
     ] {
         let loading = "loading DIR/bzImage: Kernel Loader: failed to load bzImage kernel image";
