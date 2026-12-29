@@ -12,10 +12,11 @@ use aarch64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x86_64 as arch;
 
-use super::vcpu::{self, Exit};
-use super::{Failures, Memory};
-use crate::prometheus::Statistics;
-use crate::vcpu_exits::Access;
+use crate::Memory;
+use crate::Statistics;
+use crate::exit_durations::Access;
+use crate::failures::Failures;
+use crate::vcpu::{self, Exit};
 use anyhow::{Context, Result, anyhow};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use kvm_bindings::kvm_userspace_memory_region;
@@ -54,7 +55,7 @@ enum Handled {
 
 /// A VM of KVM.
 #[derive(Debug)]
-pub(crate) struct Vm {
+pub struct Vm {
     kvm: Kvm,
     /// Replaced when the guest resets.
     machine: Arc<RwLock<Machine>>,
@@ -66,7 +67,7 @@ pub(crate) struct Vm {
     memory: Memory,
 }
 
-impl super::Vm for Vm {
+impl crate::Vm for Vm {
     type Arch = arch::Arch;
     type Vcpu = Vcpu;
 
@@ -239,7 +240,7 @@ fn create(
 
 /// A vCPU, which KVM lets any thread make.
 #[derive(Debug)]
-pub(crate) struct Vcpu(VcpuFd);
+pub struct Vcpu(VcpuFd);
 
 impl vcpu::Vcpu for Vcpu {
     type Seed = VcpuFd;

@@ -1,7 +1,7 @@
 //! Where a guest reaches each device, and what metrics call its exits.
 
-use crate::device_manager::DeviceManager;
-use crate::host::HERE;
+use crate::device_factory::DeviceFactory;
+use crate::fabric::Fabric;
 use machine::aarch64::msi_frame;
 use machine::{
     Aarch64, Arch, Bus, Labels, Line, Machine, Parts, PlatformDevice, Region, SerialDevice, Target,
@@ -22,19 +22,19 @@ const GIB: u64 = 1 << 30;
 fn devices<A: Arch>(iommu: vm_config::Iommu) -> Vec<PlatformDevice> {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let msi_sender = recording_msi_sender().0;
-    let device_manager =
-        DeviceManager::new(HERE, A::MAP, msi_sender, mem, Arc::new(()), Seccomp::On, 1);
+    let fabric = Fabric::new(A::MAP.ecam, Arc::new(()));
+    let factory = DeviceFactory::new(&fabric, &A::MAP, msi_sender, mem, Seccomp::On, 1);
     let port = vm_config::Device::RootPort(RootPort {
         id: "rp0".into(),
         iommu: true,
         numa: 0,
         device: None,
     });
-    device_manager.boot(vec![port], iommu).unwrap();
+    fabric.boot(&factory, vec![port], iommu).unwrap();
     let parts = Parts {
         serial: Some(Arc::new(Mutex::new(serial()))),
-        vtd: device_manager.remapping_unit(),
-        pci: device_manager,
+        vtd: fabric.remapping_unit(),
+        pci: fabric,
         exit: mpsc::channel().0,
     };
     let topology = A::Topology::new("1".parse().unwrap()).unwrap();

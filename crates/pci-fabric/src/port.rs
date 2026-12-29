@@ -1,5 +1,5 @@
-use super::bridge::Bridge;
-use super::{ErrorMessage, PciDevice, ROOT_PORT, routing};
+use crate::bridge::Bridge;
+use crate::{ErrorMessage, Node, PciDevice, ROOT_PORT, routing};
 use log::info;
 use metrics::{Count, Value};
 use pci::config_space::{PciId, PortType};
@@ -7,6 +7,7 @@ use pci::dma::Requester;
 use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
+use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -16,12 +17,12 @@ const SLOT_BUSES: u16 = 16;
 
 /// A root port or switch downstream port: a bridge with a hot-plug slot.
 #[derive(Debug)]
-pub struct Port {
+pub struct Port<C = ()> {
     pub id: String,
     bridge: Bridge,
     msi: u16,
     msi_sender: MsiSender,
-    link: Option<Box<dyn PciDevice>>,
+    occupant: Option<Occupant<C>>,
     pending: Pending,
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
@@ -29,6 +30,13 @@ pub struct Port {
     acs: u16,
     /// How often it detected each error, by `Error`; kept as it resets.
     errors: [u64; Error::ALL.len()],
+}
+
+/// What is in a slot, and what whoever put it there keeps of it.
+#[derive(Debug)]
+struct Occupant<C> {
+    node: Node<C>,
+    config: C,
 }
 
 /// A port as it is now.
@@ -65,7 +73,7 @@ enum Pending {
     Swap,
 }
 
-impl Port {
+impl<C: Debug + Send + 'static> Port<C> {
     pub fn new(
         id: &str,
         pci: PciId,
@@ -83,7 +91,7 @@ impl Port {
             bridge,
             msi,
             msi_sender,
-            link: None,
+            occupant: None,
             pending: Pending::Nothing,
             asserted: false,
             iommu: false,
@@ -107,13 +115,20 @@ impl Port {
     }
 
     /// The device in the slot, if its link is up.
-    fn below(&self) -> Option<&dyn PciDevice> {
-        self.link.as_deref().filter(|_| self.link_up())
+    fn below(&self) -> Option<&Node<C>> {
+        let occupant = self.occupant.as_ref().filter(|_| self.link_up());
+        occupant.map(|o| &o.node)
     }
 
-    fn below_mut(&mut self) -> Option<&mut (dyn PciDevice + 'static)> {
+    fn below_mut(&mut self) -> Option<&mut dyn PciDevice> {
         let up = self.link_up();
-        self.link.as_deref_mut().filter(|_| up)
+        let occupant = self.occupant.as_mut().filter(|_| up);
+        occupant.map(|o| o.node.device_mut())
+    }
+
+    /// What is in the slot, as it was put there.
+    pub fn config(&self) -> Option<&C> {
+        self.occupant.as_ref().map(|o| &o.config)
     }
 
     /// Where the device in the slot is: device 0 on the secondary bus.
@@ -125,44 +140,51 @@ impl Port {
         self.bridge.update(pcie::SLOTCTL, events << 16, on);
     }
 
-    /// Plugs `dev` in before the guest boots: powered, link up.
-    pub fn insert(&mut self, dev: Box<dyn PciDevice>) {
-        self.link = Some(dev);
+    /// Plugs `node` in before the guest boots: powered, link up.
+    pub fn insert<N: Into<Node<C>>>(&mut self, node: N, config: C) {
+        let node = node.into();
+        self.occupant = Some(Occupant { node, config });
+        self.power_on();
+    }
+
+    fn power_on(&mut self) {
         self.slot_event(pcie::SLOT_PDS, true);
         self.bridge
             .update(pcie::SLOTCTL, pcie::SLOT_POWER_OFF, false);
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, true);
     }
 
-    /// Hot-adds `dev` and presses the attention button, which is how an
+    /// Hot-adds `node` and presses the attention button, which is how an
     /// OS hears of a new card in a slot that has one; it powers the slot
-    /// on. Gives `dev` back if the slot is occupied.
-    pub fn plug(&mut self, dev: Box<dyn PciDevice>) -> Result<(), Box<dyn PciDevice>> {
-        if self.link.is_some() {
-            return Err(dev);
+    /// on. Gives `node` back if the slot is occupied.
+    pub fn plug<N: Into<Node<C>>>(&mut self, node: N, config: C) -> Result<(), Node<C>> {
+        let node = node.into();
+        if self.occupant.is_some() {
+            return Err(node);
         }
         info!("{}: device present, attention button pressed", self.id);
-        self.link = Some(dev);
+        self.occupant = Some(Occupant { node, config });
         self.slot_event(pcie::SLOT_PDS | pcie::SLOT_PDC | pcie::SLOT_ABP, true);
         self.sync_link();
         self.update_irq();
         Ok(())
     }
 
-    /// Puts `dev` in the slot in place of what is there, as if the card
+    /// Puts `node` in the slot in place of what is there, as if the card
     /// were swapped: its link goes down, and the guest, hearing of it,
     /// removes the device it had, which it finds gone, and powers the
-    /// slot off; once it powers it on again, the link comes up to `dev`.
+    /// slot off; once it powers it on again, the link comes up to `node`.
     /// That is at once, where a button press waits 5 s. Into an empty
-    /// slot, plugs `dev`.
-    pub fn replace(&mut self, dev: Box<dyn PciDevice>) {
-        if self.link.is_none() {
+    /// slot, plugs `node`.
+    pub fn replace<N: Into<Node<C>>>(&mut self, node: N, config: C) {
+        let node = node.into();
+        if self.occupant.is_none() {
             // Empty: it cannot fail.
-            drop(self.plug(dev));
+            drop(self.plug(node, config));
             return;
         }
         info!("{}: device replaced", self.id);
-        self.link = Some(dev);
+        self.occupant = Some(Occupant { node, config });
         self.pending = Pending::Nothing;
         if self.link_up() {
             info!("{}: link down", self.id);
@@ -177,7 +199,7 @@ impl Port {
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.
     pub fn unplug(&mut self) -> bool {
-        if self.link.is_none() {
+        if self.occupant.is_none() {
             return false;
         }
         if !self.powered() {
@@ -196,7 +218,7 @@ impl Port {
     /// guest hears presence and link state change together, and a Surprise
     /// Down error.
     pub fn detect_removal(&mut self) {
-        if self.link.as_ref().is_some_and(|d| !d.present()) {
+        if (self.occupant.as_ref()).is_some_and(|o| !o.node.device().present()) {
             info!("{}: surprise removal", self.id);
             self.remove();
             self.sync_link();
@@ -238,7 +260,7 @@ impl Port {
 
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
-        self.link = None;
+        self.occupant = None;
         self.pending = Pending::Nothing;
         self.slot_event(pcie::SLOT_PDS, false);
         self.slot_event(pcie::SLOT_PDC, true);
@@ -251,12 +273,12 @@ impl Port {
             }
             self.pending = Pending::Nothing;
         }
-        let up = self.link.is_some() && self.powered();
+        let up = self.occupant.is_some() && self.powered();
         if up == self.link_up() {
             return;
         }
-        if up && let Some(dev) = &mut self.link {
-            dev.reset();
+        if up && let Some(o) = &mut self.occupant {
+            o.node.device_mut().reset();
         }
         info!("{}: link {}", self.id, if up { "up" } else { "down" });
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
@@ -288,7 +310,7 @@ impl Port {
     }
 
     pub fn status(&self, at: Option<Bdf>) -> Status {
-        let state = match &self.link {
+        let state = match &self.occupant {
             None => State::Empty,
             Some(_) if self.pending == Pending::Eject => State::Ejecting,
             Some(_) if self.link_up() => State::On,
@@ -302,17 +324,66 @@ impl Port {
             state,
         }
     }
+
+    pub(crate) fn buses(&self) -> Option<RangeInclusive<u8>> {
+        self.bridge.buses()
+    }
+
+    pub(crate) fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
+        let below = match &mut self.occupant {
+            Some(o) if next <= 255 => o.node.number_buses(next as u8, next + 1),
+            _ => next,
+        };
+        self.bridge
+            .number(bus, next, below.max(next + SLOT_BUSES - 1))
+    }
+
+    /// Port `id`, this or below.
+    pub(crate) fn find(&self, id: &str) -> Option<&Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.occupant.as_ref()?.node.port(id)
+    }
+
+    pub(crate) fn find_mut(&mut self, id: &str) -> Option<&mut Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.occupant.as_mut()?.node.port_mut(id)
+    }
+
+    pub(crate) const fn iommu(&self) -> bool {
+        self.iommu
+    }
+
+    pub(crate) fn routing(&self) -> routing::Node {
+        routing::Node::Port {
+            id: self.id.clone(),
+            bridge: self.bridge.routing(),
+            acs: self.bridge.cfg.u32(self.acs + acs::CAP) >> 16,
+            iommu: self.iommu,
+            below: self.below().and_then(Node::routing).map(Box::new),
+        }
+    }
+
+    pub(crate) fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {
+        out.push(self.status(at));
+        if let Some(o) = &self.occupant {
+            o.node.ports(self.below_at(), out);
+        }
+    }
 }
 
-impl PciDevice for Port {
+impl<C: Debug + Send + 'static> PciDevice for Port<C> {
     fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         match to {
             ConfigRequest::Type0 { function: 0, .. } => {
                 let write = access.is_write();
                 if self.bridge.access(off, access)
-                    && let Some(dev) = &mut self.link
+                    && let Some(o) = &mut self.occupant
                 {
-                    dev.reset();
+                    o.node.device_mut().reset();
                 }
                 if write {
                     self.sync_link();
@@ -338,40 +409,20 @@ impl PciDevice for Port {
                 .is_some_and(|d| d.memory_request(addr, access))
     }
 
-    fn buses(&self) -> Option<RangeInclusive<u8>> {
-        self.bridge.buses()
-    }
-
-    fn number_buses(&mut self, bus: u8, next: u16) -> u16 {
-        let below = match &mut self.link {
-            Some(dev) if next <= 255 => dev.number_buses(next as u8, next + 1),
-            _ => next,
-        };
-        self.bridge
-            .number(bus, next, below.max(next + SLOT_BUSES - 1))
-    }
-
     fn reset(&mut self) {
         self.bridge.reset();
         self.asserted = false;
         self.pending = Pending::Nothing;
-        if let Some(mut dev) = self.link.take() {
-            dev.reset();
-            self.insert(dev);
+        if let Some(o) = &mut self.occupant {
+            o.node.device_mut().reset();
+            self.power_on();
         }
-    }
-
-    fn port(&mut self, id: &str) -> Option<&mut Port> {
-        if self.id == id {
-            return Some(self);
-        }
-        self.link.as_mut()?.port(id)
     }
 
     fn doorbells(&self, out: &mut Vec<Doorbell>) {
         if let Some(dev) = self.below() {
             let from = out.len();
-            dev.doorbells(out);
+            dev.device().doorbells(out);
             forwarded(&self.bridge, out, from);
         }
     }
@@ -380,29 +431,15 @@ impl PciDevice for Port {
         if let Some(dev) = self.below()
             && let Some(at) = self.below_at()
         {
-            dev.requesters(at, out);
+            dev.device().requesters(at, out);
         }
     }
 
     fn set_forwarded(&mut self, forwarded: bool) {
         let forwarded = forwarded && self.bridge.bus_master();
-        if let Some(dev) = &mut self.link {
-            dev.set_forwarded(forwarded);
+        if let Some(o) = &mut self.occupant {
+            o.node.device_mut().set_forwarded(forwarded);
         }
-    }
-
-    fn iommu(&self) -> bool {
-        self.iommu
-    }
-
-    fn routing(&self) -> Option<routing::Node> {
-        Some(routing::Node::Port {
-            id: self.id.clone(),
-            bridge: self.bridge.routing(),
-            acs: self.bridge.cfg.u32(self.acs + acs::CAP) >> 16,
-            iommu: self.iommu,
-            below: self.below().and_then(PciDevice::routing).map(Box::new),
-        })
     }
 
     fn route_errors(&mut self, at: Bdf, out: &mut Vec<ErrorMessage>) {
@@ -423,15 +460,8 @@ impl PciDevice for Port {
             labels: vec![("port", self.id.clone()), ("error", error.to_string())],
             value: Value::Total(self.errors[error as usize]),
         }));
-        if let Some(dev) = &self.link {
-            dev.counts(out);
-        }
-    }
-
-    fn ports(&self, at: Option<Bdf>, out: &mut Vec<Status>) {
-        out.push(self.status(at));
-        if let Some(dev) = &self.link {
-            dev.ports(self.below_at(), out);
+        if let Some(o) = &self.occupant {
+            o.node.device().counts(out);
         }
     }
 }

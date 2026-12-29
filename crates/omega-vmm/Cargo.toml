@@ -8,8 +8,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
-event.workspace = true
-guest-ram.workspace = true
+hypervisor.workspace = true
 libc.workspace = true
 log.workspace = true
 machine.workspace = true
@@ -30,8 +29,6 @@ vmm-sys-util.workspace = true
 vtd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
-kvm-ioctls = "0.25.1"
 vfio-device.workspace = true
 
 [dev-dependencies]

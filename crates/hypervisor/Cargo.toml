@@ -1,0 +1,25 @@
+[package]
+name = "hypervisor"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+event.workspace = true
+guest-ram.workspace = true
+libc.workspace = true
+log.workspace = true
+machine.workspace = true
+metrics.workspace = true
+pci.workspace = true
+seccomp.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25.1"
+
+[lints]
+workspace = true

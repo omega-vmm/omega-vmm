@@ -5,8 +5,8 @@
 //! What takes asking the hypervisor is not here, such as whether guests can
 //! nest, nor what depends on a file or a device.
 
-use crate::hypervisor::Arch;
 use anyhow::{Result, ensure};
+use hypervisor::Arch;
 use machine::Topology as _;
 use seccomp::Seccomp;
 use vm_config::Wire;

@@ -152,7 +152,7 @@ fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> Link
         Box::new(|_| ()),
     )
     .unwrap();
-    let below = d.routing().unwrap();
+    let below = Node::Link(d.link().unwrap());
     *routing.write().unwrap() = Routing::new(vec![root_port(1..=1, Vec::new(), below)]);
     d
 }
@@ -496,7 +496,7 @@ impl Peers {
             },
             acs,
             iommu: false,
-            below: Some(Box::new(d.routing().unwrap())),
+            below: Some(Box::new(Node::Link(d.link().unwrap()))),
         };
         let switch = Node::Switch {
             upstream: Bridge {

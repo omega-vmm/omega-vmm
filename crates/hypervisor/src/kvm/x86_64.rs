@@ -5,7 +5,7 @@ mod boot;
 mod cpuid;
 
 use super::{Exit, Handled};
-use crate::vcpu_exits::Access;
+use crate::exit_durations::Access;
 use anyhow::{Result, bail, ensure};
 use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};

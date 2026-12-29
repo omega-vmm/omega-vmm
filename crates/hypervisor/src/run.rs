@@ -1,10 +1,10 @@
 //! The vCPUs' threads: each makes its vCPU, runs it, times its exits, and
 //! ends once the VM is to stop.
 
-use super::Exits;
-use super::vcpu::{Exit, Vcpu};
-use crate::prometheus::{Metrics, Running, Statistics};
-use crate::vcpu_exits::ExitDurations;
+use crate::Exits;
+use crate::exit_durations::ExitDurations;
+use crate::metrics::{Metrics, Running, Statistics};
+use crate::vcpu::{Exit, Vcpu};
 use anyhow::Result;
 use machine::{Bus, StopReason};
 use seccomp::{Seccomp, Thread};
@@ -156,9 +156,10 @@ fn run_vcpu<C: Vcpu>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vcpu_exits::Access;
+    use crate::exit_durations::Access;
     use anyhow::{anyhow, bail};
     use machine::Target;
+    use metrics::Text;
     use std::sync::Mutex;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +248,7 @@ mod tests {
                 Does::Read => Exit::Access(Target::NO_MEMORY, Access::Read),
                 Does::Stop(exit) => Exit::Stop(exit),
                 Does::Metrics => {
-                    *log.text.lock().unwrap() = log.metrics.text(Vec::new());
+                    *log.text.lock().unwrap() = text_of(&log.metrics);
                     Exit::Nothing
                 }
                 Does::Guest => Exit::Nothing,
@@ -264,6 +265,12 @@ mod tests {
         fn drop(&mut self) {
             self.0.2.did(Did::Drop(self.0.0));
         }
+    }
+
+    fn text_of(metrics: &Metrics) -> String {
+        let mut out = Text::default();
+        metrics.write(&mut out);
+        out.as_str().to_owned()
     }
 
     /// Runs a vCPU for each of `vcpus`.
@@ -344,6 +351,6 @@ mod tests {
         };
         assert!((value("_count") - 1.0).abs() < f64::EPSILON, "{text}");
         assert!(value("_sum") < IN_GUEST.as_secs_f64(), "{text}");
-        assert!(!log.metrics.text(Vec::new()).contains("vcpu"), "stopped");
+        assert!(!text_of(&log.metrics).contains("vcpu"), "stopped");
     }
 }

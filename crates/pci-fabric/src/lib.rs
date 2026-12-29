@@ -8,15 +8,16 @@ mod bridge;
 mod bus;
 mod device;
 mod ids;
+mod node;
 pub mod port;
 pub mod root;
 pub mod routing;
 pub mod switch;
 
 pub use aer::ErrorMessage;
-pub use bus::Bus;
 pub use device::PciDevice;
 pub(crate) use ids::{DOWNSTREAM_PORT, HOST_BRIDGE, ROOT_PORT, UPSTREAM_PORT};
+pub use node::Node;
 
 #[cfg(test)]
 mod tests;
