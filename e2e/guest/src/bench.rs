@@ -42,8 +42,16 @@ pub fn disk() -> Result<()> {
     large.run()
 }
 
-pub fn run() -> Result<()> {
+/// Every device, but virtio-net only with `net`.
+pub fn run(net: bool) -> Result<()> {
     disk()?;
+    if net {
+        tcp()?;
+    }
+    streams("vsock", || connect(HOST_CID, bench::PORT.into()))
+}
+
+fn tcp() -> Result<()> {
     sys::run("ip", &["link", "set", "eth0", "up"])?;
     let addr = format!("{}/24", echo::GUEST);
     sys::run("ip", &["addr", "add", &addr, "dev", "eth0"])?;
@@ -57,8 +65,7 @@ pub fn run() -> Result<()> {
     while let Err(e) = tcp() {
         ensure!(Instant::now() < deadline, "the host's port: {e}");
     }
-    streams("tcp", tcp)?;
-    streams("vsock", || connect(HOST_CID, bench::PORT.into()))
+    streams("tcp", tcp)
 }
 
 /// Random requests of `len` bytes to /dev/vda, past the page cache, `depth`

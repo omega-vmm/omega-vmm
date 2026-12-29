@@ -1,4 +1,5 @@
-//! virtio-net, a chip's or the VMM's, against the host end of its tap.
+//! virtio-net, a chip's or the VMM's, against the host end of its tap
+//! or the peer on its socket.
 
 use crate::check::expect;
 use crate::pci;

@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_mins(2);
 
+/// What `--iommu` takes on this machine: VT-d is of x86-64 alone.
+pub const IOMMUS: &[&str] = if cfg!(target_arch = "x86_64") {
+    &["virtio", "intel"]
+} else {
+    &["virtio"]
+};
+
 /// What a guest boots: omega-vmm, Linux, the images of the guest's root
 /// file system, and Ubuntu's cloud image.
 #[derive(Clone, Debug)]
@@ -121,12 +128,14 @@ impl Run {
     pub fn ubuntu(&self, name: &str, user_data: &str, files: &[PathBuf]) -> Result<Command> {
         let image = &self.image.cloudimg;
         let disk = self.tmp.join(format!("{name}-disk.raw"));
-        run_ok(
-            Command::new("cp")
-                .args(["--reflink=auto", "--sparse=always"])
-                .arg(image.join("disk.raw"))
-                .arg(&disk),
-        )?;
+        let mut copy = Command::new("cp");
+        if cfg!(target_os = "macos") {
+            // A clone, which keeps the holes.
+            copy.arg("-c");
+        } else {
+            copy.args(["--reflink=auto", "--sparse=always"]);
+        }
+        run_ok(copy.arg(image.join("disk.raw")).arg(&disk))?;
         let dir = self.tmp.join(format!("{name}-seed"));
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("user-data"), user_data)?;
@@ -136,12 +145,20 @@ impl Run {
             fs::copy(file, to).with_context(|| file.display().to_string())?;
         }
         let seed = self.tmp.join(format!("{name}-seed.iso"));
-        run_ok(
-            Command::new("genisoimage")
-                .args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"])
-                .arg(&seed)
-                .arg(&dir),
-        )?;
+        let mut iso;
+        if cfg!(target_os = "macos") {
+            // No Rock Ridge: the files lose their modes, but not their names.
+            iso = Command::new("hdiutil");
+            iso.args(["makehybrid", "-quiet", "-iso", "-joliet"]).args([
+                "-default-volume-name",
+                "cidata",
+                "-o",
+            ]);
+        } else {
+            iso = Command::new("genisoimage");
+            iso.args(["-quiet", "-volid", "cidata", "-joliet", "-rock", "-output"]);
+        }
+        run_ok(iso.arg(&seed).arg(&dir))?;
         let mut vmm = Command::new(&self.image.vmm);
         vmm.arg("--kernel")
             .arg(image.join("vmlinuz"))
@@ -260,6 +277,12 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// Gives the guest until `timeout` from now, rather than 2 minutes from
+    /// its start.
+    pub fn allow(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
+    }
+
     /// Writes `line` on the guest's console.
     pub fn tell(&mut self, line: &str) -> Result<()> {
         writeln!(self.stdin, "{line}")?;

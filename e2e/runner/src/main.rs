@@ -3,13 +3,14 @@
 //! exits with its status. Logs go to build/TEST/.
 
 mod bench;
+mod peer;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
 use e2e_protocol::step::{NESTED, PAIRS, POWER, STOP, VSOCK};
 use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
-use e2e_runner::{Image, Run, run_ok};
+use e2e_runner::{IOMMUS, Image, Run, run_ok};
 use pci_host::pattern;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -17,15 +18,22 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
 /// The multi-queue tap of tools/tap-pair.sh.
 const TAP: &str = "omega-mq0";
+/// Taps, /proc and seccomp are Linux's.
+const LINUX: bool = cfg!(target_os = "linux");
 const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 #[derive(Parser, Debug)]
 struct Args {
+    /// Where the kernel and the images are, and the logs go; this
+    /// checkout's build/, if not given.
+    #[arg(long)]
+    build: Option<PathBuf>,
     #[command(subcommand)]
     test: Test,
 }
@@ -35,13 +43,14 @@ enum Test {
     /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
     /// and build/nvidia.cpio, behind each IOMMU.
     Vfio { device: String },
-    /// 2 sockets of 2 dies of 2 cores of 2 threads, a NUMA node per
-    /// socket, and the VMM's virtio-blk on node 1's host bridge, behind an
-    /// IOMMU.
+    /// 2 sockets of 2 dies of 2 cores of 2 threads, on arm64 without the
+    /// dies; a NUMA node per socket; and the VMM's virtio-blk on node 1's
+    /// host bridge, behind an IOMMU.
     Topology,
     /// The VMM's own virtio-blk, behind an IOMMU; virtio-net on the
     /// multi-queue tap omega-mq0, where with 4 queue pairs and 2 vCPUs the
-    /// guest uses 2, and only their tap queues may be attached; and
+    /// guest uses 2, and only their tap queues may be attached; virtio-net
+    /// on a socket, the one there is without taps, on macOS; and
     /// virtio-vsock, each side echoing what the other sends.
     Virtio,
     /// The metrics of a guest of 2 vCPUs, then `omega-remote shutdown`, which
@@ -50,11 +59,15 @@ enum Test {
     /// 4 vCPUs whose guest reboots, having marked its disk, which it finds
     /// marked: behind each IOMMU.
     Reboot,
+    /// What this host lacks, asked for: omega-vmm must say so, and exit.
+    /// Nothing on x86-64 Linux.
+    Refuse,
     /// SIGTERM to a running VMM, which must exit and leave no socket behind.
     Stop,
     /// Guests of a guest, from build/nested.cpio, which check a virtio-blk of
     /// their VMM's, and then the guest's own, passed through, each behind an
-    /// IOMMU; and `--nested off`. The host's KVM must allow nesting.
+    /// IOMMU; and `--nested off`. On arm64 the guest then runs the other
+    /// tests with its own omega-vmm and KVM. The host must allow nesting.
     Nested,
     /// Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it: its own
     /// kernel and initrd, its root file system on virtio-blk, and
@@ -73,12 +86,17 @@ enum Test {
 }
 
 fn main() -> ExitCode {
-    let status = match Args::parse().test {
+    let args = Args::parse();
+    if let Some(build) = args.build {
+        BUILD.set(build).expect("set once, here");
+    }
+    let status = match args.test {
         Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
         Test::Power => power(),
         Test::Reboot => reboot(),
+        Test::Refuse => refuse(),
         Test::Stop => stop(),
         Test::Nested => nested(),
         Test::Ubuntu => ubuntu(),
@@ -93,8 +111,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn build() -> PathBuf {
-    Path::new(TOP).join("build")
+static BUILD: OnceLock<PathBuf> = OnceLock::new();
+
+fn build() -> &'static Path {
+    BUILD.get_or_init(|| Path::new(TOP).join("build"))
 }
 
 /// This checkout's VMM, beside this program, and its guest image.
@@ -127,7 +147,7 @@ fn vfio(device: &str) -> Result<u8> {
     let mut image = image()?;
     image.initramfs.push(build().join("nvidia.cpio"));
     let run = Run::new(image, &build().join("vfio"))?;
-    for iommu in ["virtio", "intel"] {
+    for &iommu in IOMMUS {
         let mut vmm = run.vmm(&test);
         vmm.args(["--memory", "4G", "--iommu", iommu])
             .args(["--root-port", "id=rp0,iommu=on"])
@@ -144,15 +164,23 @@ fn topology() -> Result<u8> {
     let run = run("topology")?;
     let disk = run.tmp.join("disk.img");
     File::create(&disk)?.set_len(1 << 20)?;
+    // arm64 has no dies, as `refuse` checks.
+    let (dies, nodes) = if cfg!(target_arch = "x86_64") {
+        (2, ["0-7", "8-15"])
+    } else {
+        (1, ["0-3", "4-7"])
+    };
     let mut vm = run.boot(
-        "e2e-guest topology --sockets 2 --dies 2 --cores 2 --threads 2 --distance 31",
+        &format!(
+            "e2e-guest topology --sockets 2 --dies {dies} --cores 2 --threads 2 --distance 31"
+        ),
         &[
             "--cpus",
-            "sockets=2,dies=2,cores=2,threads=2",
+            &format!("sockets=2,dies={dies},cores=2,threads=2"),
             "--numa",
-            "cpus=0-7,memory=512M,distances=10:31",
+            &format!("cpus={},memory=512M,distances=10:31", nodes[0]),
             "--numa",
-            "cpus=8-15,memory=512M,distances=31:10",
+            &format!("cpus={},memory=512M,distances=31:10", nodes[1]),
             "--root-port",
             "id=rp0",
             "--root-port",
@@ -162,6 +190,47 @@ fn topology() -> Result<u8> {
         ],
     )?;
     vm.wait()
+}
+
+/// What this host or its guests lack, by the arguments that ask for it and
+/// what omega-vmm says.
+fn lacking() -> Vec<(&'static [&'static str], &'static str)> {
+    let mut lacking: Vec<(&[&str], &str)> = Vec::new();
+    if cfg!(target_arch = "aarch64") {
+        // Linux 6.8 takes no die from the PPTT, which tells it the topology.
+        lacking.push((&["--cpus", "dies=2"], "use sockets=N"));
+        lacking.push((&["--iommu", "intel"], "is for x86-64 guests"));
+    }
+    if !LINUX {
+        lacking.extend([
+            (&["--shared-memory"][..], "need Linux"),
+            (&["--vfio", "device=0000:01:00.0"], "need Linux"),
+            (&["--vfio-user", "socket=/nonexistent"], "need Linux"),
+            (&["--net", "tap=tap0"], "has no taps"),
+            (&["--seccomp", "on"], "no system call filters"),
+            (&["--seccomp", "log"], "no system call filters"),
+        ]);
+    }
+    lacking
+}
+
+fn refuse() -> Result<u8> {
+    let run = run("refuse")?;
+    let mut status = 0;
+    for (args, why) in lacking() {
+        // Accepted, it would boot, and exit 0.
+        let out = run.vmm("true").arg("--no-reboot").args(args).output()?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        let args = args.join(" ");
+        if !out.status.success() && said.contains(why) {
+            println!("{}", Line::Ok(format!("{args} is refused")));
+        } else {
+            let why = format!("{args}: {}, and no {why:?} in {said:?}", out.status);
+            println!("{}", Line::Fail(why));
+            status = 1;
+        }
+    }
+    Ok(status)
 }
 
 fn virtio() -> Result<u8> {
@@ -177,6 +246,11 @@ fn virtio() -> Result<u8> {
         io::copy(&mut &stream, &mut &stream)?;
         stream.shutdown(Shutdown::Write)
     });
+    let net = if LINUX {
+        format!("tap={TAP},queues=4,bus=rp1")
+    } else {
+        on_socket(&run)?
+    };
     let mut vm = run.boot(
         &format!("e2e-guest virtio --serial {SERIAL} --sectors {SECTORS}"),
         &[
@@ -189,7 +263,7 @@ fn virtio() -> Result<u8> {
             "--disk",
             &format!("path={},serial={SERIAL},bus=rp0", disk.display()),
             "--net",
-            &format!("tap={TAP},queues=4,bus=rp1"),
+            &net,
             "--vsock",
             &format!("cid={CID},socket={vsock}"),
             "--api-socket",
@@ -224,14 +298,18 @@ fn virtio() -> Result<u8> {
                 r#"virtio_queue_interrupts_total{device="disk "#,
             ],
         )?;
-        let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
-        let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
-        names.filter(|n| n.starts_with("rx-")).count()
+        if LINUX { tap_queues()? } else { 0 }
     } else {
         0
     };
-    let confined = confined(vm.child.id())?;
+    let confined = LINUX && confined(vm.child.id())?;
     let status = vm.wait()?;
+    let counted = check_metrics(&missing);
+    let passed = if echoed && counted { status } else { 1 };
+    if !LINUX {
+        // macOS has neither seccomp nor taps, and a socket is one queue.
+        return Ok(passed);
+    }
     if !confined {
         println!(
             "{}",
@@ -249,8 +327,26 @@ fn virtio() -> Result<u8> {
         return Ok(1);
     }
     println!("{}", Line::Ok("tap queues attached = 2"));
-    let counted = check_metrics(&missing);
-    Ok(if echoed && counted { status } else { 1 })
+    if passed != 0 {
+        return Ok(passed);
+    }
+    let net = on_socket(&run)?;
+    let args = ["--root-port", "id=rp1", "--net", &net];
+    (run.boot_as(Some("socket"), "e2e-guest virtio-net", &args)?).wait()
+}
+
+/// `--net` on a socket whose other end answers pings, below rp1.
+fn on_socket(run: &Run) -> Result<String> {
+    let socket = run.socket("net")?;
+    peer::serve(&socket)?;
+    Ok(format!("socket={socket},bus=rp1"))
+}
+
+/// How many queues of `TAP` are attached.
+fn tap_queues() -> Result<usize> {
+    let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
+    let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
+    Ok(names.filter(|n| n.starts_with("rx-")).count())
 }
 
 fn power() -> Result<u8> {
@@ -269,18 +365,25 @@ fn power() -> Result<u8> {
             )
         };
         remote(&["inject-error", "rp0", "bad-tlp"])?;
-        missing = missing_metrics(
-            &api,
-            &[
+        let mut samples = vec![
+            r#"{reason="mmio",device="pci_config",access="read"}"#,
+            r#"pcie_port_errors_total{port="rp0",error="bad-tlp"} 1"#,
+            // arm64 has no I/O ports.
+            if cfg!(target_arch = "x86_64") {
+                r#"{reason="io",device="serial",access="write"}"#
+            } else {
+                r#"{reason="mmio",device="serial",access="write"}"#
+            },
+        ];
+        if LINUX {
+            samples.extend([
                 "kvm_vm_pages_4k ",
                 r#"kvm_vcpu_exits_total{vcpu="0"}"#,
                 r#"kvm_vcpu_exits_total{vcpu="1"}"#,
                 r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
-                r#"{reason="io",device="serial",access="write"}"#,
-                r#"{reason="mmio",device="pci_config",access="read"}"#,
-                r#"pcie_port_errors_total{port="rp0",error="bad-tlp"} 1"#,
-            ],
-        )?;
+            ]);
+        }
+        missing = missing_metrics(&api, &samples)?;
         remote(&["shutdown"])?;
     }
     let status = vm.wait()?;
@@ -315,7 +418,7 @@ fn check_metrics(missing: &[&str]) -> bool {
 
 fn reboot() -> Result<u8> {
     let run = run("reboot")?;
-    for iommu in ["virtio", "intel"] {
+    for &iommu in IOMMUS {
         let disk = run.tmp.join(format!("{iommu}.img"));
         File::create(&disk)?.set_len(1 << 20)?;
         let mut vmm = run.vmm("e2e-guest reboot");
@@ -373,13 +476,18 @@ fn nested() -> Result<u8> {
     let mut image = image()?;
     image.initramfs.push(build().join("nested.cpio"));
     let run = Run::new(image, &build().join("nested"))?;
-    let hidden = "! grep -qwE 'svm|vmx' /proc/cpuinfo";
+    // An arm64 kernel has KVM built in, and /dev/kvm if it starts at EL2.
+    let (what, hidden) = if cfg!(target_arch = "x86_64") {
+        ("SVM and VMX", "! grep -qwE 'svm|vmx' /proc/cpuinfo")
+    } else {
+        ("EL2", "dmesg | grep 'started at EL1' && [ ! -e /dev/kvm ]")
+    };
     let status = (run.boot_as(Some("off"), hidden, &["--nested", "off"])?).wait()?;
     if status != 0 {
-        println!("{}", Line::Fail("--nested off leaves the guest SVM or VMX"));
+        println!("{}", Line::Fail(format!("--nested off leaves {what}")));
         return Ok(status);
     }
-    println!("{}", Line::Ok("--nested off hides SVM and VMX"));
+    println!("{}", Line::Ok(format!("--nested off hides {what}")));
 
     let disk = run.tmp.join("disk.img");
     File::create(&disk)?.set_len(SECTORS << 9)?;
@@ -401,10 +509,25 @@ fn nested() -> Result<u8> {
             &api,
         ],
     )?;
-    let counted = vm.step(Some(NESTED))
-        && check_metrics(&missing_metrics(&api, &["kvm_vcpu_nested_run_total{"])?);
+    // Only the KVM of x86-64 counts how often a guest ran its own.
+    let nested_runs: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["kvm_vcpu_nested_run_total{"]
+    } else {
+        &[]
+    };
+    let counted = vm.step(Some(NESTED)) && check_metrics(&missing_metrics(&api, nested_runs)?);
     let status = vm.wait()?;
-    Ok(if counted { status } else { 1 })
+    if !counted {
+        return Ok(1);
+    }
+    if status != 0 || cfg!(target_arch = "x86_64") {
+        return Ok(status);
+    }
+
+    let args = ["--nested", "on", "--cpus", "4", "--memory", "6G"];
+    let mut vm = run.boot_as(Some("suite"), "nested-suite", &args)?;
+    vm.allow(Duration::from_mins(10));
+    vm.wait()
 }
 
 /// Whether a seccomp filter holds every thread of process `pid`.

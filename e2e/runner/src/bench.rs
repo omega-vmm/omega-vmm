@@ -5,7 +5,7 @@
 use crate::{TAP, build, image};
 use anyhow::{Context, Result, ensure};
 use e2e_protocol::{Line, bench, echo, vsock};
-use e2e_runner::{Image, Run};
+use e2e_runner::{IOMMUS, Image, Run};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::thread;
 
 const DISK: usize = 1 << 30;
+/// What virtio-net is measured on: the peer of a socket would have to
+/// speak TCP itself, and be what is measured.
+const TAPS: bool = cfg!(target_os = "linux");
 
 /// The median of `runs` runs of this checkout's VMM, and of `base`.
 pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
@@ -21,14 +24,18 @@ pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
     let vmms: Vec<Image> = std::iter::once(this.clone())
         .chain(base.map(|vmm| Image { vmm, ..this }))
         .collect();
-    let tcp = TcpListener::bind((*echo::ADDR.ip(), bench::PORT))
-        .context("the host's address on its taps, as tools/tap-pair.sh sets up")?;
-    thread::spawn(move || {
-        for stream in tcp.incoming().flatten() {
-            drop(stream.set_nodelay(true));
-            thread::spawn(move || serve(stream));
-        }
-    });
+    if TAPS {
+        let tcp = TcpListener::bind((*echo::ADDR.ip(), bench::PORT))
+            .context("the host's address on its taps, as tools/tap-pair.sh sets up")?;
+        thread::spawn(move || {
+            for stream in tcp.incoming().flatten() {
+                drop(stream.set_nodelay(true));
+                thread::spawn(move || serve(stream));
+            }
+        });
+    } else {
+        eprintln!("bench: no taps on this system, so virtio-net is left out");
+    }
     let mut results: Vec<Vec<Measured>> = vec![Vec::new(); vmms.len()];
     for run in 0..runs {
         // Each goes first in turn, in case that matters.
@@ -88,13 +95,20 @@ fn guest(image: &Image) -> Result<Vec<Measured>> {
     let mut all = args.to_vec();
     let net = format!("tap={TAP},queues=4");
     let vsock = format!("cid={},socket={vsock}", vsock::CID);
-    all.extend(["--root-port", "id=rp0", "--net", &net, "--vsock", &vsock]);
-    let mut results = boot(&run, "e2e-guest bench", &all, "")?;
+    all.extend(["--root-port", "id=rp0", "--vsock", &vsock]);
+    let command = if TAPS {
+        all.extend(["--net", &net]);
+        "e2e-guest bench"
+    } else {
+        "e2e-guest bench --no-net"
+    };
+    let mut results = boot(&run, command, &all, "")?;
     let bench = "e2e-guest bench --disk";
     // Flushing the IOTLB from a timer, as Linux does unless told not to.
     let lazy =
         format!("for t in /sys/kernel/iommu_groups/*/type; do echo DMA-FQ > $t; done; {bench}");
-    for (iommu, command) in [("virtio", bench), ("intel", &lazy)] {
+    for &iommu in IOMMUS {
+        let command = if iommu == "intel" { &lazy } else { bench };
         let mut args = args.to_vec();
         args.extend(["--root-port", "id=rp0,iommu=on", "--iommu", iommu]);
         results.extend(boot(&run, command, &args, &format!("{iommu}-iommu-"))?);

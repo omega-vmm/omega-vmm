@@ -2,5 +2,6 @@ nvme
 virtio_pci
 virtio_blk
 virtio_net
+irqbypass
 vfio_pci
 vmw_vsock_virtio_transport

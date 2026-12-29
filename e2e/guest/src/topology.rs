@@ -7,7 +7,7 @@
 use crate::check::expect;
 use crate::pci;
 use crate::sys::{attr, output};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 
@@ -49,12 +49,18 @@ pub fn run(shape: &Shape, distance: u8) -> Result<()> {
         expect(name, &got.join(" "), &want.join(" "))
     };
     let first = |n: u8, of: u8| n / of * of;
-    each("packages", "topology/physical_package_id", &|n| {
-        (n / package).to_string()
-    })?;
-    each("dies", "topology/die_id", &|n| {
-        (n % package / die).to_string()
-    })?;
+    if cfg!(target_arch = "x86_64") {
+        each("packages", "topology/physical_package_id", &|n| {
+            (n / package).to_string()
+        })?;
+        each("dies", "topology/die_id", &|n| {
+            (n % package / die).to_string()
+        })?;
+    } else {
+        // Linux takes no die from arm64's PPTT, and of the package an ID
+        // that is only unique: who shares a package is checked below.
+        ensure!(shape.dies == 1, "arm64 has no dies");
+    }
     each("SMT siblings", "topology/thread_siblings_list", &|n| {
         list(first(n, core), core)
     })?;

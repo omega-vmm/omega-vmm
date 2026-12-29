@@ -8,7 +8,8 @@ publish.workspace = true
 name = "e2e-guest"
 path = "src/main.rs"
 
-[dependencies]
+# It runs in a Linux guest; elsewhere it only has to build.
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 clap.workspace = true
 iommufd-ioctls.workspace = true
