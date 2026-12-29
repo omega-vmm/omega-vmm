@@ -191,8 +191,8 @@ fn memory_map(ram: &[Range<u64>]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::layout::{self, RAM};
     use super::*;
-    use crate::arch::layout::{self, RAM};
     use vm_memory::GuestMemoryBackend;
 
     fn u64_at(bytes: &[u8], at: usize) -> u64 {

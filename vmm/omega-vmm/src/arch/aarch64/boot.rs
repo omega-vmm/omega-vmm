@@ -114,8 +114,8 @@ const _: () = assert!(FIRMWARE.end == KERNEL && KERNEL.is_multiple_of(2 << 20));
 
 #[cfg(test)]
 mod tests {
+    use super::super::layout::{self, RAM};
     use super::*;
-    use crate::arch::layout::{self, RAM};
     use std::path::PathBuf;
     use vmm_api::config::{Cpus, Iommu, Size};
 
