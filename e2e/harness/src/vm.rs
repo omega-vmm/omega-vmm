@@ -1,22 +1,22 @@
 //! A guest, and the omega-vmm that runs it.
 
+use crate::temp::TempDir;
 use crate::timeline::{Source, Timeline};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use e2e_agent::{PORT, Reply, Request};
 use std::cell::{Cell, RefCell};
-use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::env;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// For the guest to boot, to answer, or to power off: far more than it
-/// takes, for machines that are busy.
-const PATIENCE: Duration = Duration::from_mins(1);
+/// takes, for machines that are busy, or guests themselves.
+const PATIENCE: Duration = Duration::from_mins(2);
 /// For what the guest does by itself, such as hot-plug, which takes 5 s.
 const EVENTUALLY: Duration = Duration::from_secs(20);
 /// Between looks at what cannot be waited for.
@@ -27,11 +27,20 @@ const TICK: Duration = Duration::from_millis(20);
 /// virtio-iommu, and then waits forever for its answer.
 const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=e2e-agent";
 
+/// What omega-vmm does when the guest resets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reset {
+    Exits,
+    Reboots,
+}
+
 /// A guest that is up. Dropped, it is killed, and its timeline printed.
 #[derive(Debug)]
 pub struct Vm {
     vmm: RefCell<Child>,
     agent: RefCell<BufReader<UnixStream>>,
+    /// Where the guest connects each time it boots.
+    listener: UnixListener,
     /// Whether the guest failed to answer, which it then never will.
     lost: Cell<bool>,
     timeline: Timeline,
@@ -42,20 +51,31 @@ pub struct Vm {
 
 impl Vm {
     /// Boots the guest image with omega-vmm's `args`, separated by spaces,
-    /// besides a vsock and the API, which every VM has.
+    /// besides a vsock and the API, which every VM has. A guest that resets
+    /// is lost.
     pub fn boot(args: &str) -> Result<Self> {
+        Self::start(args, Reset::Exits)
+    }
+
+    /// `boot`, of a guest that may `reboot`.
+    pub fn boot_to_reboot(args: &str) -> Result<Self> {
+        Self::start(args, Reset::Reboots)
+    }
+
+    fn start(args: &str, reset: Reset) -> Result<Self> {
         let dir = TempDir::new()?;
-        let timeline = Timeline::new(&top().join("build/e2e"))?;
+        let build = build();
+        let timeline = Timeline::new(&build.join("e2e"))?;
         let vsock = dir.0.join("vsock");
         let listener = UnixListener::bind(dir.0.join(format!("vsock_{PORT}")))?;
         listener.set_nonblocking(true)?;
 
-        let build = top().join("build");
         let mut command = Command::new(program("omega-vmm"));
         (command.arg("--kernel").arg(build.join("vmlinuz")))
             .arg("--initramfs")
             .arg(build.join("guest.cpio"))
-            .args(["--cmdline", CMDLINE, "--no-reboot"])
+            .args(["--cmdline", CMDLINE])
+            .args((reset == Reset::Exits).then_some("--no-reboot"))
             .arg(format!("--vsock=cid=3,socket={}", vsock.display()))
             .arg("--api-socket")
             .arg(dir.0.join("api"))
@@ -74,18 +94,13 @@ impl Vm {
             readers.push(timeline.follow(Source::Vmm, stderr));
         }
 
-        let agent = accept(&listener, &mut vmm);
-        let agent = agent.and_then(|agent| {
-            // The end of a blocking read can be missed on macOS.
-            agent.set_read_timeout(Some(TICK))?;
-            Ok(BufReader::new(agent))
-        });
-        match agent {
+        match accept(&listener, &mut vmm) {
             Ok(agent) => {
                 timeline.add(Source::Host, "the guest is up".to_owned());
                 Ok(Self {
                     vmm: vmm.into(),
                     agent: agent.into(),
+                    listener,
                     lost: Cell::new(false),
                     timeline,
                     readers,
@@ -94,7 +109,7 @@ impl Vm {
             }
             Err(e) => {
                 finish(&mut vmm, readers, &timeline);
-                Err(e)
+                Err(anyhow!("{e:#}\n{}", timeline.vmm_log()))
             }
         }
     }
@@ -105,7 +120,7 @@ impl Vm {
             .add(Source::Host, format!("omega-remote {args}"));
         let out = Command::new(program("omega-remote"))
             .arg("--api-socket")
-            .arg(self.dir.0.join("api"))
+            .arg(self.api())
             .args(args.split_whitespace())
             .output()
             .context("omega-remote")?;
@@ -114,11 +129,25 @@ impl Vm {
         Ok(String::from_utf8(out.stdout)?)
     }
 
-    /// Makes a file of `data` on the host, thrown away with the VM; its path.
-    pub fn file(&self, name: &str, data: &[u8]) -> Result<String> {
-        let path = self.dir.0.join(name);
-        fs::write(&path, data)?;
-        Ok(path.to_str().context("a UTF-8 path")?.to_owned())
+    /// What omega-vmm counts, in Prometheus's format.
+    pub fn metrics(&self) -> Result<String> {
+        let mut api = UnixStream::connect(self.api())?;
+        api.set_read_timeout(Some(PATIENCE))?;
+        api.write_all(b"GET /v1/metrics HTTP/1.1\r\nHost: vmm\r\nConnection: close\r\n\r\n")?;
+        let mut reply = String::new();
+        api.read_to_string(&mut reply)?;
+        ensure!(reply.starts_with("HTTP/1.1 200"), "metrics: {reply}");
+        Ok(reply)
+    }
+
+    /// The socket of omega-vmm's API.
+    pub fn api(&self) -> PathBuf {
+        self.dir.0.join("api")
+    }
+
+    /// The socket through which the host connects to the guest's vsock.
+    pub fn vsock(&self) -> PathBuf {
+        self.dir.0.join("vsock")
     }
 
     /// The text of the guest's file `path`, without surrounding blanks.
@@ -149,6 +178,13 @@ impl Vm {
     pub fn exec(&self, command: &str) -> Result<String> {
         let words = command.split_whitespace().map(str::to_owned);
         self.ask(&Request::Exec(words.collect()))
+    }
+
+    /// Runs `script` in the guest's shell, as `exec` does a program.
+    pub fn sh(&self, script: &str) -> Result<String> {
+        self.ask(&Request::Exec(
+            ["sh", "-c", script].map(str::to_owned).into(),
+        ))
     }
 
     /// The name of the guest's block device with serial number `serial`.
@@ -182,6 +218,28 @@ impl Vm {
             self.timeline.forget_answers(before);
             thread::sleep(TICK);
         }
+    }
+
+    /// Has the guest reboot, at once, and waits until it is up again.
+    pub fn reboot(&self) -> Result<()> {
+        self.timeline.add(Source::Host, "reboot".to_owned());
+        let request = Request::Exec(["reboot", "-f"].map(str::to_owned).into());
+        let mut agent = self.agent.borrow_mut();
+        // The guest is gone before it could answer.
+        writeln!(agent.get_mut(), "{}", serde_json::to_string(&request)?)?;
+        *agent = accept(&self.listener, &mut self.vmm.borrow_mut())?;
+        self.timeline
+            .add(Source::Host, "the guest is up again".to_owned());
+        Ok(())
+    }
+
+    /// Sends omega-vmm SIGTERM; the status it exits with.
+    pub fn terminate(&self) -> Result<ExitStatus> {
+        self.timeline.add(Source::Host, "SIGTERM".to_owned());
+        let pid = self.vmm.borrow().id().to_string();
+        let kill = Command::new("kill").arg(pid).status()?;
+        ensure!(kill.success(), "kill: {kill}");
+        self.exited(PATIENCE)?.context("omega-vmm still runs")
     }
 
     /// Has the guest power off, and omega-vmm exit as it then should.
@@ -275,14 +333,16 @@ fn finish(vmm: &mut Child, readers: Vec<JoinHandle<()>>, timeline: &Timeline) {
 }
 
 /// The connection of the guest that `vmm` boots.
-fn accept(listener: &UnixListener, vmm: &mut Child) -> Result<UnixStream> {
+fn accept(listener: &UnixListener, vmm: &mut Child) -> Result<BufReader<UnixStream>> {
     let deadline = Instant::now() + PATIENCE;
     loop {
         match listener.accept() {
             Ok((agent, _)) => {
                 // On macOS it is as the listener is.
                 agent.set_nonblocking(false)?;
-                return Ok(agent);
+                // There too, the end of a blocking read can be missed.
+                agent.set_read_timeout(Some(TICK))?;
+                return Ok(BufReader::new(agent));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
@@ -305,28 +365,15 @@ fn top() -> &'static Path {
     harness.ancestors().nth(2).expect("e2e/harness is in it")
 }
 
-/// A program `cargo xtask vmm` builds.
+/// Where the kernel and the guest image are, and the logs go: `E2E_BUILD`,
+/// or this checkout's build/.
+fn build() -> PathBuf {
+    env::var_os("E2E_BUILD").map_or_else(|| top().join("build"), PathBuf::from)
+}
+
+/// A program `cargo xtask vmm` builds, in `E2E_BIN`, or where cargo leaves it.
 fn program(name: &str) -> PathBuf {
-    top().join("target/release").join(name)
-}
-
-/// A directory thrown away after, its path short enough for sockets.
-#[derive(Debug)]
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("omega-e2e.{}.{n}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
+    let dir = env::var_os("E2E_BIN");
+    dir.map_or_else(|| top().join("target/release"), PathBuf::from)
+        .join(name)
 }

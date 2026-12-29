@@ -114,6 +114,13 @@ impl Timeline {
         });
     }
 
+    /// What omega-vmm logged.
+    pub(crate) fn vmm_log(&self) -> String {
+        let events = self.events();
+        let log = events.list.iter().filter(|e| e.source == Source::Vmm);
+        log.map(|e| e.what.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
     /// The first line of the console that has `text`.
     pub(crate) fn console(&self, text: &str) -> Option<String> {
         (self.events().list.iter())

@@ -10,7 +10,9 @@
 //! printed, which `cargo test` shows of a test that fails, and all of it is
 //! in build/e2e/.
 
+mod temp;
 mod timeline;
 mod vm;
 
+pub use temp::TempFile;
 pub use vm::Vm;

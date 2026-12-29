@@ -10,10 +10,9 @@ use std::process::Command;
 
 const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const MACOS: bool = cfg!(target_os = "macos");
-/// The tests of `e2e`, which e2e/guest/nested-suite runs too.
-const E2E: [&str; 7] = [
-    "topology", "virtio", "clock", "power", "reboot", "stop", "refuse",
-];
+/// The tests of `e2e`, which e2e/guest/nested-suite runs too, as it does
+/// those of e2e/harness.
+const E2E: [&str; 2] = ["topology", "virtio"];
 const FUZZ_TARGETS: [&str; 4] = ["link", "pci", "virtio", "vtd"];
 
 #[derive(Parser, Debug)]
@@ -41,7 +40,7 @@ enum Task {
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
     /// Boot guests to test the VMM: `e2e TEST`, or without TEST each of
-    /// topology, virtio, clock, power, reboot, stop, refuse and vm.
+    /// topology, virtio and vm.
     E2e {
         /// Another TEST is nested, ubuntu or bench; what follows is its own,
         /// as `e2e help` of target/release has it. The tests of

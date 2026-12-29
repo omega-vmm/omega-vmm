@@ -2,15 +2,16 @@
 # The workspace's unit tests, then the tests of `cargo xtask e2e`, run by a guest on
 # the omega-vmm and the KVM it has: how a Mac tests what is for arm64 Linux.
 set -e -o pipefail
-mkdir -p /tmp
 ip link set lo up
 for t in /nested/tests/*; do
     "$t" --quiet 2>&1 | sed 's/^/tests: /'
     echo "e2e: ok   unit tests of ${t##*/}"
 done
 e2e-guest tap omega-mq0
-for t in topology virtio clock power reboot stop refuse; do
+for t in topology virtio; do
     # Behind a prefix, for the lines to be the guest's own only here.
     e2e --build /nested $t 2>&1 | sed 's/^/nested: /'
     echo "e2e: ok   $t, in a nested guest"
 done
+E2E_BUILD=/nested E2E_BIN=/bin /nested/vm/vm-bin --test-threads=2 2>&1 | sed 's/^/nested: /'
+echo "e2e: ok   e2e/harness, in a nested guest"
