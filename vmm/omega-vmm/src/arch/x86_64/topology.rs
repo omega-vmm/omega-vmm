@@ -8,7 +8,6 @@
 //! L1 and L2, a die's cores its L3 (leaves 4 and 0x8000001d).
 
 use anyhow::{Result, ensure};
-use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 use vmm_api::config::Cpus;
 
 /// Leaf 0x1f and 0xb level types.
@@ -19,6 +18,17 @@ const HTT: u32 = 1 << 28;
 
 /// What has a last-level cache of its own, as `Topology::die` counts them.
 pub(crate) const LLC: &str = "die";
+
+/// What CPUID gives for `function` in EAX and `index` in ECX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Leaf {
+    pub function: u32,
+    pub index: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Topology {
@@ -60,6 +70,15 @@ impl Topology {
         self.core_shift() + self.die_bits
     }
 
+    /// How many vCPUs a socket has.
+    fn in_package(&self) -> u32 {
+        let c = self.cpus;
+        [c.threads, c.cores, c.dies]
+            .map(|n| u32::from(n.get()))
+            .iter()
+            .product()
+    }
+
     /// The die vCPU `n` is on, counting across sockets.
     pub(crate) const fn die(&self, n: u8) -> u8 {
         n / (self.cpus.threads.get() * self.cpus.cores.get())
@@ -84,14 +103,12 @@ impl Topology {
             | u32::from(thread)
     }
 
-    /// Makes the host's CPUID describe vCPU `n` in this topology.
-    pub(crate) fn set_cpuid(&self, cpuid: &mut CpuId, n: u8) -> Result<()> {
+    /// Makes `leaf`, one of the host's, describe vCPU `n` in this topology,
+    /// beside `levels`.
+    pub(crate) fn describe(&self, leaf: &mut Leaf, n: u8) {
         let apic = u32::from(self.apic_id(n));
         let c = self.cpus;
-        let (threads, cores, dies) = (c.threads.get(), c.cores.get(), c.dies.get());
-        let in_core = u32::from(threads);
-        let in_die = in_core * u32::from(cores);
-        let in_package = in_die * u32::from(dies);
+        let (threads, dies) = (u32::from(c.threads.get()), u32::from(c.dies.get()));
         let field = |bits: u32| (1_u32 << bits) - 1;
         // How many APIC IDs share a cache, less one, by its level.
         let sharing = |level| {
@@ -101,62 +118,63 @@ impl Topology {
                 self.core_shift()
             })
         };
-
-        cpuid.retain(|e| e.function != 0xb && e.function != 0x1f);
-        for e in cpuid.as_mut_slice() {
-            match e.function {
-                0 => e.eax = e.eax.max(0x1f),
-                1 => {
-                    let ids = field(self.package_shift()).min(0xfe) + 1;
-                    e.ebx = e.ebx & 0xffff | ids << 16 | apic << 24;
-                    e.edx |= HTT;
-                }
-                4 if e.eax & 0x1f != 0 => {
-                    let cores = field(self.core_bits + self.die_bits).min(0x3f);
-                    e.eax = e.eax & 0x3fff | sharing(e.eax >> 5 & 7) << 14 | cores << 26;
-                }
-                0x8000_0008 => {
-                    e.ecx = e.ecx & !0xf0ff | self.package_shift() << 12 | (in_package - 1);
-                }
-                0x8000_001d if e.eax & 0x1f != 0 => {
-                    e.eax = e.eax & !(0xfff << 14) | sharing(e.eax >> 5 & 7) << 14;
-                }
-                0x8000_001e => {
-                    e.eax = apic;
-                    e.ebx =
-                        e.ebx & !0xffff | (apic >> self.thread_bits & 0xff) | (in_core - 1) << 8;
-                    let die = apic >> self.core_shift() & 0xff;
-                    e.ecx = e.ecx & !0x7ff | die | (u32::from(dies) - 1).min(7) << 8;
-                }
-                _ => {}
+        match leaf.function {
+            0 => leaf.eax = leaf.eax.max(0x1f),
+            1 => {
+                let ids = field(self.package_shift()).min(0xfe) + 1;
+                leaf.ebx = leaf.ebx & 0xffff | ids << 16 | apic << 24;
+                leaf.edx |= HTT;
             }
+            4 if leaf.eax & 0x1f != 0 => {
+                let cores = field(self.core_bits + self.die_bits).min(0x3f);
+                leaf.eax = leaf.eax & 0x3fff | sharing(leaf.eax >> 5 & 7) << 14 | cores << 26;
+            }
+            0x8000_0008 => {
+                leaf.ecx =
+                    leaf.ecx & !0xf0ff | self.package_shift() << 12 | (self.in_package() - 1);
+            }
+            0x8000_001d if leaf.eax & 0x1f != 0 => {
+                leaf.eax = leaf.eax & !(0xfff << 14) | sharing(leaf.eax >> 5 & 7) << 14;
+            }
+            0x8000_001e => {
+                leaf.eax = apic;
+                leaf.ebx =
+                    leaf.ebx & !0xffff | (apic >> self.thread_bits & 0xff) | (threads - 1) << 8;
+                let die = apic >> self.core_shift() & 0xff;
+                leaf.ecx = leaf.ecx & !0x7ff | die | (dies - 1).min(7) << 8;
+            }
+            _ => {}
         }
-        let leaf = |function, index, (kind, shift, count): (u32, u32, u32)| kvm_cpuid_entry2 {
-            function,
-            index,
-            flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-            eax: shift,
-            ebx: count,
-            ecx: kind << 8 | index,
-            edx: apic,
-            ..Default::default()
-        };
+    }
+
+    /// Leaves 0x1f and 0xb for vCPU `n`, in place of all that the host has
+    /// of them: how wide the APIC ID's fields are, by index.
+    pub(crate) fn levels(&self, n: u8) -> Vec<Leaf> {
+        let in_core = u32::from(self.cpus.threads.get());
+        let in_die = in_core * u32::from(self.cpus.cores.get());
         let levels_1f = [
             (SMT, self.thread_bits, in_core),
             (CORE, self.core_shift(), in_die),
-            (DIE, self.package_shift(), in_package),
+            (DIE, self.package_shift(), self.in_package()),
             (0, 0, 0),
         ];
         let levels_b = [
             (SMT, self.thread_bits, in_core),
-            (CORE, self.package_shift(), in_package),
+            (CORE, self.package_shift(), self.in_package()),
             (0, 0, 0),
         ];
+        let leaf = |function, index, (kind, shift, count): (u32, u32, u32)| Leaf {
+            function,
+            index,
+            eax: shift,
+            ebx: count,
+            ecx: kind << 8 | index,
+            edx: self.apic_id(n).into(),
+        };
         let leaves = (0..).zip(levels_1f).map(|(i, l)| leaf(0x1f, i, l));
-        for e in leaves.chain((0..).zip(levels_b).map(|(i, l)| leaf(0xb, i, l))) {
-            cpuid.push(e)?;
-        }
-        Ok(())
+        leaves
+            .chain((0..).zip(levels_b).map(|(i, l)| leaf(0xb, i, l)))
+            .collect()
     }
 }
 
@@ -168,8 +186,8 @@ mod tests {
         Topology::new(s.parse().unwrap()).unwrap()
     }
 
-    fn entry(function: u32, index: u32, eax: u32) -> kvm_cpuid_entry2 {
-        kvm_cpuid_entry2 {
+    fn leaf(function: u32, index: u32, eax: u32) -> Leaf {
+        Leaf {
             function,
             index,
             eax,
@@ -203,25 +221,25 @@ mod tests {
         let t = topology("sockets=2,dies=2,cores=3,threads=2");
         let l1 = 1 << 5 | 1;
         let l3 = 3 << 5 | 3;
-        let mut cpuid = CpuId::from_entries(&[
-            entry(0, 0, 0x10),
-            entry(1, 0, 0),
-            entry(4, 0, l1),
-            entry(4, 1, l3),
-            entry(4, 2, 0),
-            entry(0xb, 0, 7),
-            entry(0x8000_0008, 0, 0),
-            entry(0x8000_001d, 0, l3),
-            entry(0x8000_001e, 0, 0),
-        ])
-        .unwrap();
+        let mut cpuid = [
+            leaf(0, 0, 0x10),
+            leaf(1, 0, 0),
+            leaf(4, 0, l1),
+            leaf(4, 1, l3),
+            leaf(4, 2, 0),
+            leaf(0x8000_0008, 0, 0),
+            leaf(0x8000_001d, 0, l3),
+            leaf(0x8000_001e, 0, 0),
+        ];
         // vCPU 23: thread 1 of core 2 of die 1 of socket 1.
-        t.set_cpuid(&mut cpuid, 23).unwrap();
+        for leaf in &mut cpuid {
+            t.describe(leaf, 23);
+        }
+        let cpuid = [&cpuid[..], &t.levels(23)].concat();
         let apic = 1 << 4 | 1 << 3 | 2 << 1 | 1;
         assert_eq!(t.apic_id(23), apic);
         let get = |f: u32, i: u32| {
             *cpuid
-                .as_slice()
                 .iter()
                 .find(|e| e.function == f && e.index == i)
                 .unwrap()
@@ -252,7 +270,5 @@ mod tests {
         assert_eq!(level(0x1f, 3), (0, 0, 3, a));
         assert_eq!(level(0xb, 1), (4, 12, 2 << 8 | 1, a));
         assert_eq!(level(0xb, 2), (0, 0, 2, a));
-        let leaves_b = cpuid.as_slice().iter().filter(|e| e.function == 0xb);
-        assert_eq!(leaves_b.count(), 3, "the host's are replaced");
     }
 }

@@ -2,7 +2,6 @@
 
 pub(crate) mod acpi;
 pub(crate) mod boot;
-pub(crate) mod cpuid;
 pub(crate) mod layout;
 pub(crate) mod platform;
 mod power;

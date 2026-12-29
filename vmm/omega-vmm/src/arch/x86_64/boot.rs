@@ -6,8 +6,6 @@ use super::layout::{
 };
 use super::power::RESET_VALUE;
 use anyhow::{Context, Result, bail, ensure};
-use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment};
-use kvm_ioctls::VcpuFd;
 use linux_loader::cmdline::Cmdline;
 use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::{BootConfigurator, BootParams};
@@ -130,76 +128,70 @@ const fn gdt() -> [u64; 4] {
     ]
 }
 
-fn segment(selector: u16) -> kvm_segment {
-    let entry = gdt()[usize::from(selector / 8)];
-    let bit = |n: u32| (entry >> n & 1) as u8;
-    kvm_segment {
-        base: 0,
-        limit: 0xffff_ffff,
+/// A segment register, loaded with an entry of the GDT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Segment {
+    pub selector: u16,
+    pub descriptor: u64,
+}
+
+const fn segment(selector: u16) -> Segment {
+    Segment {
         selector,
-        type_: (entry >> 40 & 0xf) as u8,
-        present: bit(47),
-        dpl: (entry >> 45 & 3) as u8,
-        db: bit(54),
-        s: bit(44),
-        l: bit(53),
-        g: bit(55),
-        avl: bit(52),
-        ..Default::default()
+        descriptor: gdt()[selector as usize / 8],
     }
 }
 
-/// Puts the boot CPU in long mode at `entry`, with the zero page in RSI.
-pub(crate) fn setup_boot_cpu(vcpu: &VcpuFd, entry: u64) -> Result<()> {
-    let mut sregs = vcpu.get_sregs()?;
-    sregs.gdt.base = GDT;
-    sregs.gdt.limit = (gdt().len() * 8 - 1) as u16;
-    sregs.idt.base = 0;
-    sregs.idt.limit = 0;
-    let code = segment(0x08);
-    let data = segment(0x10);
-    sregs.cs = code;
-    sregs.ds = data;
-    sregs.es = data;
-    sregs.fs = data;
-    sregs.gs = data;
-    sregs.ss = data;
-    sregs.tr = segment(0x18);
-    sregs.cr3 = PML4;
-    sregs.cr4 |= 1 << 5; // PAE
-    sregs.cr0 |= 1 | 1 << 31; // PE, PG
-    sregs.efer |= 1 << 8 | 1 << 10; // LME, LMA
-    vcpu.set_sregs(&sregs)?;
+/// The registers the boot CPU starts with. The rest are as a reset leaves
+/// them, the bits that `cr0`, `cr4` and `efer` lack too, but for the general
+/// ones and the FPU's, which are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Registers {
+    pub rip: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub gdt: u64,
+    pub gdt_limit: u16,
+    pub cs: Segment,
+    /// In DS, ES, FS, GS and SS.
+    pub data: Segment,
+    pub tr: Segment,
+    pub fcw: u16,
+    pub mxcsr: u32,
+}
 
-    vcpu.set_regs(&kvm_regs {
-        rflags: 0x2,
+/// Has the boot CPU in long mode at `entry`, with the zero page in RSI and
+/// no IDT.
+pub(crate) const fn registers(entry: u64) -> Registers {
+    Registers {
         rip: entry,
+        rflags: 0x2,
         rsp: BOOT_STACK,
         rbp: BOOT_STACK,
         rsi: ZERO_PAGE,
-        ..Default::default()
-    })?;
-    vcpu.set_fpu(&kvm_fpu {
+        cr0: 1 | 1 << 31, // PE, PG
+        cr3: PML4,
+        cr4: 1 << 5,            // PAE
+        efer: 1 << 8 | 1 << 10, // LME, LMA
+        gdt: GDT,
+        gdt_limit: (gdt().len() * 8 - 1) as u16,
+        cs: segment(0x08),
+        data: segment(0x10),
+        tr: segment(0x18),
         fcw: 0x37f,
         mxcsr: 0x1f80,
-        ..Default::default()
-    })?;
-    Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gdt_segments_decode() {
-        let cs = segment(0x08);
-        assert_eq!((cs.type_, cs.l, cs.db, cs.present, cs.s), (0xb, 1, 0, 1, 1));
-        let ds = segment(0x10);
-        assert_eq!((ds.type_, ds.l, ds.db, ds.g), (0x3, 0, 1, 1));
-        let tr = segment(0x18);
-        assert_eq!((tr.type_, tr.s), (0xb, 0));
-    }
 
     #[test]
     fn page_tables_identity_map() {

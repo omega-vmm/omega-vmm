@@ -1,10 +1,14 @@
 //! KVM's part for x86-64: a PC's interrupt controllers and timers, CPUID,
 //! and I/O ports.
 
+#[path = "x86_64/boot.rs"]
+mod boot;
+#[path = "x86_64/cpuid.rs"]
+mod cpuid;
+
 use super::Handled;
 use crate::arch::acpi::Firmware;
-use crate::arch::boot;
-use crate::arch::cpuid;
+use crate::arch::boot::registers;
 use crate::arch::topology::Topology;
 use crate::hypervisor::Exit;
 use crate::vcpu_exits::{Access, Device};
@@ -69,10 +73,10 @@ pub(super) fn start(
     for n in 0..topology.count() {
         let vcpu = vm.create_vcpu(topology.apic_id(n).into())?;
         let mut cpuid = cpu.cpuid.clone();
-        topology.set_cpuid(&mut cpuid, n)?;
+        cpuid::set_topology(&mut cpuid, topology, n)?;
         vcpu.set_cpuid2(&cpuid)?;
         if n == 0 {
-            boot::setup_boot_cpu(&vcpu, entry)?;
+            boot::set_registers(&vcpu, &registers(entry))?;
         }
         vcpus.push(vcpu);
     }
