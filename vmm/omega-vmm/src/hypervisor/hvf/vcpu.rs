@@ -293,13 +293,13 @@ impl Vcpu {
         self.set_sys_reg(to.far, far)?;
         self.set_sys_reg(to.elr, self.reg(REG_PC)?)?;
         self.set_sys_reg(to.spsr, cpsr)?;
-        self.set_reg(REG_PC, self.sys_reg(to.vbar)? + vector)?;
+        self.set_reg(REG_PC, handler(self.sys_reg(to.vbar)?, vector))?;
         self.set_reg(REG_CPSR, pstate)
     }
 
     /// Goes past the instruction that exited.
     fn advance(&self) -> Result<()> {
-        self.set_reg(REG_PC, self.reg(REG_PC)? + 4)
+        self.set_reg(REG_PC, next(self.reg(REG_PC)?))
     }
 
     /// General register `n` as an instruction names it: 31 is zero.
@@ -344,6 +344,17 @@ impl Vcpu {
     }
 }
 
+/// Where the exception of offset `vector` is handled, by a `VBAR` whose low
+/// bits are RES0. The guest sets both it and the PC, to anything.
+const fn handler(vbar: u64, vector: u64) -> u64 {
+    (vbar & !0x7ff).wrapping_add(vector)
+}
+
+/// The instruction after `pc`'s.
+const fn next(pc: u64) -> u64 {
+    pc.wrapping_add(4)
+}
+
 impl Drop for Vcpu {
     fn drop(&mut self) {
         // SAFETY: the vCPU is this thread's, and nothing uses it after.
@@ -351,5 +362,18 @@ impl Drop for Vcpu {
         if let Err(e) = check(destroyed, "destroying a vCPU") {
             warn!("{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_of_a_guests_choosing_wrap() {
+        assert_eq!(handler(0x8000_0800, 0x200), 0x8000_0a00);
+        assert_eq!(handler(!0, 0x600), 0xffff_ffff_ffff_fe00);
+        assert_eq!(next(0x8000_0000), 0x8000_0004);
+        assert_eq!(next(!3), 0);
     }
 }
