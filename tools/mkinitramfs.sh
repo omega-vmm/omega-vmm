@@ -5,29 +5,19 @@ set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
 top=$(cd "$(dirname "$0")/.." && pwd)
-source "$top/versions.env"
-busybox=$top/build/bin/busybox
+source "$top/tools/common.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
 mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
-cp "$busybox" "$root/bin/busybox"
-musl=x86_64-unknown-linux-musl
-cargo build --release --quiet -p e2e-guest --target $musl --manifest-path "$top/Cargo.toml"
-cp "$top/target/$musl/release/e2e-guest" "$root/bin/"
+cp "$top/build/bin/busybox" "$root/bin/busybox"
+bin=$(build_guest e2e-guest)
+cp "$bin/e2e-guest" "$root/bin/"
 install -m 755 "$top/e2e/guest/init" "$root/init"
 # Numbered in load order, with what they depend on, so that the modules of
 # an image loaded over this one, which keep their names, load after them.
-kroot=$top/build/kernel/$KVER/root
-n=0
-for m in $(cat "$top/e2e/guest/kernel-modules"); do
-    for ko in $(modprobe -d "$kroot" -S "$KVER" --show-depends "$m" | awk '$1 == "insmod" { print $2 }'); do
-        name=$(basename "$ko" .ko.zst)
-        compgen -G "$root/lib/modules/*-$name.ko" >/dev/null && continue
-        zstd -qdc "$ko" > "$root/lib/modules/$(printf %02d $n)-$name.ko"
-        n=$((n + 1))
-    done
-done
-
-mkdir -p "$(dirname "$out")"
-(cd "$root" && find . | "$busybox" cpio -o -H newc) > "$out"
+# kernel-modules has irqbypass, which vfio_pci needs, for its place in that
+# order, which depmod would give it.
+# shellcheck disable=SC2046 # A name a line.
+install_modules "$root/lib/modules" 0 $(cat "$top/e2e/guest/kernel-modules")
+initramfs "$root" "$out"

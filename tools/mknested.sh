@@ -1,32 +1,46 @@
 #!/bin/bash
 # What a guest needs to run a guest of its own, as an image to load after
 # build/guest.cpio: KVM's modules, omega-vmm, and in /nested the kernel and
-# build/guest.cpio itself.
+# build/guest.cpio itself. For arm64 also what
+# e2e/guest/nested-suite needs.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
 top=$(cd "$(dirname "$0")/.." && pwd)
-source "$top/versions.env"
-kroot=$top/build/kernel/$KVER/root
+source "$top/tools/common.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
-mkdir -p "$root"/{bin,lib/modules,nested}
-musl=x86_64-unknown-linux-musl
-cargo build --release --quiet -p omega-vmm --target $musl --manifest-path "$top/Cargo.toml"
-cp "$top/target/$musl/release/omega-vmm" "$root/bin/"
-cp "$top/build/vmlinuz" "$top/build/guest.cpio" "$root/nested/"
-# Numbered in load order, after the guest image's. The CPU refuses the other
-# vendor's.
-n=90
-for m in kvm_amd kvm_intel; do
-    for ko in $(modprobe -d "$kroot" -S "$KVER" --show-depends "$m" | awk '$1 == "insmod" { print $2 }'); do
-        name=$(basename "$ko" .ko.zst)
-        compgen -G "$root/lib/modules/*-$name.ko" >/dev/null && continue
-        zstd -qdc "$ko" > "$root/lib/modules/$n-$name.ko"
-        n=$((n + 1))
-    done
-done
+# The programs of the workspace's unit tests, into directory $1, each named
+# for its crate.
+unit_tests() {
+    local log line name exe
+    log=$(CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --no-run --target "$target" \
+        --manifest-path "$top/Cargo.toml" 2>&1) || { echo "$log" >&2; return 1; }
+    mkdir -p "$1"
+    # "  Executable unittests src/lib.rs (target/.../deps/event-0123456789abcdef)"
+    while read -r line; do
+        exe=${line##*(}
+        exe=${exe%)}
+        [[ $exe == /* ]] || exe=$top/$exe
+        name=$(basename "$exe")
+        cp "$exe" "$1/${name%-*}$([[ $line != *main.rs* ]] || echo -bin)"
+    done < <(grep Executable <<< "$log")
+    [[ -n $(ls "$1") ]] || { echo "$0: cargo named no tests" >&2; return 1; }
+}
 
-mkdir -p "$(dirname "$out")"
-(cd "$root" && find . | "$top/build/bin/busybox" cpio -o -H newc 2>/dev/null) > "$out"
+mkdir -p "$root"/{bin,lib/modules,nested}
+cp "$top/build/vmlinuz" "$top/build/guest.cpio" "$root/nested/"
+if [[ $ARCH == x86_64 ]]; then
+    bin=$(build_guest omega-vmm)
+    # Numbered in load order, after the guest image's. The CPU refuses the
+    # other vendor's.
+    install_modules "$root/lib/modules" 90 kvm_amd kvm_intel
+else
+    # KVM is built into an arm64 kernel.
+    bin=$(build_guest omega-vmm vmm-api e2e-runner)
+    cp "$bin"/{omega-remote,e2e} "$top/e2e/guest/nested-suite" "$root/bin/"
+    unit_tests "$root/nested/tests"
+fi
+cp "$bin/omega-vmm" "$root/bin/"
+initramfs "$root" "$out"
