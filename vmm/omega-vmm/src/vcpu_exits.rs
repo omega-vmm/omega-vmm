@@ -16,6 +16,7 @@ pub(crate) enum Device {
     Ecam,
     PciMemory,
     Vtd,
+    MsiFrame,
     NoMmio,
 }
 
@@ -26,7 +27,7 @@ pub(crate) enum Access {
 }
 
 impl Device {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Serial,
         Self::AcpiShutdown,
         Self::ConfigIo,
@@ -34,6 +35,7 @@ impl Device {
         Self::Ecam,
         Self::PciMemory,
         Self::Vtd,
+        Self::MsiFrame,
         Self::NoMmio,
     ];
 
@@ -66,6 +68,7 @@ impl Device {
             Self::Ecam => ("mmio", "pci_config"),
             Self::PciMemory => ("mmio", "pci_memory"),
             Self::Vtd => ("mmio", "vtd"),
+            Self::MsiFrame => ("mmio", "msi_frame"),
             Self::NoMmio => ("mmio", "none"),
         }
     }

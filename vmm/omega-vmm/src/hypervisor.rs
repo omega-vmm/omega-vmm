@@ -1,11 +1,11 @@
-//! What runs the guest: KVM on Linux. Each hypervisor's `Vm` has the same
-//! methods, and one is compiled in.
+//! What runs the guest: KVM on Linux. Each one's
+//! `Vm` has the same methods, and one is compiled in.
 
 #[cfg(target_os = "linux")]
 mod kvm;
 
 #[cfg(target_os = "linux")]
-pub(crate) use kvm::{Statistics, Vm};
+pub(crate) use kvm::{Statistics, Vm, check_host};
 
 use crate::vcpu_exits::Device;
 use anyhow::Result;

@@ -2,7 +2,7 @@
 //! RAM in guest physical address order, and its distances. A die is in one
 //! node, since its cores share a last-level cache.
 
-use crate::arch::topology::Topology;
+use crate::arch::topology::{LLC, Topology};
 use anyhow::{Result, bail, ensure};
 use std::ops::Range;
 use vmm_api::config::{Device, Vm};
@@ -20,7 +20,7 @@ pub(crate) struct Node {
 
 /// The nodes of `vm`, whose vCPUs are in `topology` and RAM is `ram`;
 /// none if it gives none.
-pub(crate) fn nodes(vm: &Vm, topology: &Topology, ram: &[Range<u64>]) -> Result<Vec<Node>> {
+pub(crate) fn nodes(vm: &Vm, topology: Topology, ram: &[Range<u64>]) -> Result<Vec<Node>> {
     let count = vm.numa.len();
     let numa = |rp: u8| usize::from(rp) < count.max(1);
     for d in &vm.pci {
@@ -104,8 +104,8 @@ pub(crate) fn nodes(vm: &Vm, topology: &Topology, ram: &[Range<u64>]) -> Result<
         let (first, other) = die_node[die];
         ensure!(
             node == other,
-            "CPUs {first} and {cpu} share a die but are in NUMA nodes {other} and {node}; \
-             give each node whole dies, as with --cpus dies=N"
+            "CPUs {first} and {cpu} share a {LLC} but are in NUMA nodes {other} and {node}; \
+             give each node whole {LLC}s, as with --cpus {LLC}s=N"
         );
     }
     Ok(nodes)
@@ -144,13 +144,13 @@ mod tests {
             .into_iter()
             .filter(|r| !r.is_empty())
             .collect();
-        nodes(vm, &topology, &ram)
+        nodes(vm, topology, &ram)
     }
 
     #[test]
     fn memory_is_shared_out_in_address_order() {
         let vm = vm(
-            "dies=2,cores=2",
+            "sockets=2,cores=2",
             &["cpus=0-1,memory=2G", "cpus=2-3,memory=2G,distances=21:10"],
         );
         let nodes = nodes_of(&vm).unwrap();
@@ -182,7 +182,7 @@ mod tests {
         let near = ["cpus=0,memory=1G", "cpus=1,memory=1G,distances=10:10"];
         assert!(err(vm("sockets=2", &near)).contains("distance 10 to node 0"));
         let split = ["cpus=0-2,memory=1G", "cpus=3,memory=1G"];
-        assert!(err(vm("4", &split)).starts_with("CPUs 0 and 3 share a die"));
+        assert!(err(vm("4", &split)).starts_with(&format!("CPUs 0 and 3 share a {LLC}")));
         assert!(
             nodes_of(&vm(
                 "sockets=2,cores=2",

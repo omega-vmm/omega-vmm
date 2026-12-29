@@ -17,6 +17,9 @@ const CORE: u32 = 2;
 const DIE: u32 = 5;
 const HTT: u32 = 1 << 28;
 
+/// What has a last-level cache of its own, as `Topology::die` counts them.
+pub(crate) const LLC: &str = "die";
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Topology {
     cpus: Cpus,

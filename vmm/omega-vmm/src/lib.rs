@@ -65,13 +65,14 @@ pub fn run(
         !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
         "only one of the serial port and the console can be on the terminal"
     );
+    platform::check(config)?;
+    hypervisor::check_host(config, seccomp)?;
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
-    platform::check(config)?;
     let topology = Topology::new(config.cpus)?;
-    let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
+    let nodes = numa::nodes(config, topology, &layout::ram(config.memory.0))?;
     let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
-    let mut vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
+    let vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let device_manager = DeviceManager::new(
         vm.irq(),
         vm.mem.clone(),
@@ -115,6 +116,7 @@ pub fn run(
         api::serve(path, vmm)?;
     }
 
+    vm.register(&mut io)?;
     platform::register_power(&mut io, exit.0.clone())?;
     platform::register_pci(&mut io, &device_manager, &vm.mmio64)?;
 

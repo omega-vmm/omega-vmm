@@ -1,6 +1,9 @@
 //! KVM: each vCPU a thread, doorbells ioeventfds, and interrupts irqfds and
 //! message signalled.
 
+#[cfg(target_arch = "aarch64")]
+#[path = "kvm/aarch64.rs"]
+mod arch;
 #[cfg(target_arch = "x86_64")]
 #[path = "kvm/x86_64.rs"]
 mod arch;
@@ -10,12 +13,11 @@ pub(crate) use stats::KvmStats as Statistics;
 
 use super::{Exit, Exits, foremost, mmio_read, mmio_write};
 use crate::arch::acpi::Firmware;
-use crate::arch::layout;
 use crate::arch::topology::Topology;
+use crate::arch::{layout, mmio64};
 use crate::metrics::{Metrics, Running};
-use crate::vcpu_exits::{Access, ExitDurations};
+use crate::vcpu_exits::{Access, Device, ExitDurations};
 use anyhow::{Context, Result, anyhow, ensure};
-use arch::Handled;
 use event::eventfd::EventFd;
 use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
@@ -24,14 +26,22 @@ use log::warn;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use vm_device::device_manager::IoManager;
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vmm_api::config;
 use vmm_pci::{IoEvents, Irq, dma};
 use vmm_seccomp::{Seccomp, Thread};
 use vmm_sys_util::signal::{Killable, SIGRTMIN};
+
+/// Refuses what this host cannot do for `vm`: nothing it can say before it
+/// is asked.
+#[expect(clippy::unnecessary_wraps, reason = "another host can refuse")]
+pub(crate) const fn check_host(_: &config::Vm, _: Seccomp) -> Result<()> {
+    Ok(())
+}
 
 /// What KVM keeps of the VM, which a reset makes anew.
 #[derive(Debug)]
@@ -40,13 +50,29 @@ struct Machine {
     vcpus: arch::Vcpus,
 }
 
+/// What an exit that not every architecture has comes to.
+enum Handled {
+    #[cfg_attr(
+        target_arch = "aarch64",
+        expect(dead_code, reason = "arm64 has no I/O ports")
+    )]
+    Access(Device, Access),
+    /// An exception, which this has the vCPU take.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        expect(dead_code, reason = "KVM decodes any access")
+    )]
+    Inject(fn(&VcpuFd) -> Result<()>),
+    Stop(Exit),
+}
+
 #[derive(Debug)]
 pub(crate) struct Vm {
     kvm: Kvm,
     /// Replaced when the guest resets.
     machine: Arc<RwLock<Machine>>,
     /// Those registered, each with its GSI.
-    irqfds: Vec<(EventFd, u32)>,
+    irqfds: Mutex<Vec<(EventFd, u32)>>,
     cpu: arch::Cpu,
     topology: Topology,
     pub mem: GuestMemoryMmap,
@@ -70,7 +96,7 @@ impl Vm {
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
         let cpu = arch::Cpu::new(&kvm, nested)?;
-        let mmio64 = layout::mmio64(cpu.physical_address_bits()?);
+        let mmio64 = mmio64(cpu.physical_address_bits()?);
         let ram = layout::ram(size);
         ensure!(
             ram.iter().all(|r| r.end <= mmio64.start),
@@ -82,11 +108,11 @@ impl Vm {
         } else {
             dma::private_ram(&ram)?
         };
-        let machine = create(&kvm, &cpu, &topology, &mem)?;
+        let machine = create(&kvm, &cpu, topology, &mem)?;
         Ok(Self {
             kvm,
             machine: Arc::new(RwLock::new(machine)),
-            irqfds: Vec::new(),
+            irqfds: Mutex::default(),
             cpu,
             topology,
             mem,
@@ -98,9 +124,9 @@ impl Vm {
     /// be set back, so the RAM goes to a new one. The guest's doorbells must
     /// be unregistered, as resetting its devices does.
     pub(crate) fn reset(&self) -> Result<()> {
-        let new = create(&self.kvm, &self.cpu, &self.topology, &self.mem)?;
+        let new = create(&self.kvm, &self.cpu, self.topology, &self.mem)?;
         let mut machine = self.machine.write().unwrap();
-        for (irqfd, gsi) in &self.irqfds {
+        for (irqfd, gsi) in &*self.irqfds.lock().unwrap() {
             // Linux 6.17 lets an eventfd be the irqfd of one VM only.
             machine.fd.unregister_irqfd(irqfd, *gsi)?;
             new.fd.register_irqfd(irqfd, *gsi)?;
@@ -125,6 +151,11 @@ impl Vm {
         })
     }
 
+    /// Has `io` reach the hypervisor's own devices.
+    pub(crate) fn register(&self, io: &mut IoManager) -> Result<()> {
+        arch::register(io, self.irq())
+    }
+
     /// Doorbells as KVM ioeventfds: a write of any width to one signals
     /// its eventfd without leaving the kernel.
     pub(crate) fn io_events(&self) -> IoEvents {
@@ -145,10 +176,11 @@ impl Vm {
     }
 
     /// Signals interrupt `irq`, an edge, whenever `irqfd` is written.
-    pub(crate) fn register_irqfd(&mut self, irqfd: &EventFd, irq: u32) -> Result<()> {
+    pub(crate) fn register_irqfd(&self, irqfd: &EventFd, irq: u32) -> Result<()> {
         let gsi = arch::gsi(irq);
         (self.machine.read().unwrap().fd).register_irqfd(irqfd, gsi)?;
-        self.irqfds.push((irqfd.try_clone()?, gsi));
+        let irqfd = irqfd.try_clone()?;
+        self.irqfds.lock().unwrap().push((irqfd, gsi));
         Ok(())
     }
 
@@ -164,7 +196,7 @@ impl Vm {
     ) -> Result<Exit> {
         let mut machine = self.machine.write().unwrap();
         let Machine { fd, vcpus } = &mut *machine;
-        let vcpus = arch::start(fd, vcpus, &self.cpu, &self.topology, entry)?;
+        let vcpus = arch::start(fd, vcpus, &self.cpu, self.topology, entry)?;
         let mut exits = Vec::new();
         if let Some(metrics) = metrics {
             exits.resize_with(vcpus.len(), Arc::<ExitDurations>::default);
@@ -226,7 +258,7 @@ fn interrupt_vcpus() -> io::Result<()> {
 fn create(
     kvm: &Kvm,
     cpu: &arch::Cpu,
-    topology: &Topology,
+    topology: Topology,
     mem: &GuestMemoryMmap,
 ) -> Result<Machine> {
     let (vm, vcpus) = arch::create(kvm, cpu, topology)?;
@@ -262,6 +294,10 @@ fn run_vcpu(
             Ok(VcpuExit::MmioWrite(addr, data)) => (mmio_write(io, addr, data), Access::Write),
             Ok(exit) => match arch::handle(exit, io)? {
                 Handled::Access(device, access) => (device, access),
+                Handled::Inject(inject) => {
+                    inject(&vcpu)?;
+                    (Device::NoMmio, Access::Read)
+                }
                 Handled::Stop(exit) => return Ok(Some(exit)),
             },
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => continue,

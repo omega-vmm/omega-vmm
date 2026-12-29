@@ -1,7 +1,13 @@
+#[cfg(not(target_os = "linux"))]
+#[path = "device_manager/no_vfio.rs"]
+mod vfio;
+#[cfg(target_os = "linux")]
+mod vfio;
+
 use crate::acpi;
 use crate::arch::layout::{ECAM, MSI};
 use crate::arch::vtd::Vtd;
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU8;
@@ -23,7 +29,6 @@ use vmm_pci::switch::Switch;
 use vmm_pci::{Access, Bdf, Count, Doorbell, IoEvents, Irq};
 use vmm_pcie_link::{Event, LinkDevice};
 use vmm_seccomp::Seccomp;
-use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
 
 /// The most queues a disk has unless more are asked for: each has a thread
@@ -297,7 +302,7 @@ impl DeviceManager {
         let old = self.port(id)?.device;
         self.check_ids(std::slice::from_ref(&dev), old.as_ref())?;
         if dev.maps_memory() && self.mem.iter().any(|r| r.file_offset().is_none()) {
-            let e = anyhow!("{dev} maps the guest's memory, which takes --shared-memory");
+            let e = anyhow!("{dev}: {}", vfio::NOT_MAPPED);
             return Err(Error::Invalid(e));
         }
         let built = self.build(&dev, false)?;
@@ -458,31 +463,8 @@ impl DeviceManager {
                 )?;
                 Box::new(dev)
             }
-            Device::VfioUser(v) => {
-                let pf = Box::new(Client::connect(&v.socket)?);
-                let vfs = v
-                    .vfs
-                    .iter()
-                    .map(|s| -> anyhow::Result<Box<dyn Vfio>> { Ok(Box::new(Client::connect(s)?)) })
-                    .collect::<anyhow::Result<_>>()?;
-                Box::new(VfioDevice::new(
-                    dev.to_string(),
-                    pf,
-                    vfs,
-                    &self.irq,
-                    &self.mem,
-                ))
-            }
-            Device::Vfio(v) => {
-                let f = Box::new(Host::open(&v.device).with_context(|| v.device.clone())?);
-                Box::new(VfioDevice::new(
-                    dev.to_string(),
-                    f,
-                    Vec::new(),
-                    &self.irq,
-                    &self.mem,
-                ))
-            }
+            Device::VfioUser(v) => vfio::over_socket(dev, v, &self.irq, &self.mem)?,
+            Device::Vfio(v) => vfio::on_host(dev, v, &self.irq, &self.mem)?,
             Device::Net(n) => {
                 let mac = n.mac.unwrap_or_else(Mac::random);
                 let net = Net::new(&n.tap, mac.0, usize::from(n.queues.get()))?;

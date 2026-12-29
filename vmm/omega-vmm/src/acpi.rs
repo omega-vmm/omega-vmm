@@ -84,7 +84,7 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
     }
     xsdt.add_entry(mcfg);
     if numa {
-        xsdt.add_entry(tables.put(srat(&p.topology, p.numa).as_slice())?);
+        xsdt.add_entry(tables.put(srat(p.topology, p.numa).as_slice())?);
         xsdt.add_entry(tables.put(slit(p.numa).as_slice())?);
     }
     match p.iommu {
@@ -138,7 +138,7 @@ fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
 }
 
 /// Each vCPU's and each piece of RAM's node.
-fn srat(topology: &Topology, nodes: &[Node]) -> Sdt {
+fn srat(topology: Topology, nodes: &[Node]) -> Sdt {
     let mut srat = Sdt::new(*b"SRAT", 48, 3, OEM, TABLE, 1);
     srat.write_u32(36, 1);
     for (domain, node) in (0_u32..).zip(nodes) {
@@ -216,7 +216,7 @@ impl Aml for Osc {
 }
 
 fn dsdt(p: &Platform<'_>) -> Sdt {
-    let (host_bridges, mmio64, topology) = (&p.host_bridges, &p.mmio64, &p.topology);
+    let (host_bridges, mmio64, topology) = (&p.host_bridges, &p.mmio64, p.topology);
     let numa = !p.numa.is_empty();
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
     for (i, (node, buses)) in host_bridges.iter().enumerate() {

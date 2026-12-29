@@ -1,6 +1,7 @@
 //! KVM's part for x86-64: a PC's interrupt controllers and timers, CPUID,
 //! and I/O ports.
 
+use super::Handled;
 use crate::arch::acpi::Firmware;
 use crate::arch::boot;
 use crate::arch::cpuid;
@@ -13,6 +14,7 @@ use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use log::debug;
 use vm_device::bus::PioAddress;
 use vm_device::device_manager::{IoManager, PioManager};
+use vmm_pci::Irq;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
 
@@ -43,7 +45,7 @@ pub(super) const fn firmware(_: &Cpu) -> Firmware {
 pub(super) struct Vcpus;
 
 /// A VM without memory.
-pub(super) fn create(kvm: &Kvm, _: &Cpu, _: &Topology) -> Result<(VmFd, Vcpus)> {
+pub(super) fn create(kvm: &Kvm, _: &Cpu, _: Topology) -> Result<(VmFd, Vcpus)> {
     let vm = kvm.create_vm()?;
     vm.set_tss_address(TSS_ADDRESS)?;
     vm.create_irq_chip()?;
@@ -60,7 +62,7 @@ pub(super) fn start(
     vm: &VmFd,
     _: &mut Vcpus,
     cpu: &Cpu,
-    topology: &Topology,
+    topology: Topology,
     entry: u64,
 ) -> Result<Vec<VcpuFd>> {
     let mut vcpus = Vec::new();
@@ -92,10 +94,10 @@ pub(super) const fn gsi(irq: u32) -> u32 {
     irq
 }
 
-/// What an exit that no other architecture has comes to.
-pub(super) enum Handled {
-    Access(Device, Access),
-    Stop(Exit),
+/// All of its devices are KVM's own.
+#[expect(clippy::unnecessary_wraps, reason = "other architectures can fail")]
+pub(super) fn register(_: &mut IoManager, _: Irq) -> Result<()> {
+    Ok(())
 }
 
 #[expect(

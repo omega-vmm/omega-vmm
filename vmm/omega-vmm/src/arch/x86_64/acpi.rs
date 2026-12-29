@@ -54,7 +54,7 @@ pub(crate) fn tables(p: &Platform<'_>) -> Vec<Vec<u8>> {
 }
 
 /// The SRAT's Processor Local APIC Affinity for vCPU `cpu`.
-pub(crate) fn cpu_affinity(topology: &Topology, cpu: u8, domain: u32) -> Vec<u8> {
+pub(crate) fn cpu_affinity(topology: Topology, cpu: u8, domain: u32) -> Vec<u8> {
     const ENABLED: u32 = 1;
     let [d0, d1, d2, d3] = domain.to_le_bytes();
     let mut apic = vec![0, 16, d0, topology.apic_id(cpu)];
@@ -75,7 +75,7 @@ pub(crate) fn serial_registers() -> aml::IO {
 }
 
 /// What the DSDT has of x86-64 alone: the soft-off state.
-pub(crate) fn devices(_: &Topology) -> Vec<u8> {
+pub(crate) fn devices(_: Topology) -> Vec<u8> {
     let s5 = S5;
     bytes(&aml::Name::new(
         "_S5_".into(),
