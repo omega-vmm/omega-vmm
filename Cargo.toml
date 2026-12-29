@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 e2e-agent = { path = "e2e/agent" }
+e2e-harness = { path = "e2e/harness" }
 e2e-protocol = { path = "e2e/protocol" }
 event = { path = "sys/event" }
 guest-ram = { path = "sys/guest-ram" }

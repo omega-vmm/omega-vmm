@@ -1,29 +1,45 @@
-//! `e2e bench`: how fast the VMM's virtio devices are, beside another
-//! build's. Numbers are of this machine as it is now, so runs of the two
-//! alternate, and the median of each is what counts.
+//! How fast the VMM's virtio devices are, beside another build's: virtio-blk,
+//! also behind each IOMMU, virtio-net on the tap omega-mq0, and
+//! virtio-vsock. Numbers are of this machine as it is now, so runs of the
+//! two alternate, and the median of each is what counts.
 
-use crate::{TAP, build, image};
-use anyhow::{Context, Result, ensure};
-use e2e_protocol::{Line, bench, echo, vsock};
-use e2e_runner::{IOMMUS, Image, Run};
-use std::fs::{self, File};
+use anyhow::{Context, Result};
+use clap::Parser;
+use e2e_harness::{TempFile, Vm};
+use e2e_protocol::{Line, bench, echo};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Duration;
 
 const DISK: usize = 1 << 30;
 /// What virtio-net is measured on: the peer of a socket would have to
 /// speak TCP itself, and be what is measured.
 const TAPS: bool = cfg!(target_os = "linux");
+/// What `--iommu` takes on this machine: VT-d is of x86-64 alone.
+const IOMMUS: &[&str] = if cfg!(target_arch = "x86_64") {
+    &["virtio", "intel"]
+} else {
+    &["virtio"]
+};
 
-/// The median of `runs` runs of this checkout's VMM, and of `base`.
-pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
-    let this = image()?;
-    let vmms: Vec<Image> = std::iter::once(this.clone())
-        .chain(base.map(|vmm| Image { vmm, ..this }))
-        .collect();
+/// Measures the VMM's virtio devices. The disk is a file in TMPDIR, to be in
+/// memory.
+#[derive(Parser, Debug)]
+#[command(name = "cargo xtask bench")]
+struct Args {
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+    /// Another omega-vmm to compare with.
+    #[arg(long, value_name = "PROGRAM")]
+    base: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let Args { runs, base } = Args::parse();
+    let vmms: Vec<PathBuf> = std::iter::once(e2e_harness::vmm()).chain(base).collect();
     if TAPS {
         let tcp = TcpListener::bind((*echo::ADDR.ip(), bench::PORT))
             .context("the host's address on its taps, as tools/tap-pair.sh sets up")?;
@@ -50,7 +66,6 @@ pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
             names.push(&m.name);
         }
     }
-    println!();
     for name in names {
         let (this, unit) = median(&results[0], name).context("a result")?;
         print!("{name:32} {this:>11} {unit:14}");
@@ -59,7 +74,7 @@ pub(crate) fn run(runs: usize, base: Option<PathBuf>) -> Result<u8> {
         }
         println!();
     }
-    Ok(0)
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -76,53 +91,45 @@ fn median(results: &[Measured], name: &str) -> Option<(f64, String)> {
     Some((m.value, m.unit.clone()))
 }
 
-/// What guests of `image` measure: every device, then the disk behind each
+/// What guests of `vmm` measure: every device, then the disk behind each
 /// IOMMU.
-fn guest(image: &Image) -> Result<Vec<Measured>> {
-    let run = Run::new(image.clone(), &build().join("bench"))?;
+fn guest(vmm: &Path) -> Result<Vec<Measured>> {
     // Written, for a hole reads faster than data.
-    let disk = run.tmp.join("disk.img");
-    fs::write(&disk, vec![0xa5; DISK]).context("the disk")?;
-    let disk = format!("path={},queues=4,bus=rp0", disk.display());
-    let vsock = run.socket("vsock")?;
-    let host = UnixListener::bind(format!("{vsock}_{}", bench::PORT))?;
+    let disk = TempFile::new(&vec![0xa5; DISK], DISK as u64)?;
+    let args = format!("--cpus 4 --memory 2G --disk path={disk},queues=4,bus=rp0");
+    let (net, command) = if TAPS {
+        ("--net tap=omega-mq0,queues=4", "e2e-guest bench")
+    } else {
+        ("", "e2e-guest bench --no-net")
+    };
+    let mut vm = Vm::boot_on(vmm, &format!("{args} {net} --root-port id=rp0"))?;
+    let host = UnixListener::bind(format!("{}_{}", vm.vsock().display(), bench::PORT))?;
     thread::spawn(move || {
         for stream in host.incoming().flatten() {
             thread::spawn(move || serve(stream));
         }
     });
-    let args = ["--cpus", "4", "--memory", "2G", "--disk", &disk];
-    let mut all = args.to_vec();
-    let net = format!("tap={TAP},queues=4");
-    let vsock = format!("cid={},socket={vsock}", vsock::CID);
-    all.extend(["--root-port", "id=rp0", "--vsock", &vsock]);
-    let command = if TAPS {
-        all.extend(["--net", &net]);
-        "e2e-guest bench"
-    } else {
-        "e2e-guest bench --no-net"
-    };
-    let mut results = boot(&run, command, &all, "")?;
-    let bench = "e2e-guest bench --disk";
-    // Flushing the IOTLB from a timer, as Linux does unless told not to.
-    let lazy =
-        format!("for t in /sys/kernel/iommu_groups/*/type; do echo DMA-FQ > $t; done; {bench}");
+    let mut results = measure(&mut vm, command, "")?;
+    vm.power_off()?;
+
     for &iommu in IOMMUS {
-        let command = if iommu == "intel" { &lazy } else { bench };
-        let mut args = args.to_vec();
-        args.extend(["--root-port", "id=rp0,iommu=on", "--iommu", iommu]);
-        results.extend(boot(&run, command, &args, &format!("{iommu}-iommu-"))?);
+        let args = format!("{args} --root-port id=rp0,iommu=on --iommu {iommu}");
+        let mut vm = Vm::boot_on(vmm, &args)?;
+        if iommu == "intel" {
+            // Flushing the IOTLB from a timer, as Linux does unless told not to.
+            vm.sh("for t in /sys/kernel/iommu_groups/*/type; do echo DMA-FQ > $t; done")?;
+        }
+        let prefix = format!("{iommu}-iommu-");
+        results.extend(measure(&mut vm, "e2e-guest bench --disk", &prefix)?);
+        vm.power_off()?;
     }
     Ok(results)
 }
 
 /// The results of `command`, their names after `prefix`.
-fn boot(run: &Run, command: &str, args: &[&str], prefix: &str) -> Result<Vec<Measured>> {
-    let status = run.boot(command, args)?.wait()?;
-    ensure!(status == 0, "{command}: exit {status}");
-    let console = File::open(run.out.join("console.log"))?;
-    let console = io::read_to_string(console)?;
-    (console.lines())
+fn measure(vm: &mut Vm, command: &str, prefix: &str) -> Result<Vec<Measured>> {
+    vm.set_patience(Duration::from_mins(5));
+    (vm.exec(command)?.lines())
         .filter_map(|line| match Line::parse(line)? {
             Line::Ok(result) => Some(result),
             Line::Fail(_) | Line::Step(_) | Line::Exit(_) => None,
