@@ -225,16 +225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "e2e-agent"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "e2e-bench"
 version = "0.0.0"
 dependencies = [
@@ -269,12 +259,11 @@ name = "e2e-harness"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "e2e-agent",
  "e2e-protocol",
+ "guest-client",
  "pci-spec",
  "pci-testing",
  "pcie-link",
- "serde_json",
 ]
 
 [[package]]
@@ -353,6 +342,23 @@ dependencies = [
  "libc",
  "r-efi",
  "rand_core",
+]
+
+[[package]]
+name = "guest-agent"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guest-client"
+version = "0.0.0"
+dependencies = [
+ "guest-agent",
+ "serde_json",
 ]
 
 [[package]]

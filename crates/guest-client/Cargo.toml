@@ -1,16 +1,12 @@
 [package]
-name = "e2e-agent"
+name = "guest-client"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
-serde.workspace = true
+guest-agent.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true
