@@ -446,6 +446,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "event",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",

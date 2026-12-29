@@ -1,16 +1,16 @@
-use crate::vm::Exit;
+use crate::hypervisor::Exit;
 use anyhow::Result;
 use libc::{SIGINT, SIGTERM, c_int, sigset_t};
 use std::io;
+use std::mem::MaybeUninit;
 use std::sync::mpsc::Sender;
 use std::thread;
-use vmm_sys_util::signal::{SIGRTMIN, create_sigset};
 
 /// Has SIGTERM and SIGINT stop the VM. Call it before spawning threads,
 /// each of which must block the signals too. A second signal kills the
 /// VMM, should stopping take too long.
 pub(crate) fn stop_vm(exit: Sender<Result<Exit>>) -> io::Result<()> {
-    let signals = create_sigset(&[SIGTERM, SIGINT])?;
+    let signals = sigset(&[SIGTERM, SIGINT])?;
     mask(libc::SIG_BLOCK, &signals)?;
     thread::Builder::new()
         .name("signals".into())
@@ -27,15 +27,21 @@ pub(crate) fn stop_vm(exit: Sender<Result<Exit>>) -> io::Result<()> {
     Ok(())
 }
 
-/// Has the signal that stops a vCPU interrupt `KVM_RUN` and nothing else.
-pub(crate) fn interrupt_vcpus() -> io::Result<()> {
-    const extern "C" fn ignore(_: c_int) {}
-    // SAFETY: the handler does nothing, so it is safe at any point; glibc
-    // has system calls that can be restarted do so.
-    match unsafe { libc::signal(SIGRTMIN(), ignore as *const () as libc::sighandler_t) } {
-        libc::SIG_ERR => Err(io::Error::last_os_error()),
-        _ => Ok(()),
+fn sigset(signals: &[c_int]) -> io::Result<sigset_t> {
+    let mut set = MaybeUninit::uninit();
+    // SAFETY: sigemptyset writes the set.
+    if unsafe { libc::sigemptyset(set.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: sigemptyset initialized it.
+    let mut set = unsafe { set.assume_init() };
+    for &signal in signals {
+        // SAFETY: sigaddset changes the initialized set.
+        if unsafe { libc::sigaddset(&raw mut set, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(set)
 }
 
 fn mask(how: c_int, signals: &sigset_t) -> io::Result<()> {

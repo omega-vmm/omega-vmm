@@ -1,10 +1,10 @@
 //! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+).
 
-use crate::devices::acpi::RESET_VALUE;
-use crate::layout::{
+use super::layout::{
     ACPI_SHUTDOWN, BOOT_STACK, CMDLINE, CMDLINE_MAX, EBDA, ECAM, GDT, HIMEM, PD, PDPT, PML4,
     RESET_VECTOR, ZERO_PAGE,
 };
+use super::power::RESET_VALUE;
 use anyhow::{Context, Result, bail, ensure};
 use kvm_bindings::{kvm_fpu, kvm_regs, kvm_segment};
 use kvm_ioctls::VcpuFd;
@@ -15,7 +15,6 @@ use linux_loader::loader::bootparam::boot_params;
 use linux_loader::loader::{KernelLoader, bzimage::BzImage, load_cmdline};
 use std::fs::File;
 use std::ops::Range;
-use std::path::PathBuf;
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
 };
@@ -53,7 +52,7 @@ pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     params.hdr.cmd_line_ptr = CMDLINE as u32;
     params.hdr.cmdline_size = cmdline.len() as u32 + 1;
     if !vm.initramfs.is_empty() {
-        let data = initramfs(&vm.initramfs)?;
+        let data = crate::initramfs::read(&vm.initramfs)?;
         let top = ram[0].end.min(u64::from(hdr.initrd_addr_max) + 1);
         let at = top
             .checked_sub(data.len() as u64)
@@ -89,18 +88,6 @@ pub(crate) fn load(mem: &GuestMemoryMmap, vm: &Vm, rsdp: u64) -> Result<u64> {
     write_page_tables(mem)?;
     mem.write_slice(&gdt().map(u64::to_le_bytes).concat(), GuestAddress(GDT))?;
     Ok(loaded.kernel_load.raw_value() + STARTUP_64)
-}
-
-/// The archives one after another, each from a 4-byte boundary as the
-/// kernel's unpacker needs.
-fn initramfs(paths: &[PathBuf]) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    for path in paths {
-        data.resize(data.len().next_multiple_of(4), 0);
-        let file = std::fs::read(path).with_context(|| path.display().to_string())?;
-        data.extend(file);
-    }
-    Ok(data)
 }
 
 /// Writes ACPI's reset register. Linux without EFI reboots through the BIOS

@@ -1,5 +1,6 @@
 use crate::acpi;
-use crate::layout::{ECAM, MSI, PCI_CONFIG_IO};
+use crate::arch::layout::{ECAM, MSI};
+use crate::arch::vtd::Vtd;
 use anyhow::{Context, anyhow, ensure};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -9,8 +10,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
-use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
-use vm_device::{DeviceMmio, DevicePio};
+use vm_device::DeviceMmio;
+use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::{self, Device, Mac, PortError, State, Status};
 use vmm_pci::config_space::PortType;
@@ -24,7 +25,6 @@ use vmm_pcie_link::{Event, LinkDevice};
 use vmm_seccomp::Seccomp;
 use vmm_vfio::{Client, Host, Vfio, VfioDevice};
 use vmm_virtio::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
-use vmm_vtd::RemappingUnit;
 
 /// The most queues a disk has unless more are asked for: each has a thread
 /// and descriptors of its own.
@@ -58,7 +58,7 @@ impl From<anyhow::Error> for Error {
 #[derive(Debug)]
 enum Iommu {
     Virtio { at: Bdf, endpoints: Arc<Endpoints> },
-    Intel(Arc<RemappingUnit>),
+    Intel(Arc<Vtd>),
 }
 
 /// The PCI Express hierarchy, and what it takes to add devices to it.
@@ -175,12 +175,12 @@ impl DeviceManager {
         let root = self.root.lock().unwrap();
         Some(match self.iommu.get()? {
             &Iommu::Virtio { at, .. } => acpi::Iommu::Virtio(at, root.iommu_buses()),
-            Iommu::Intel(_) => acpi::Iommu::Intel(root.iommu_ports()),
+            Iommu::Intel(unit) => acpi::Iommu::Intel(unit.dmar(&root.iommu_ports())),
         })
     }
 
     /// The VT-d remapping unit, if it is the IOMMU.
-    pub(crate) fn remapping_unit(&self) -> Option<Arc<RemappingUnit>> {
+    pub(crate) fn remapping_unit(&self) -> Option<Arc<Vtd>> {
         match self.iommu.get()? {
             Iommu::Intel(unit) => Some(Arc::clone(unit)),
             Iommu::Virtio { .. } => None,
@@ -253,7 +253,7 @@ impl DeviceManager {
                     }
                 }
                 config::Iommu::Intel => {
-                    let unit = RemappingUnit::new(self.mem.clone(), self.irq.clone(), self.shared);
+                    let unit = Vtd::new(self.mem.clone(), self.irq.clone(), self.shared)?;
                     Iommu::Intel(Arc::new(unit))
                 }
             };
@@ -282,7 +282,7 @@ impl DeviceManager {
     }
 
     /// A configuration write can change what the bridges forward.
-    fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
+    pub(crate) fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
         let mut root = self.root.lock().unwrap();
         f(&mut root);
         if config_write {
@@ -565,19 +565,6 @@ fn port_ids(dev: &Device, out: &mut Vec<String>) {
         if let Some(d) = below {
             port_ids(d, out);
         }
-    }
-}
-
-impl DevicePio for DeviceManager {
-    fn pio_read(&self, base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
-        let port = base.0 + offset;
-        self.access(false, |root| root.pio(port, Access::Read(data)));
-    }
-
-    fn pio_write(&self, base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
-        let port = base.0 + offset;
-        let config_write = port >= PCI_CONFIG_IO.start + 4;
-        self.access(config_write, |root| root.pio(port, Access::Write(data)));
     }
 }
 

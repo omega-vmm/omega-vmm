@@ -1,20 +1,14 @@
 //! Hardware-reduced ACPI: the PCI Express host bridges and their ECAM, the
-//! local APICs and IO-APIC, COM1, the sleep and reset registers, the NUMA
-//! nodes of CPUs, memory and host bridges, and the IOMMU's place in the
-//! hierarchy.
+//! serial port and power button, the NUMA nodes of CPUs, memory and host
+//! bridges, and the IOMMU's place in the hierarchy; from `arch`, the CPUs,
+//! their interrupt controller and how the guest powers off.
 
-use crate::devices::acpi::{RESET_VALUE, S5};
-use crate::layout::{
-    ACPI, ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, IOAPIC, LAPIC, MMIO32, POWER_BUTTON_IRQ, VTD,
-};
+use crate::arch;
+use crate::arch::layout::{ACPI, COM1_IRQ, ECAM, MMIO32, POWER_BUTTON_IRQ};
+use crate::arch::topology::Topology;
 use crate::numa::Node;
-use crate::topology::Topology;
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
-use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
-use acpi_tables::madt::{
-    EnabledStatus, IoApic, LocalInterruptController, MADT, ProcessorLocalApic,
-};
 use acpi_tables::mcfg::MCFG;
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::sdt::Sdt;
@@ -27,8 +21,8 @@ use std::ops::{Range, RangeInclusive};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_pci::Bdf;
 
-const OEM: [u8; 6] = *b"OMEGA ";
-const TABLE: [u8; 8] = *b"OMEGAVMM";
+pub(crate) const OEM: [u8; 6] = *b"OMEGA ";
+pub(crate) const TABLE: [u8; 8] = *b"OMEGAVMM";
 /// What a power button is notified of when pressed.
 const BUTTON_PRESSED: u8 = 0x80;
 /// The `_OSC` UUID of a PCI host bridge (PCI Firmware 3.3, 4.5.1).
@@ -41,8 +35,6 @@ const OSC_CONTROLS: u32 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4;
 const OSC_UNRECOGNIZED_UUID: u32 = 1 << 2;
 const OSC_UNRECOGNIZED_REVISION: u32 = 1 << 3;
 const OSC_CAPABILITIES_MASKED: u32 = 1 << 4;
-const NO_VGA: u16 = 1 << 2;
-const NO_CMOS_RTC: u16 = 1 << 5;
 
 /// What the tables describe.
 pub(crate) struct Platform<'a> {
@@ -53,6 +45,7 @@ pub(crate) struct Platform<'a> {
     pub host_bridges: Vec<(u8, RangeInclusive<u8>)>,
     pub mmio64: Range<u64>,
     pub iommu: Option<Iommu>,
+    pub firmware: arch::acpi::Firmware,
 }
 
 /// An IOMMU, and what it translates.
@@ -60,8 +53,8 @@ pub(crate) enum Iommu {
     /// A virtio-iommu's address, and the buses whose requests it
     /// translates.
     Virtio(Bdf, Vec<RangeInclusive<u8>>),
-    /// The root ports whose requests the VT-d remapping unit translates.
-    Intel(Vec<Bdf>),
+    /// VT-d's remapping unit, by its own table.
+    Intel(Sdt),
 }
 
 /// Writes the tables; returns the RSDP's address.
@@ -72,41 +65,24 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
     };
     let rsdp_at = tables.reserve(Rsdp::len());
     let numa = !p.numa.is_empty();
-    let dsdt = tables.put(dsdt(&p.host_bridges, &p.mmio64, numa).as_slice())?;
+    let dsdt = tables.put(dsdt(&p).as_slice())?;
 
     let mut fadt = FADTBuilder::new(OEM, TABLE, 1)
         .flag(Flags::HwReducedAcpi)
-        .flag(Flags::ResetRegSup)
         .dsdt_64(dsdt);
-    fadt.iapc_boot_arch = (NO_VGA | NO_CMOS_RTC).into();
-    let [sleep_control, sleep_status, reset] = [0, 1, 2].map(|n| ACPI_SHUTDOWN.start + n);
-    fadt.sleep_control_reg = io_register(sleep_control);
-    fadt.sleep_status_reg = io_register(sleep_status);
-    fadt.reset_reg = io_register(reset);
-    fadt.reset_value = RESET_VALUE;
+    arch::acpi::fadt(&mut fadt, &p);
     let fadt = tables.put(&bytes(&fadt.finalize()))?;
-
-    let mut madt = MADT::new(
-        OEM,
-        TABLE,
-        1,
-        LocalInterruptController::Address(LAPIC as u32),
-    );
-    for n in 0..p.topology.count() {
-        let apic = p.topology.apic_id(n);
-        madt.add_structure(ProcessorLocalApic::new(n, apic, EnabledStatus::Enabled));
-    }
-    madt.add_structure(IoApic::new(0, IOAPIC as u32, 0));
-    let madt = tables.put(&bytes(&madt))?;
 
     let mut mcfg = MCFG::new(OEM, TABLE, 1);
     mcfg.add_ecam(ECAM.start, 0, 0, 255);
     let mcfg = tables.put(&bytes(&mcfg))?;
 
     let mut xsdt = XSDT::new(OEM, TABLE, 1);
-    for t in [fadt, madt, mcfg] {
-        xsdt.add_entry(t);
+    xsdt.add_entry(fadt);
+    for t in arch::acpi::tables(&p) {
+        xsdt.add_entry(tables.put(&t)?);
     }
+    xsdt.add_entry(mcfg);
     if numa {
         xsdt.add_entry(tables.put(srat(&p.topology, p.numa).as_slice())?);
         xsdt.add_entry(tables.put(slit(p.numa).as_slice())?);
@@ -115,7 +91,7 @@ pub(crate) fn write(mem: &GuestMemoryMmap, p: Platform<'_>) -> Result<u64> {
         Some(Iommu::Virtio(at, buses)) => {
             xsdt.add_entry(tables.put(&bytes(&viot_table(at, buses)))?);
         }
-        Some(Iommu::Intel(ports)) => xsdt.add_entry(tables.put(dmar(&ports).as_slice())?),
+        Some(Iommu::Intel(dmar)) => xsdt.add_entry(tables.put(dmar.as_slice())?),
         None => {}
     }
     let xsdt = tables.put(&bytes(&xsdt))?;
@@ -143,7 +119,7 @@ impl Tables<'_> {
     }
 }
 
-fn bytes(t: &dyn Aml) -> Vec<u8> {
+pub(crate) fn bytes(t: &dyn Aml) -> Vec<u8> {
     let mut v = Vec::new();
     t.to_aml_bytes(&mut v);
     v
@@ -161,55 +137,13 @@ fn viot_table(iommu: Bdf, buses: Vec<RangeInclusive<u8>>) -> VIOT {
     viot
 }
 
-/// One remapping unit, at `VTD`, for what is below `ports`.
-/// The remapping unit for the devices below `ports`, which may use
-/// Address Translation Services.
-fn dmar(ports: &[Bdf]) -> Sdt {
-    const HOST_ADDRESS_WIDTH: u8 = 48;
-    const DRHD: u16 = 0;
-    const ATSR: u16 = 2;
-    const PCI_SUB_HIERARCHY: u8 = 2;
-    let mut dmar = Sdt::new(*b"DMAR", 48, 1, OEM, TABLE, 1);
-    dmar.write_u8(36, HOST_ADDRESS_WIDTH - 1);
-    let scopes: Vec<u8> = (ports.iter())
-        .flat_map(|p| [PCI_SUB_HIERARCHY, 8, 0, 0, 0, p.bus, p.dev(), p.func()])
-        .collect();
-    let mut drhd = Vec::new();
-    drhd.extend(DRHD.to_le_bytes());
-    drhd.extend((16 + scopes.len() as u16).to_le_bytes());
-    drhd.extend([0, 0]);
-    drhd.extend(0_u16.to_le_bytes());
-    drhd.extend(VTD.start.to_le_bytes());
-    drhd.extend(&scopes);
-    dmar.append_slice(&drhd);
-    let mut atsr = Vec::new();
-    atsr.extend(ATSR.to_le_bytes());
-    atsr.extend((8 + scopes.len() as u16).to_le_bytes());
-    atsr.extend([0, 0]);
-    atsr.extend(0_u16.to_le_bytes());
-    atsr.extend(&scopes);
-    dmar.append_slice(&atsr);
-    dmar
-}
-
-fn io_register(port: u16) -> GAS {
-    GAS::new(Space::SystemIo, 8, 0, AccessSize::ByteAccess, port.into())
-}
-
 /// Each vCPU's and each piece of RAM's node.
 fn srat(topology: &Topology, nodes: &[Node]) -> Sdt {
-    const ENABLED: u32 = 1;
     let mut srat = Sdt::new(*b"SRAT", 48, 3, OEM, TABLE, 1);
     srat.write_u32(36, 1);
     for (domain, node) in (0_u32..).zip(nodes) {
-        let [d0, d1, d2, d3] = domain.to_le_bytes();
         for &cpu in &node.cpus {
-            // Processor Local APIC Affinity.
-            let mut apic = vec![0, 16, d0, topology.apic_id(cpu)];
-            apic.extend(ENABLED.to_le_bytes());
-            apic.extend([0, d1, d2, d3]);
-            apic.extend(0_u32.to_le_bytes());
-            srat.append_slice(&apic);
+            srat.append_slice(&arch::acpi::cpu_affinity(topology, cpu, domain));
         }
         for r in &node.memory {
             let memory = MemoryAffinity::new(domain, r.start, r.end - r.start).enabled();
@@ -281,7 +215,9 @@ impl Aml for Osc {
     }
 }
 
-fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bool) -> Sdt {
+fn dsdt(p: &Platform<'_>) -> Sdt {
+    let (host_bridges, mmio64, topology) = (&p.host_bridges, &p.mmio64, &p.topology);
+    let numa = !p.numa.is_empty();
     let mut dsdt = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, 1);
     for (i, (node, buses)) in host_bridges.iter().enumerate() {
         let n = host_bridges.len();
@@ -302,10 +238,10 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
         );
         let bus_numbers =
             AddressSpace::new_bus_number(u16::from(*buses.start()), u16::from(*buses.end()));
-        let cf8 = aml::IO::new(0xcf8, 0xcf8, 1, 8);
+        let ports = arch::acpi::host_bridge_ports();
         let mut crs: Vec<&dyn Aml> = vec![&bus_numbers, &mmio32, &mmio64];
-        if i == 0 {
-            crs.insert(1, &cf8);
+        if let Some(ports) = ports.as_ref().filter(|_| i == 0) {
+            crs.insert(1, ports);
         }
         let crs = aml::ResourceTemplate::new(crs);
         let (uid, bbn, pxm) = (i, *buses.start(), u32::from(*node));
@@ -317,7 +253,11 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
         let bbn = aml::Name::new("_BBN".into(), &bbn);
         let crs = aml::Name::new("_CRS".into(), &crs);
         let pxm = aml::Name::new("_PXM".into(), &pxm);
+        let coherent = aml::Name::new("_CCA".into(), &aml::ONE);
         let mut body: Vec<&dyn Aml> = vec![&hid, &cid, &uid, &seg, &bbn, &crs, &osc];
+        if arch::acpi::SAY_COHERENT {
+            body.push(&coherent);
+        }
         if numa {
             body.push(&pxm);
         }
@@ -333,7 +273,7 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
             &aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(vec![&ecam])),
         ],
     )));
-    let com1 = aml::IO::new(COM1.start, COM1.start, 1, (COM1.end - COM1.start) as u8);
+    let com1 = arch::acpi::serial_registers();
     let com1_irq = aml::Interrupt::new(true, true, false, false, COM1_IRQ);
     dsdt.append_slice(&bytes(&aml::Device::new(
         "_SB_.COM1".into(),
@@ -371,10 +311,6 @@ fn dsdt(host_bridges: &[(u8, RangeInclusive<u8>)], mmio64: &Range<u64>, numa: bo
             ),
         ],
     )));
-    let s5 = S5;
-    dsdt.append_slice(&bytes(&aml::Name::new(
-        "_S5_".into(),
-        &aml::Package::new(vec![&s5, &s5]),
-    )));
+    dsdt.append_slice(&arch::acpi::devices(topology));
     dsdt
 }

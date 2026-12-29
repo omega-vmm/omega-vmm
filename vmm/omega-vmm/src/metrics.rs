@@ -1,7 +1,7 @@
-//! What the VMM and KVM count, in Prometheus's text format. The counts of
-//! vCPUs, and KVM's, start again when the guest reboots.
+//! What the VMM and the hypervisor count, in Prometheus's text format. The
+//! counts of vCPUs, and the hypervisor's, start again when the guest reboots.
 
-use crate::kvm_stats::KvmStats;
+use crate::hypervisor::Statistics;
 use crate::vcpu_exits::{self, ExitDurations};
 use std::fmt::{Display, Write};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,9 @@ pub(crate) struct Metrics {
 pub(crate) struct Running {
     /// Each vCPU's.
     pub exits: Vec<Arc<ExitDurations>>,
-    /// The VM's, and its vCPUs'; none that KVM does not give.
-    pub kvm: Vec<KvmStats>,
+    /// The VM's, and its vCPUs'; none that the hypervisor
+    /// does not give.
+    pub hypervisor: Vec<Statistics>,
 }
 
 impl Metrics {
@@ -64,7 +65,10 @@ impl Metrics {
         }
         if let Some(running) = &*self.running.lock().unwrap() {
             vcpu_exits::write(&running.exits, &mut out);
-            running.kvm.iter().for_each(|stats| stats.write(&mut out));
+            running
+                .hypervisor
+                .iter()
+                .for_each(|stats| stats.write(&mut out));
         }
         out.0
     }

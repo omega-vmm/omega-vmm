@@ -2,7 +2,7 @@
 //! RAM in guest physical address order, and its distances. A die is in one
 //! node, since its cores share a last-level cache.
 
-use crate::topology::Topology;
+use crate::arch::topology::Topology;
 use anyhow::{Result, bail, ensure};
 use std::ops::Range;
 use vmm_api::config::{Device, Vm};
@@ -114,9 +114,11 @@ pub(crate) fn nodes(vm: &Vm, topology: &Topology, ram: &[Range<u64>]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout;
     use vmm_api::config::{self, Size};
     use vmm_api::flags;
+
+    /// Between two pieces of RAM, for devices.
+    const HOLE: Range<u64> = 3 << 30..4 << 30;
 
     fn vm(cpus: &str, nodes: &[&str]) -> Vm {
         let numa: Vec<config::Node> = nodes.iter().map(|n| flags::numa_node(n).unwrap()).collect();
@@ -136,7 +138,13 @@ mod tests {
 
     fn nodes_of(vm: &Vm) -> Result<Vec<Node>> {
         let topology = Topology::new(vm.cpus)?;
-        nodes(vm, &topology, &layout::ram(vm.memory.0))
+        let low = vm.memory.0.min(HOLE.start);
+        let high = HOLE.end..HOLE.end + vm.memory.0 - low;
+        let ram: Vec<_> = [0..low, high]
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .collect();
+        nodes(vm, &topology, &ram)
     }
 
     #[test]
@@ -147,7 +155,6 @@ mod tests {
         );
         let nodes = nodes_of(&vm).unwrap();
         let g = 1_u64 << 30;
-        // The 32-bit MMIO hole starts at 3 GiB.
         let memory = |n: &Node| {
             n.memory
                 .iter()

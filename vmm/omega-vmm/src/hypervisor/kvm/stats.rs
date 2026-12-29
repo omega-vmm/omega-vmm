@@ -135,7 +135,7 @@ fn parse(prefix: &str, descs: &[u8], size: usize) -> (Vec<Stat>, usize) {
                 buckets: values,
                 sum: 0,
             },
-            // x86 has no linear histogram.
+            // KVM has no linear histogram.
             _ => continue,
         };
         let unit = match flags & KVM_STATS_UNIT_MASK {

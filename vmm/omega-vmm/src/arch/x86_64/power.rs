@@ -1,4 +1,4 @@
-use crate::vm::Exit;
+use crate::hypervisor::Exit;
 use std::sync::mpsc::Sender;
 use vm_device::MutDevicePio;
 use vm_device::bus::{PioAddress, PioAddressOffset};

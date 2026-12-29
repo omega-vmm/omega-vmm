@@ -1,4 +1,4 @@
-use crate::layout::{ACPI_SHUTDOWN, COM1, ECAM, PCI_CONFIG_IO, VTD};
+use crate::arch::platform::{self, SERIAL_EXIT};
 use crate::metrics::Text;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,30 +38,28 @@ impl Device {
     ];
 
     /// `claimed` if a device took the access.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn at_port(port: u16, claimed: bool) -> Self {
-        match port {
-            _ if !claimed => Self::NoIo,
-            p if COM1.contains(&p) => Self::Serial,
-            p if PCI_CONFIG_IO.contains(&p) => Self::ConfigIo,
-            p if ACPI_SHUTDOWN.contains(&p) => Self::AcpiShutdown,
-            _ => Self::NoIo,
+        if claimed {
+            platform::device_at_port(port)
+        } else {
+            Self::NoIo
         }
     }
 
     /// `claimed` if a device took the access.
     pub(crate) fn at_address(addr: u64, claimed: bool) -> Self {
-        match addr {
-            _ if !claimed => Self::NoMmio,
-            a if ECAM.contains(&a) => Self::Ecam,
-            a if VTD.contains(&a) => Self::Vtd,
-            _ => Self::PciMemory,
+        if claimed {
+            platform::device_at_address(addr)
+        } else {
+            Self::NoMmio
         }
     }
 
     /// The exit's reason and the device, as labels.
     const fn names(self) -> (&'static str, &'static str) {
         match self {
-            Self::Serial => ("io", "serial"),
+            Self::Serial => (SERIAL_EXIT, "serial"),
             Self::AcpiShutdown => ("io", "acpi_shutdown"),
             Self::ConfigIo => ("io", "pci_config"),
             Self::NoIo => ("io", "none"),
@@ -104,12 +102,18 @@ pub(crate) fn write(vcpus: &[Arc<ExitDurations>], out: &mut Text) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::layout::ECAM;
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn devices_by_address() {
+    fn devices_by_port() {
         assert_eq!(Device::at_port(0x3f8, true), Device::Serial);
         assert_eq!(Device::at_port(0x3f8, false), Device::NoIo);
         assert_eq!(Device::at_port(0xcfc, true), Device::ConfigIo);
+    }
+
+    #[test]
+    fn devices_by_address() {
         assert_eq!(Device::at_address(ECAM.start, true), Device::Ecam);
         assert_eq!(Device::at_address(ECAM.end, false), Device::NoMmio);
         for (i, device) in Device::ALL.into_iter().enumerate() {

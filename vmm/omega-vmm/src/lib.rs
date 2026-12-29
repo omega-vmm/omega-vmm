@@ -4,41 +4,35 @@
 
 mod acpi;
 mod api;
-mod boot;
-mod cpuid;
+mod arch;
 mod device_manager;
 mod devices;
-mod kvm_stats;
-mod layout;
+mod hypervisor;
+mod initramfs;
 mod metrics;
 mod numa;
 mod signals;
 mod terminal;
-mod topology;
 mod vcpu_exits;
-mod vm;
 
 use anyhow::{Context, Result, ensure};
+use arch::layout::{self, COM1_IRQ, POWER_BUTTON_IRQ};
+use arch::topology::Topology;
+use arch::{boot, platform};
 use device_manager::DeviceManager;
-use devices::acpi::AcpiShutdownDevice;
 use devices::serial::{SerialDevice, SerialInput};
-use devices::vtd::Registers;
-use layout::{ACPI_SHUTDOWN, COM1, COM1_IRQ, ECAM, MMIO32, PCI_CONFIG_IO, POWER_BUTTON_IRQ, VTD};
+use event::eventfd::{EFD_NONBLOCK, EventFd};
+use hypervisor::{Exit, Vm as Hypervisor};
 use log::{info, warn};
 use metrics::Metrics;
 use std::fs::File;
 use std::io::Write;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
-use topology::Topology;
 use vm_device::device_manager::IoManager;
-use vm_device::resources::Resource;
-use vm_device::{DeviceMmio, DevicePio};
 use vmm_api::config::{ConsoleOutput, Device, Vm};
 use vmm_seccomp::Seccomp;
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use vmm_virtio::Console;
 
 /// Where the guest's serial port and virtio console go.
@@ -73,11 +67,11 @@ pub fn run(
     );
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
-    signals::interrupt_vcpus()?;
+    platform::check(config)?;
     let topology = Topology::new(config.cpus)?;
     let nodes = numa::nodes(config, &topology, &layout::ram(config.memory.0))?;
     let shared = config.shared_memory || config.pci.iter().any(Device::maps_memory);
-    let mut vm = vm::Vm::new(config.memory.0, shared, config.nested)?;
+    let mut vm = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
     let device_manager = DeviceManager::new(
         vm.irq(),
         vm.mem.clone(),
@@ -94,10 +88,8 @@ pub fn run(
         let irqfd = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&irqfd, COM1_IRQ)?;
         let serial = Arc::new(Mutex::new(SerialDevice::new(irqfd, out)?));
-        let pio_device: Arc<dyn DevicePio + Send + Sync> =
-            Arc::<Mutex<SerialDevice>>::clone(&serial);
         uart = Some(Arc::clone(&serial));
-        io.register_pio_resources(pio_device, &[pio(&COM1)])?;
+        platform::register_serial(&mut io, Arc::clone(&serial))?;
         if tty {
             input = Some(Box::new(SerialInput(serial)));
         }
@@ -123,9 +115,8 @@ pub fn run(
         api::serve(path, vmm)?;
     }
 
-    let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit.0.clone())));
-    io.register_pio_resources(shutdown, &[pio(&ACPI_SHUTDOWN)])?;
-    register_pci(&mut io, &device_manager, &vm.mmio64)?;
+    platform::register_power(&mut io, exit.0.clone())?;
+    platform::register_pci(&mut io, &device_manager, &vm.mmio64)?;
 
     let io = Arc::new(io);
     let boot = || {
@@ -135,10 +126,11 @@ pub fn run(
             host_bridges: device_manager.host_bridges(),
             mmio64: vm.mmio64.clone(),
             iommu: device_manager.iommu(),
+            firmware: vm.firmware(),
         };
         let rsdp = acpi::write(&vm.mem, platform)?;
         let entry = boot::load(&vm.mem, config, rsdp)?;
-        vm.run(&topology, entry, &io, &exit, seccomp, metrics.as_deref())
+        vm.run(entry, &io, &exit, seccomp, metrics.as_deref())
     };
     let stdin = input
         .map(|input| Stdin::start(input, exit.0.clone()))
@@ -157,7 +149,7 @@ pub fn run(
     };
     seccomp.confine_process()?;
     let mut stopped = boot();
-    while on_reset == OnReset::Reboot && matches!(stopped, Ok(vm::Exit::Reset)) {
+    while on_reset == OnReset::Reboot && matches!(stopped, Ok(Exit::Reset)) {
         stopped = reboot();
     }
     drop(stdin);
@@ -168,34 +160,17 @@ pub fn run(
     Ok(exit_status(stopped?))
 }
 
-/// Has `io` reach the PCI Express hierarchy and its VT-d remapping unit.
-fn register_pci(
-    io: &mut IoManager,
-    device_manager: &Arc<DeviceManager>,
-    mmio64: &Range<u64>,
-) -> Result<()> {
-    let pio_device: Arc<dyn DevicePio + Send + Sync> = Arc::<DeviceManager>::clone(device_manager);
-    io.register_pio_resources(pio_device, &[pio(&PCI_CONFIG_IO)])?;
-    let mmio_device: Arc<dyn DeviceMmio + Send + Sync> =
-        Arc::<DeviceManager>::clone(device_manager);
-    io.register_mmio_resources(mmio_device, &[mmio(&ECAM), mmio(&MMIO32), mmio(mmio64)])?;
-    if let Some(unit) = device_manager.remapping_unit() {
-        io.register_mmio_resources(Arc::new(Registers(unit)), &[mmio(&VTD)])?;
-    }
-    Ok(())
-}
-
-fn exit_status(exit: vm::Exit) -> u8 {
+fn exit_status(exit: Exit) -> u8 {
     match exit {
-        vm::Exit::Shutdown => {
+        Exit::Shutdown => {
             info!("the guest powered off");
             0
         }
-        vm::Exit::Stopped => {
+        Exit::Stopped => {
             info!("stopped");
             0
         }
-        vm::Exit::Reset => {
+        Exit::Reset => {
             warn!("the guest reset");
             1
         }
@@ -212,18 +187,4 @@ fn output(to: &ConsoleOutput) -> Result<Option<(Box<dyn Write + Send>, bool)>> {
         }
         ConsoleOutput::Off => None,
     })
-}
-
-const fn pio(ports: &Range<u16>) -> Resource {
-    Resource::PioAddressRange {
-        base: ports.start,
-        size: ports.end - ports.start,
-    }
-}
-
-const fn mmio(range: &Range<u64>) -> Resource {
-    Resource::MmioAddressRange {
-        base: range.start,
-        size: range.end - range.start,
-    }
 }

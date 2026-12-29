@@ -1,4 +1,4 @@
-use crate::vm::Exit;
+use crate::hypervisor::Exit;
 use anyhow::Result;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};

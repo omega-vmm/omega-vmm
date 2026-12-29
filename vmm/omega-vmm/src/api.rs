@@ -22,6 +22,7 @@
 use crate::device_manager::{DeviceManager, Error};
 use crate::metrics::Metrics;
 use anyhow::{Result, anyhow};
+use event::eventfd::EventFd;
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,7 +32,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
-use vmm_sys_util::eventfd::EventFd;
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;
@@ -171,6 +171,7 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use event::eventfd::EFD_NONBLOCK;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
@@ -179,7 +180,6 @@ mod tests {
     use vmm_api::request;
     use vmm_pci::{IoEvents, recording_irq};
     use vmm_seccomp::Seccomp;
-    use vmm_sys_util::eventfd::EFD_NONBLOCK;
 
     fn setup() -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();

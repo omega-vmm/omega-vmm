@@ -1,10 +1,8 @@
+use event::eventfd::EventFd;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
-use vm_device::MutDevicePio;
-use vm_device::bus::{PioAddress, PioAddressOffset};
 use vm_superio::serial::SerialEvents;
 use vm_superio::{Serial, Trigger};
-use vmm_sys_util::eventfd::EventFd;
 
 const IER: u8 = 1;
 const LCR: u8 = 3;
@@ -24,6 +22,19 @@ impl SerialDevice {
             events,
             out,
         )))
+    }
+
+    /// Each register is a byte.
+    pub(crate) fn read(&mut self, register: u8, data: &mut [u8]) {
+        if let [byte] = data {
+            *byte = self.0.read(register);
+        }
+    }
+
+    pub(crate) fn write(&mut self, register: u8, data: &[u8]) {
+        if let &[byte] = data {
+            drop(self.0.write(register, byte));
+        }
     }
 
     /// Sets the registers back, as at power on; input waits for the guest.
@@ -57,20 +68,6 @@ impl SerialEvents for InputEvents {
     fn tx_lost_byte(&self) {}
     fn in_buffer_empty(&self) {
         drop(self.0.write(1));
-    }
-}
-
-impl MutDevicePio for SerialDevice {
-    fn pio_read(&mut self, _base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
-        if let [byte] = data {
-            *byte = self.0.read(offset as u8);
-        }
-    }
-
-    fn pio_write(&mut self, _base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
-        if let &[byte] = data {
-            drop(self.0.write(offset as u8, byte));
-        }
     }
 }
 
