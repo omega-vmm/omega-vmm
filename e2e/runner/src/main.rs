@@ -3,31 +3,22 @@
 //! exits with its status. Logs go to build/TEST/.
 
 mod bench;
-mod peer;
-mod polled;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use e2e_protocol::Line;
-use e2e_protocol::step::{NESTED, PAIRS, VSOCK};
-use e2e_protocol::vsock::{CID, ECHO, LEN, LISTEN};
+use e2e_protocol::step::NESTED;
 use e2e_runner::{Image, Run};
-use pci_host::pattern;
-use polled::Polled;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
-use std::thread;
 use std::time::Duration;
 
 /// The multi-queue tap of tools/tap-pair.sh.
 const TAP: &str = "omega-mq0";
-/// Taps, /proc and seccomp are Linux's.
-const LINUX: bool = cfg!(target_os = "linux");
 const TOP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 #[derive(Parser, Debug)]
@@ -42,12 +33,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// The VMM's own virtio-blk, behind an IOMMU; virtio-net on the
-    /// multi-queue tap omega-mq0, where with 4 queue pairs and 2 vCPUs the
-    /// guest uses 2, and only their tap queues may be attached; virtio-net
-    /// on a socket, the one there is without taps, on macOS; and
-    /// virtio-vsock, each side echoing what the other sends.
-    Virtio,
     /// Guests of a guest, from build/nested.cpio, which check a virtio-blk of
     /// their VMM's, and then the guest's own, passed through, each behind an
     /// IOMMU; and `--nested off`. On arm64 the guest then runs the other
@@ -75,7 +60,6 @@ fn main() -> ExitCode {
         BUILD.set(build).expect("set once, here");
     }
     let status = match args.test {
-        Test::Virtio => virtio(),
         Test::Nested => nested(),
         Test::Ubuntu => ubuntu(),
         Test::Bench { runs, base } => bench::run(runs, base),
@@ -108,122 +92,6 @@ fn image() -> Result<Image> {
 
 fn run(name: &str) -> Result<Run> {
     Run::new(image()?, &build().join(name))
-}
-
-fn virtio() -> Result<u8> {
-    const SERIAL: &str = "vmm0";
-    const SECTORS: u64 = 4096;
-    let run = run("virtio")?;
-    let disk = run.tmp.join("disk.img");
-    File::create(&disk)?.set_len(SECTORS << 9)?;
-    let (api, vsock) = (run.socket("api")?, run.socket("vsock")?);
-    let echo = UnixListener::bind(format!("{vsock}_{ECHO}"))?;
-    thread::spawn(move || -> io::Result<()> {
-        let (stream, _) = echo.accept()?;
-        io::copy(&mut Polled(&stream), &mut &stream)?;
-        stream.shutdown(Shutdown::Write)
-    });
-    let net = if LINUX {
-        format!("tap={TAP},queues=4,bus=rp1")
-    } else {
-        on_socket(&run)?
-    };
-    let mut vm = run.boot(
-        &format!("e2e-guest virtio --serial {SERIAL} --sectors {SECTORS}"),
-        &[
-            "--cpus",
-            "2",
-            "--root-port",
-            "id=rp0,iommu=on",
-            "--root-port",
-            "id=rp1",
-            "--disk",
-            &format!("path={},serial={SERIAL},bus=rp0", disk.display()),
-            "--net",
-            &net,
-            "--vsock",
-            &format!("cid={CID},socket={vsock}"),
-            "--api-socket",
-            &api,
-        ],
-    )?;
-    let echoed = vm.step(Some(VSOCK)) && {
-        let result = echo_from_guest(&vsock);
-        match &result {
-            Ok(()) => println!(
-                "{}",
-                Line::Ok(format_args!("{LEN} bytes echoed by the guest"))
-            ),
-            Err(e) => println!("{}", Line::Fail(format_args!("{e:#}"))),
-        }
-        result.is_ok()
-    };
-    let mut missing = Vec::new();
-    let attached = if vm.step(Some(PAIRS)) {
-        missing = missing_metrics(
-            &api,
-            &[
-                "virtio_net_receive_packets_total{",
-                "virtio_net_receive_bytes_total{",
-                "virtio_net_transmit_packets_total{",
-                "virtio_net_transmit_bytes_total{",
-                r#"op="read"} "#,
-                r#"op="write"} "#,
-                "virtio_blk_request_duration_seconds_count{",
-                r#"virtio_queue_notifications_total{device="disk "#,
-                r#"virtio_queue_used_total{device="disk "#,
-                r#"virtio_queue_interrupts_total{device="disk "#,
-            ],
-        )?;
-        if LINUX { tap_queues()? } else { 0 }
-    } else {
-        0
-    };
-    let confined = LINUX && confined(vm.child.id())?;
-    let status = vm.wait()?;
-    let counted = check_metrics(&missing);
-    let passed = if echoed && counted { status } else { 1 };
-    if !LINUX {
-        // macOS has neither seccomp nor taps, and a socket is one queue.
-        return Ok(passed);
-    }
-    if !confined {
-        println!(
-            "{}",
-            Line::Fail("a thread of omega-vmm has no seccomp filter")
-        );
-        return Ok(1);
-    }
-    println!(
-        "{}",
-        Line::Ok("every thread of omega-vmm has a seccomp filter")
-    );
-    if attached != 2 {
-        let why = format!("tap queues attached: got {attached}, want 2");
-        println!("{}", Line::Fail(why));
-        return Ok(1);
-    }
-    println!("{}", Line::Ok("tap queues attached = 2"));
-    if passed != 0 {
-        return Ok(passed);
-    }
-    let net = on_socket(&run)?;
-    let args = ["--root-port", "id=rp1", "--net", &net];
-    (run.boot_as(Some("socket"), "e2e-guest virtio-net", &args)?).wait()
-}
-
-/// `--net` on a socket whose other end answers pings, below rp1.
-fn on_socket(run: &Run) -> Result<String> {
-    let socket = run.socket("net")?;
-    peer::serve(&socket)?;
-    Ok(format!("socket={socket},bus=rp1"))
-}
-
-/// How many queues of `TAP` are attached.
-fn tap_queues() -> Result<usize> {
-    let queues = fs::read_dir(Path::new("/sys/class/net").join(TAP).join("queues"))?;
-    let names = queues.filter_map(|q| q.ok()?.file_name().into_string().ok());
-    Ok(names.filter(|n| n.starts_with("rx-")).count())
 }
 
 /// Which of `samples` the API at `socket` has no metric like, or only 0.
@@ -307,51 +175,6 @@ fn nested() -> Result<u8> {
     let mut vm = run.boot_as(Some("suite"), "nested-suite", &args)?;
     vm.allow(Duration::from_mins(10));
     vm.wait()
-}
-
-/// Whether a seccomp filter holds every thread of process `pid`.
-fn confined(pid: u32) -> Result<bool> {
-    for task in fs::read_dir(format!("/proc/{pid}/task"))? {
-        let status = fs::read_to_string(task?.path().join("status"))?;
-        if !status.lines().any(|l| l == "Seccomp:\t2") {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Connects to the guest's `LISTEN` through the vsock at `socket`, and
-/// checks it echoes `LEN` bytes.
-fn echo_from_guest(socket: &str) -> Result<()> {
-    let stream = UnixStream::connect(socket).context(socket.to_owned())?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(&stream, "CONNECT {LISTEN}")?;
-    let mut reply = Vec::new();
-    let mut b = [0];
-    while b[0] != b'\n' {
-        (Polled(&stream).read_exact(&mut b)).context("the device's reply")?;
-        reply.push(b[0]);
-    }
-    let reply = String::from_utf8_lossy(&reply);
-    ensure!(reply.starts_with("OK "), "the device replied {reply:?}");
-    let data = pattern(11, LEN);
-    let mut writer = stream.try_clone()?;
-    let sent = data.clone();
-    let sending = thread::spawn(move || -> io::Result<()> {
-        writer.write_all(&sent)?;
-        writer.shutdown(Shutdown::Write)
-    });
-    let mut back = Vec::new();
-    Polled(&stream)
-        .read_to_end(&mut back)
-        .context("reading the echo")?;
-    sending.join().expect("the writer")?;
-    ensure!(
-        back == data,
-        "the guest echoed {} bytes, not the {LEN} sent",
-        back.len()
-    );
-    Ok(())
 }
 
 /// The cloud-init configuration of `ubuntu`: checks in the e2e protocol on

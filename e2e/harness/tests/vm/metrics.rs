@@ -30,10 +30,16 @@ fn a_running_guest_is_counted() -> Result<()> {
             },
         ]);
     }
+    assert_counted(&vm, &samples)?;
+    vm.power_off()
+}
+
+/// That for each of `samples` a metric with it in its line is not 0.
+pub(crate) fn assert_counted(vm: &Vm, samples: &[&str]) -> Result<()> {
     let metrics = vm.metrics()?;
     for sample in samples {
         let mut lines = metrics.lines().filter(|line| line.contains(sample));
         assert!(lines.any(|line| !line.ends_with(" 0")), "no {sample}");
     }
-    vm.power_off()
+    Ok(())
 }

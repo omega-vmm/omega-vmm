@@ -1,11 +1,11 @@
-//! What is on the other end of `--net socket=`: a host at `echo::ADDR` that
-//! answers ARP requests and pings, a frame a datagram, as gvproxy and
-//! vmnet-helper would. It checks what the guest sends, for the VMM promises
-//! no offloads here: a frame that is not whole gets no answer.
+//! What is on the other end of `--net socket=`.
 
-use anyhow::{Context, Result};
+use crate::temp::TempDir;
+use anyhow::Result;
 use e2e_protocol::echo;
+use std::fmt;
 use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
 use std::thread;
 
 const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -16,20 +16,40 @@ const IPV4: [u8; 2] = [0x08, 0x00];
 const IP: usize = 20;
 const ICMP: u8 = 1;
 
-/// Answers what comes to the datagram socket at `path`, from now on.
-pub(crate) fn serve(path: &str) -> Result<()> {
-    let socket = UnixDatagram::bind(path).context(path.to_owned())?;
-    thread::spawn(move || {
-        let mut frame = vec![0; 64 << 10];
-        while let Ok((n, from)) = socket.recv_from(&mut frame) {
-            // The VMM may start with a datagram that is no frame.
-            if let (Some(reply), Some(to)) = (reply(&frame[..n]), from.as_pathname()) {
-                // Whether it came is for the guest to say.
-                drop(socket.send_to(&reply, to));
+/// A host at `echo::ADDR` that answers ARP requests and pings.
+///
+/// It takes a frame a datagram, as gvproxy and vmnet-helper would, and
+/// prints as its socket's path. It checks what the guest sends, for the VMM
+/// promises no offloads here: a frame that is not whole gets no answer.
+#[derive(Debug)]
+pub struct Peer(TempDir);
+
+impl Peer {
+    pub fn new() -> Result<Self> {
+        let peer = Self(TempDir::new()?);
+        let socket = UnixDatagram::bind(peer.path())?;
+        thread::spawn(move || {
+            let mut frame = vec![0; 64 << 10];
+            while let Ok((n, from)) = socket.recv_from(&mut frame) {
+                // The VMM may start with a datagram that is no frame.
+                if let (Some(reply), Some(to)) = (reply(&frame[..n]), from.as_pathname()) {
+                    // Whether it came is for the guest to say.
+                    drop(socket.send_to(&reply, to));
+                }
             }
-        }
-    });
-    Ok(())
+        });
+        Ok(peer)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.0.join("net")
+    }
+}
+
+impl fmt::Display for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.path().display().fmt(f)
+    }
 }
 
 /// The answer to `frame`, if it asks for one.
@@ -101,9 +121,9 @@ fn checksum(data: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARP, ETHERNET, IP, IPV4, MAC, checksum, reply, serve};
+    use super::{ARP, ETHERNET, IP, IPV4, MAC, Peer, checksum, reply};
+    use crate::temp::TempDir;
     use e2e_protocol::echo;
-    use std::fs;
     use std::os::unix::net::UnixDatagram;
     use std::time::Duration;
 
@@ -168,12 +188,10 @@ mod tests {
 
     #[test]
     fn serves_a_socket_connected_to_it() {
-        let dir = std::env::temp_dir().join(format!("omega-peer.{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (ours, theirs) = (dir.join("vmm.sock"), dir.join("net.sock"));
-        serve(theirs.to_str().unwrap()).unwrap();
-        let socket = UnixDatagram::bind(&ours).unwrap();
-        socket.connect(&theirs).unwrap();
+        let dir = TempDir::new().unwrap();
+        let peer = Peer::new().unwrap();
+        let socket = UnixDatagram::bind(dir.0.join("vmm")).unwrap();
+        socket.connect(peer.path()).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -183,7 +201,6 @@ mod tests {
         let mut answer = vec![0; 2048];
         let n = socket.recv(&mut answer).unwrap();
         assert_eq!(Some(&answer[..n]), reply(&ask).as_deref());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

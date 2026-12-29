@@ -250,6 +250,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "e2e-agent",
+ "e2e-protocol",
+ "pci-host",
  "serde_json",
 ]
 
@@ -264,8 +266,6 @@ dependencies = [
  "anyhow",
  "clap",
  "e2e-protocol",
- "libc",
- "pci-host",
 ]
 
 [[package]]

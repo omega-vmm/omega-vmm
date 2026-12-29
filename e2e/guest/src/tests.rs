@@ -1,13 +1,11 @@
 //! A check for each class of device, which the chips and the VMM's own
-//! devices share, and `virtio` for the VMM's virtio devices.
+//! devices share, and what a test on the host has the guest run.
 
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
-use e2e_guest::{bench, check, nested, nvme, tap, virtio_blk, virtio_net, vsock};
-use e2e_protocol::{Line, step};
+use e2e_guest::{bench, nested, nvme, tap, virtio_blk, virtio_net, vsock};
+use e2e_protocol::Line;
 use std::process::ExitCode;
-use std::thread::sleep;
-use std::time::Duration;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -52,12 +50,10 @@ enum Test {
     /// Makes this guest the host of a multi-queue tap, as
     /// tools/tap-pair.sh does a machine, for the guests it runs.
     Tap { name: String },
-    /// The VMM's virtio-blk, virtio-net and virtio-vsock, then step
-    /// `pairs`.
-    Virtio {
-        #[command(flatten)]
-        disk: Disk,
-    },
+    /// Sends to the host's vsock `port`, which must echo it.
+    VsockSend { port: u32 },
+    /// Echoes what the first to connect to the guest's vsock `port` sends.
+    VsockEcho { port: u32 },
 }
 
 pub(crate) fn main() -> ExitCode {
@@ -69,7 +65,8 @@ pub(crate) fn main() -> ExitCode {
         Test::Bench { disk: true, .. } => bench::disk(),
         Test::Bench { no_net, .. } => bench::run(!no_net),
         Test::Tap { name } => tap::run(&name),
-        Test::Virtio { disk } => virtio(&disk),
+        Test::VsockSend { port } => vsock::send(port),
+        Test::VsockEcho { port } => vsock::echo(port),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -78,15 +75,4 @@ pub(crate) fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// The host reads the metrics, and counts the tap queues virtio-net attached,
-/// while this holds them, for a while: it cannot say when it is done.
-fn virtio(disk: &Disk) -> anyhow::Result<()> {
-    virtio_blk::run(disk)?;
-    virtio_net::run()?;
-    vsock::run()?;
-    check::step(step::PAIRS);
-    sleep(Duration::from_secs(2));
-    Ok(())
 }
