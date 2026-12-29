@@ -9,6 +9,7 @@ lint: ## rustfmt and clippy; on macOS, also of what is only for Linux
 	cargo fmt --manifest-path fuzz/Cargo.toml --check
 	cargo clippy --all-targets -- -D warnings
 	$(if $(MACOS),cargo clippy --all-targets --target aarch64-unknown-linux-musl -- -D warnings)
+	$(if $(MACOS),cargo clippy --all-targets --target x86_64-unknown-linux-musl -- -D warnings)
 
 test: ## Unit, PCI Express hierarchy and virtio conformance tests (no VM)
 	cargo test
