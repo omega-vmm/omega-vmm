@@ -3,7 +3,7 @@
 
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
-use e2e_guest::{bench, nested, nvme, tap, virtio_blk, virtio_net, vsock};
+use e2e_guest::{bench, nvme, tap, virtio_blk, virtio_net, vsock};
 use e2e_protocol::Line;
 use std::process::ExitCode;
 
@@ -22,12 +22,6 @@ enum Test {
         /// Secondary controllers to bring online, one per VF.
         #[arg(long, default_value_t = 0)]
         vfs: u16,
-        #[command(flatten)]
-        disk: Disk,
-    },
-    /// Guests of this guest, in omega-vmm, the second with this guest's
-    /// virtio-blk; then step `nested`.
-    Nested {
         #[command(flatten)]
         disk: Disk,
     },
@@ -59,7 +53,6 @@ enum Test {
 pub(crate) fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
-        Test::Nested { disk } => nested::run(&disk),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),
         Test::Bench { disk: true, .. } => bench::disk(),

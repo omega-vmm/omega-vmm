@@ -40,7 +40,8 @@ enum Task {
     E2e {
         /// Another TEST is nested, ubuntu or bench; what follows is its own,
         /// as `e2e help` of target/release has it. The tests of
-        /// e2e/harness are vm; what follows chooses among them.
+        /// e2e/harness are vm, but for those of nested; what follows either
+        /// chooses among them.
         #[arg(
             value_name = "TEST",
             trailing_var_arg = true,
@@ -150,15 +151,18 @@ fn e2e(test: &[OsString]) -> Result<()> {
             return vm_tests(vm.map_or(&[], |(_, args)| args));
         }
     };
+    if name == "nested" {
+        guest()?;
+        script("tools/mknested.sh", ["build/nested.cpio"])?;
+        let nested = ["nested::", "--include-ignored"].map(OsString::from);
+        return vm_tests(&[&nested, args].concat());
+    }
     let mut command = runner();
     command.arg(name).args(args);
     if name == "ubuntu" {
         script("tools/fetch.sh", ["ubuntu"])?;
     } else {
         guest()?;
-    }
-    if name == "nested" {
-        script("tools/mknested.sh", ["build/nested.cpio"])?;
     }
     if name == "bench" && !MACOS {
         // Its disk is to be in memory.

@@ -64,9 +64,6 @@ pub mod step {
     /// checks.
     pub const READY: &str = "ready";
     pub const DONE: &str = "done";
-
-    /// `nested`: the host reads the metrics.
-    pub const NESTED: &str = "nested";
 }
 
 /// The guest's CID.
