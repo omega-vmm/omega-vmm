@@ -23,6 +23,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 
+/// The arm64 architecture.
 #[derive(Clone, Copy, Debug)]
 pub struct Aarch64;
 

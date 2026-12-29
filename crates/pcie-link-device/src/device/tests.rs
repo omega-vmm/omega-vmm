@@ -1,13 +1,19 @@
 use super::*;
-use pci::dma::{Mapping, Translations, Walker};
-use pci::recording_msi_sender;
+use pci::dma::{self, Mapping, Translations, Walker};
+use pci::{Bdf, recording_msi_sender};
 use pci_fabric::routing::{AcsViolation, Bridge, Node};
 use pci_spec::acs;
+use pci_spec::aer::Severity;
+use pci_spec::ats::Translation;
+use pcie_link::Upstream;
+use pcie_link::tlp::DeviceRequest;
 use pcie_link::{Addr, Message, ROOT};
-use std::ops::Range;
+use std::collections::BTreeMap;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+use vm_memory::{Bytes, GuestAddress, Permissions};
 
 const DATA: u32 = 0x4433_2211;
 /// A write here has the device write `DATA` to `DMA` and send an MSI.

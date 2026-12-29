@@ -51,6 +51,7 @@ pub struct BlkConfig {
     pub serial: String,
 }
 
+/// A virtio block device.
 #[derive(Debug)]
 pub struct Blk {
     config: BlkConfig,

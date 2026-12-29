@@ -32,6 +32,7 @@ const PROBE_SIZE: usize = 64;
 pub(super) const FEATURES: u64 =
     bit(F_INPUT_RANGE) | bit(F_MAP_UNMAP) | bit(F_PROBE) | bit(F_BYPASS_CONFIG);
 
+/// A virtio IOMMU.
 pub struct Iommu(Arc<Endpoints>);
 
 impl fmt::Debug for Iommu {

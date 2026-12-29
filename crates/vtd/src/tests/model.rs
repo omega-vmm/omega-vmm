@@ -8,8 +8,10 @@ use pci::dma::Mapping;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::array;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use vm_memory::GuestMemory;
 
 /// Pages from `IOVA`, each an entry of a table of 4 KiB pages, unless a

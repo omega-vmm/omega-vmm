@@ -46,6 +46,7 @@ pub const FLAGS: usize = 0;
 pub const GSO_TYPE: usize = 1;
 const NUM_BUFFERS: usize = 10;
 
+/// The driver of a network device.
 #[derive(Debug)]
 pub struct Net<F> {
     pub d: Driver<F>,

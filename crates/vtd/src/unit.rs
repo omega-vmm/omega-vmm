@@ -1,0 +1,357 @@
+use crate::event::Event;
+use crate::registers::{
+    ADDRESS_BITS, CAP, CAPABILITY, CCMD, CFI, CM, ECAP, EXTENDED_CAPABILITY, FEADDR, FECTL, FSTS,
+    FSTS_W1C, GCMD, ICC, ICS, IEADDR, IECTL, IOTLB, IQA, IQE, IQH, IQT, IVA, IVT, IWC, MAMV, QIE,
+    QUEUE_TAIL, RTADDR, SIRTP, SRTP, TE, VER, VERSION,
+};
+use crate::tables::Tables;
+use log::warn;
+use pci::dma::Requester;
+use pci::{Bdf, MsiSender};
+use pci_spec::ats;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
+
+/// Every IOVA.
+const ALL: Range<u64> = 0..u64::MAX;
+
+/// A DMA remapping hardware unit; the registers are `SIZE` bytes.
+#[derive(Debug)]
+pub struct RemappingUnit(Mutex<State>);
+
+#[derive(Debug)]
+struct State {
+    ram: GuestMemoryMmap,
+    msi_sender: MsiSender,
+    caching: bool,
+    status: u32,
+    root_table: u64,
+    /// The root table the driver last set.
+    root: u64,
+    context_command: u64,
+    invalidate_address: u64,
+    iotlb_command: u64,
+    fault_status: u32,
+    fault_event: Event,
+    queue_head: u64,
+    queue_tail: u64,
+    queue_address: u64,
+    completion_status: u32,
+    completion_event: Event,
+    /// The functions it translates, by Requester ID.
+    functions: BTreeMap<u16, Arc<Requester>>,
+}
+
+impl RemappingUnit {
+    /// With translation off; its tables are in `ram`, and its events go to
+    /// `msi_sender`. A function with a `dma::Mapper` needs `caching`, Caching Mode,
+    /// to hear of mappings before it uses them; it costs an invalidation for
+    /// each page mapped.
+    pub fn new(ram: GuestMemoryMmap, msi_sender: MsiSender, caching: bool) -> Self {
+        Self(Mutex::new(State::new(ram, msi_sender, caching)))
+    }
+
+    /// As at power on: translation off, of the same functions.
+    pub fn reset(&self) {
+        let mut s = self.0.lock().unwrap();
+        let functions = std::mem::take(&mut s.functions);
+        *s = State::new(s.ram.clone(), s.msi_sender.clone(), s.caching);
+        s.functions = functions;
+        s.invalidate_contexts();
+    }
+
+    /// Makes the functions it translates `now`. A function that comes to a
+    /// Requester ID takes that ID's context.
+    pub fn sync(&self, now: Vec<(Bdf, Arc<Requester>)>) {
+        let mut s = self.0.lock().unwrap();
+        let now = now.into_iter().map(|(at, r)| (at.id(), r)).collect();
+        let was = std::mem::replace(&mut s.functions, now);
+        for (&sid, r) in &s.functions {
+            if was.get(&sid).is_none_or(|w| !Arc::ptr_eq(w, r)) {
+                s.translate(sid, r);
+            }
+        }
+    }
+
+    /// Reads `data.len()` bytes of the registers at `offset`.
+    pub fn read(&self, offset: u64, data: &mut [u8]) {
+        let s = self.0.lock().unwrap();
+        let at = offset & !7;
+        let value = s.register(at).to_le_bytes();
+        let from = (offset - at) as usize;
+        match value.get(from..from + data.len()) {
+            Some(bytes) => data.copy_from_slice(bytes),
+            None => data.fill(0),
+        }
+    }
+
+    /// Writes `data` to the registers at `offset`.
+    pub fn write(&self, offset: u64, data: &[u8]) {
+        let at = offset & !7;
+        let from = (offset - at) as usize;
+        let mut value = [0; 8];
+        let mut written = [0; 8];
+        let Some(bytes) = value.get_mut(from..from + data.len()) else {
+            return;
+        };
+        bytes.copy_from_slice(data);
+        written[from..from + data.len()].fill(0xff);
+        let mut s = self.0.lock().unwrap();
+        s.write(at, u64::from_le_bytes(value), u64::from_le_bytes(written));
+    }
+}
+
+impl State {
+    fn new(ram: GuestMemoryMmap, msi_sender: MsiSender, caching: bool) -> Self {
+        Self {
+            ram,
+            msi_sender,
+            caching,
+            status: 0,
+            root_table: 0,
+            root: 0,
+            context_command: 0,
+            invalidate_address: 0,
+            iotlb_command: 0,
+            fault_status: 0,
+            fault_event: Event::default(),
+            queue_head: 0,
+            queue_tail: 0,
+            queue_address: 0,
+            completion_status: 0,
+            completion_event: Event::default(),
+            functions: BTreeMap::new(),
+        }
+    }
+
+    /// The 8 bytes of registers at `at`.
+    fn register(&self, at: u64) -> u64 {
+        let pair = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
+        match at {
+            VER => VERSION,
+            CAP => CAPABILITY | if self.caching { CM } else { 0 },
+            ECAP => EXTENDED_CAPABILITY,
+            GCMD => pair(0, self.status),
+            RTADDR => self.root_table,
+            CCMD => self.context_command,
+            FSTS => pair(0, self.fault_status),
+            FECTL => pair(self.fault_event.control(), self.fault_event.data),
+            FEADDR => self.fault_event.addr,
+            IQH => self.queue_head,
+            IQT => self.queue_tail,
+            IQA => self.queue_address,
+            ICS => pair(0, self.completion_status),
+            IECTL => pair(self.completion_event.control(), self.completion_event.data),
+            IEADDR => self.completion_event.addr,
+            IVA => self.invalidate_address,
+            IOTLB => self.iotlb_command,
+            _ => 0,
+        }
+    }
+
+    /// Writes the bytes of `value` that `written` selects to the 8 bytes
+    /// of registers at `at`.
+    fn write(&mut self, at: u64, value: u64, written: u64) {
+        let merge = |old: u64| old & !written | value & written;
+        let (low, high) = (written as u32 != 0, written >> 32 != 0);
+        let (lo, hi) = (value as u32, (value >> 32) as u32);
+        match at {
+            GCMD if low => self.command(lo),
+            RTADDR => self.root_table = merge(self.root_table),
+            CCMD => {
+                self.context_command = merge(self.context_command);
+                if self.context_command & ICC != 0 {
+                    self.context_command_done();
+                }
+            }
+            FSTS if high => {
+                self.fault_status &= !(hi & FSTS_W1C);
+                self.run_queue();
+            }
+            FECTL => {
+                if low {
+                    self.fault_event.set_control(lo, &self.msi_sender);
+                }
+                if high {
+                    self.fault_event.data = hi;
+                }
+            }
+            FEADDR => self.fault_event.addr = merge(self.fault_event.addr),
+            IQT => {
+                self.queue_tail = merge(self.queue_tail) & QUEUE_TAIL;
+                self.run_queue();
+            }
+            IQA => self.queue_address = merge(self.queue_address),
+            ICS if high => self.completion_status &= !(hi & IWC),
+            IECTL => {
+                if low {
+                    self.completion_event.set_control(lo, &self.msi_sender);
+                }
+                if high {
+                    self.completion_event.data = hi;
+                }
+            }
+            IEADDR => self.completion_event.addr = merge(self.completion_event.addr),
+            IVA => self.invalidate_address = merge(self.invalidate_address),
+            IOTLB => {
+                self.iotlb_command = merge(self.iotlb_command);
+                if self.iotlb_command & IVT != 0 {
+                    self.iotlb_command_done();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A write to GCMD.
+    fn command(&mut self, command: u32) {
+        let was = self.status;
+        if command & SRTP != 0 {
+            if self.root_table & 0xc00 != 0 {
+                warn!("VT-d: only legacy root tables are supported");
+            }
+            self.root = self.root_table & !0xfff;
+            self.status |= SRTP;
+        }
+        if command & SIRTP != 0 {
+            self.status |= SIRTP;
+        }
+        if command & QIE != 0 && was & QIE == 0 {
+            self.queue_head = 0;
+        }
+        self.status = self.status & !(TE | QIE | CFI) | command & (TE | QIE | CFI);
+        if (was ^ self.status) & TE != 0 {
+            self.invalidate_contexts();
+        }
+    }
+
+    /// Has `requester`, at `sid`, reach what the tables say.
+    fn translate(&self, sid: u16, requester: &Requester) {
+        if self.status & TE == 0 {
+            requester.bypass();
+        } else if self.status & SRTP == 0 {
+            requester.set([]);
+        } else {
+            requester.follow(Box::new(Tables {
+                ram: self.ram.clone(),
+                root: self.root,
+                sid,
+            }));
+        }
+    }
+
+    fn invalidate_contexts(&self) {
+        for (&sid, requester) in &self.functions {
+            self.translate(sid, requester);
+        }
+    }
+
+    fn invalidate_iotlb(&self, range: &Range<u64>) {
+        self.functions.values().for_each(|r| r.invalidate(range));
+    }
+
+    /// Carries out the context-cache invalidation CCMD asks for.
+    fn context_command_done(&mut self) {
+        let command = self.context_command;
+        let granularity = (command >> 61) & 3;
+        self.invalidate_contexts();
+        self.context_command = command & !(ICC | 3 << 59) | granularity.max(1) << 59;
+    }
+
+    /// Carries out the IOTLB invalidation the IOTLB register asks for.
+    fn iotlb_command_done(&mut self) {
+        let command = self.iotlb_command;
+        let granularity = (command >> 60) & 3;
+        self.invalidate_iotlb(&match granularity {
+            3 => pages(self.invalidate_address),
+            _ => ALL,
+        });
+        self.iotlb_command = command & !(IVT | 3 << 57) | granularity.max(1) << 57;
+    }
+
+    /// Carries out the descriptors from the head of the invalidation queue
+    /// to its tail.
+    fn run_queue(&mut self) {
+        if self.status & QIE == 0 || self.fault_status & IQE != 0 {
+            return;
+        }
+        let len = 4096 << (self.queue_address & 7);
+        let base = GuestAddress(self.queue_address & !0xfff);
+        while self.queue_head != self.queue_tail {
+            let at = base.checked_add(self.queue_head);
+            let read = at.and_then(|at| self.ram.read_obj::<[u64; 2]>(at).ok());
+            // The head never comes to a tail outside the queue.
+            let done = self.queue_tail < len && read.is_some_and(|d| self.execute(d));
+            if !done {
+                self.fault_status |= IQE;
+                self.fault_event.raise(&self.msi_sender);
+                return;
+            }
+            self.queue_head = (self.queue_head + 16) % len;
+        }
+    }
+
+    /// Carries out the invalidation descriptor `[lo, hi]`; false if it is
+    /// not one.
+    fn execute(&mut self, [lo, hi]: [u64; 2]) -> bool {
+        let granularity = (lo >> 4) & 3;
+        match (lo & 0xf, granularity) {
+            // Context-cache.
+            (1, 1..=3) => self.invalidate_contexts(),
+            // IOTLB.
+            (2, 1 | 2) => self.invalidate_iotlb(&ALL),
+            (2, 3) if hi & 0x3f <= MAMV => self.invalidate_iotlb(&pages(hi)),
+            (3, _) => self.invalidate_device_tlb((lo >> 32) as u16, hi),
+            // Interrupt entry cache: there is none.
+            (4, _) => {}
+            // Invalidation wait.
+            (5, _) => {
+                if lo & 1 << 5 != 0 {
+                    let status = (lo >> 32) as u32;
+                    if let Err(e) = self.ram.write_obj(status, GuestAddress(hi & !3)) {
+                        warn!("VT-d: invalidation wait status at {:#x}: {e}", hi & !3);
+                    }
+                }
+                if lo & 1 << 4 != 0 {
+                    self.completion_status |= IWC;
+                    self.completion_event.raise(&self.msi_sender);
+                }
+            }
+            _ => {
+                warn!("VT-d: invalidation descriptor {lo:#x} {hi:#x}");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `bits` is an Invalidate Request's address field, but with S in bit 0.
+    fn invalidate_device_tlb(&self, sid: u16, bits: u64) {
+        let Some(requester) = self.functions.get(&sid) else {
+            return;
+        };
+        let (addr, size) = match ats::decode_range(bits & !0xfff | (bits & 1) << 11) {
+            (_, size) if size == 0 || size > 1 << ADDRESS_BITS => (0, 1 << ADDRESS_BITS),
+            range => range,
+        };
+        let function = Bdf::from_id(sid);
+        if let Err(e) = requester.invalidate_device_tlb(function, addr, size) {
+            warn!("VT-d: Device-TLB invalidation of {function}: {e}");
+        }
+    }
+}
+
+/// The pages a page-selective invalidation reaches: `bits` has the address
+/// in 63:12, and the address mask in 5:0. All of them for a mask past
+/// `MAMV`.
+const fn pages(bits: u64) -> Range<u64> {
+    let mask = bits & 0x3f;
+    if mask > MAMV {
+        return ALL;
+    }
+    let len = 4096 << mask;
+    let start = bits & !(len - 1);
+    start..start.saturating_add(len)
+}

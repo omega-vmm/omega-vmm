@@ -1,9 +1,7 @@
 //! KVM's part for x86-64: a PC's interrupt controllers and timers, CPUID,
 //! and I/O ports.
 
-#[path = "x86_64/boot.rs"]
 mod boot;
-#[path = "x86_64/cpuid.rs"]
 mod cpuid;
 
 use super::{Exit, Handled};

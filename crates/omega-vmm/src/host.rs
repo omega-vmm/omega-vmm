@@ -13,6 +13,7 @@ use vm_config::Wire;
 
 pub(crate) const NO_VFIO: &str = "vfio-user and VFIO devices need Linux";
 
+/// What a host can do for a VM.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Features {
     /// VFIO and vfio-user devices, for which alone RAM can be shared.

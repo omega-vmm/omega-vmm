@@ -1,10 +1,14 @@
 mod model;
 
-use super::*;
-use pci::dma;
+use crate::RemappingUnit;
+use crate::registers::*;
+use pci::Bdf;
+use pci::dma::{self, Requester};
 use pci::{Msis, recording_msi_sender};
+use std::sync::Arc;
 use std::sync::Mutex;
 use vm_memory::Permissions;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const RAM: u64 = 0x60_0000;
 const ROOT: u64 = 0x1000;

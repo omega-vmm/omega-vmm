@@ -20,6 +20,7 @@ use virtio_spec::transport::{self, NO_VECTOR, common};
 /// The status a driver sets first (3.1.1).
 pub const ACK_DRIVER: u32 = VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
 
+/// A buffer of a descriptor chain.
 #[derive(Clone, Copy, Debug)]
 pub struct Buf {
     pub addr: u64,
@@ -74,6 +75,7 @@ impl Vq {
     }
 }
 
+/// The driver of one virtio function.
 #[derive(Debug)]
 pub struct Driver<F> {
     pub dev: F,

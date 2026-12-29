@@ -1,7 +1,7 @@
 //! The flags of `omega-vmm` and `omega-remote` that describe devices and NUMA
 //! nodes.
 
-use crate::config::{Device, Disk, Net, Node, PcieLink, RootPort, Switch, Vfio, VfioUser, Vsock};
+use crate::{Device, Disk, Net, Node, PcieLink, RootPort, Switch, Vfio, VfioUser, Vsock};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::num::NonZeroU8;
@@ -267,7 +267,7 @@ fn vsock(s: &str) -> Result<Placed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CpuList, Mac, Size, Wire};
+    use crate::{CpuList, Mac, Size, Wire};
     use clap::Parser;
 
     #[derive(Parser)]
