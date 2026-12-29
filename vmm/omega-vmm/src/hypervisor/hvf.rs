@@ -26,12 +26,12 @@ use ffi::{Return, check};
 use lines::Lines;
 use log::warn;
 use power::{Power, Start};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vcpu::{Ran, Vcpu};
@@ -282,6 +282,7 @@ impl Vm {
             doorbells: Arc::clone(&self.doorbells),
             power: Power::new(count),
             stop: AtomicBool::new(false),
+            undefined: Mutex::default(),
         });
         let mut vcpus = Vcpus {
             shared: Arc::clone(&shared),
@@ -357,6 +358,9 @@ struct Shared {
     doorbells: Doorbells,
     power: Power,
     stop: AtomicBool,
+    /// The system registers the guest was told are undefined, read or
+    /// written.
+    undefined: Mutex<BTreeSet<(u16, bool)>>,
 }
 
 /// The vCPUs' threads, each with its vCPU's ID once it has one; stopped when

@@ -4,7 +4,7 @@
 use super::Shared;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
 use super::power::{Outcome, Start};
-use super::syndrome::{self, Abort, Class, SysReg};
+use super::syndrome::{self, Abort, Class, Owner, SysReg};
 use crate::arch::topology::mpidr;
 use crate::hypervisor::Exit;
 use crate::vcpu_exits::{Access, Device};
@@ -19,8 +19,6 @@ const SCTLR_EL1: u16 = 0xc080;
 const CNTV_CTL_EL0: u16 = 0xdf19;
 const SCTLR_EL2: u16 = 0xe080;
 const HCR_EL2: u16 = 0xe088;
-const CNTHCTL_EL2: u16 = 0xe708;
-const LORC_EL1: u16 = 0xc523;
 
 /// `ID_AA64PFR1_EL1`'s SME field.
 const SME: u64 = 0xf << 24;
@@ -194,7 +192,7 @@ impl Vcpu {
                 self.call(shared)
             }
             Class::SysReg(access) => {
-                self.sys_reg_access(access, exit)?;
+                self.sys_reg_access(access, exit, shared)?;
                 Ok(Ran::Nothing)
             }
             Class::Wait => {
@@ -242,21 +240,27 @@ impl Vcpu {
         })
     }
 
-    /// An access to a system register that the framework leaves to us.
-    fn sys_reg_access(&self, access: SysReg, exit: &RawExit) -> Result<()> {
-        match (access.id, access.write) {
-            // The framework has it, but leaves the guest's accesses to us. KVM
-            // in the guest reads and writes it as it enters its own guests.
-            (CNTHCTL_EL2, true) if self.el2 => {
-                self.set_sys_reg(CNTHCTL_EL2, self.general(access.reg)?)?;
+    /// An access to a system register that the framework leaves to us, which
+    /// is few of them. With EL2 it has a failing of its own, as of macOS
+    /// 15.2: a read of `MDRAR_EL1`, or a write of `ICC_ASGI1R_EL1`, has it
+    /// abort the VMM. Linux does neither.
+    fn sys_reg_access(&self, access: SysReg, exit: &RawExit, shared: &Shared) -> Result<()> {
+        match (access.owner(self.el2), access.write) {
+            (Owner::Framework, true) => {
+                self.set_sys_reg(access.id, self.general(access.reg)?)?;
             }
-            (CNTHCTL_EL2, false) if self.el2 => {
-                self.set_general(access.reg, self.sys_reg(CNTHCTL_EL2)?)?;
+            (Owner::Framework, false) => {
+                self.set_general(access.reg, self.sys_reg(access.id)?)?;
             }
-            // There are no limited ordering regions to turn off.
-            (LORC_EL1, true) => {}
-            _ => {
-                debug!("undefined {access} at {:#x}", self.reg(REG_PC)?);
+            (Owner::Zero, true) => {}
+            (Owner::Zero, false) => self.set_general(access.reg, 0)?,
+            (Owner::Undefined, _) => {
+                // Once each: a guest that tries one may do so for ever.
+                let mut undefined = shared.undefined.lock().unwrap();
+                if undefined.insert((access.id, access.write)) {
+                    warn!("undefined {access} at {:#x}", self.reg(REG_PC)?);
+                }
+                drop(undefined);
                 return self.inject(syndrome::undefined(exit.syndrome), 0);
             }
         }

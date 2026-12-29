@@ -107,6 +107,36 @@ pub(super) const fn decode(esr: u64) -> Class {
     }
 }
 
+/// Who has a system register the framework leaves to us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    /// The framework, if asked: only the guest's own accesses exit.
+    Framework,
+    /// Nobody: it reads as zero, and writes do nothing.
+    Zero,
+    /// Nobody, and an access is undefined.
+    Undefined,
+}
+
+/// `CNTHCTL_EL2`, which KVM in the guest reads and writes as it enters its
+/// own guests.
+const CNTHCTL_EL2: u16 = 0xe708;
+/// `LORSA_EL1`, `LOREA_EL1`, `LORN_EL1`, `LORC_EL1` and `LORID_EL1`: the
+/// limited ordering regions, of which there are none. Linux turns them off
+/// as it starts.
+const LOR: [u16; 5] = [0xc520, 0xc521, 0xc522, 0xc523, 0xc527];
+
+impl SysReg {
+    /// Whose it is, read or written, in a guest with EL2 or without.
+    pub(super) fn owner(self, el2: bool) -> Owner {
+        match self.id {
+            CNTHCTL_EL2 if el2 => Owner::Framework,
+            id if LOR.contains(&id) => Owner::Zero,
+            _ => Owner::Undefined,
+        }
+    }
+}
+
 impl Access {
     /// What a load of `data` leaves in its register.
     pub(super) fn extend(&self, data: &[u8]) -> u64 {
@@ -214,6 +244,40 @@ mod tests {
         };
         assert_eq!((access.id, access.write, access.reg), (0xe708, true, 9));
         assert_eq!(access.to_string(), "write of S3_4_C14_C1_0");
+    }
+
+    /// `MRS` of `id` to X9 or `MSR` of it from there, as it exits.
+    fn sys_reg(id: u16, write: bool) -> SysReg {
+        let id = u64::from(id);
+        let (op0, op1, crn) = (id >> 14, id >> 11 & 7, id >> 7 & 0xf);
+        let (crm, op2) = (id >> 3 & 0xf, id & 7);
+        let iss = op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | 9 << 5 | crm << 1;
+        let class = decode(SYS_REG << CLASS | IL | iss | u64::from(!write));
+        let Class::SysReg(access) = class else {
+            panic!("{class:?}");
+        };
+        access
+    }
+
+    #[test]
+    fn a_register_has_one_owner_read_or_written() {
+        for (id, el2, owner) in [
+            (CNTHCTL_EL2, true, Owner::Framework),
+            (CNTHCTL_EL2, false, Owner::Undefined),
+            (0xc523, false, Owner::Zero),
+            (0xc527, true, Owner::Zero),
+            (0xc524, true, Owner::Undefined),
+        ] {
+            for write in [false, true] {
+                let access = sys_reg(id, write);
+                assert_eq!((access.id, access.write, access.reg), (id, write, 9));
+                assert_eq!(access.owner(el2), owner, "{access}");
+            }
+        }
+        assert_eq!(
+            sys_reg(CNTHCTL_EL2, false).to_string(),
+            "read of S3_4_C14_C1_0"
+        );
     }
 
     #[test]
