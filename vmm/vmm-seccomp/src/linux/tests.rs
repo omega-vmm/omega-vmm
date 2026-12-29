@@ -18,7 +18,7 @@ fn killed(name: &str, as_thread: Thread, call: fn()) -> bool {
         std::process::exit(0);
     }
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("tests::{name}"), "--nocapture"])
+        .args(["--exact", &format!("linux::tests::{name}"), "--nocapture"])
         .env(CASE, "")
         .status()
         .unwrap();
