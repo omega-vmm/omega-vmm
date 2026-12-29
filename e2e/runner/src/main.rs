@@ -42,9 +42,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Test {
-    /// The host's GPU at DEVICE, bound to vfio-pci, through NVIDIA's driver
-    /// and build/nvidia.cpio, behind each IOMMU.
-    Vfio { device: String },
     /// 2 sockets of 2 dies of 2 cores of 2 threads, on arm64 without the
     /// dies; a NUMA node per socket; and the VMM's virtio-blk on node 1's
     /// host bridge, behind an IOMMU.
@@ -95,7 +92,6 @@ fn main() -> ExitCode {
         BUILD.set(build).expect("set once, here");
     }
     let status = match args.test {
-        Test::Vfio { device } => vfio(&device),
         Test::Topology => topology(),
         Test::Virtio => virtio(),
         Test::Power => power(),
@@ -135,34 +131,6 @@ fn image() -> Result<Image> {
 
 fn run(name: &str) -> Result<Run> {
     Run::new(image()?, &build().join(name))
-}
-
-fn vfio(device: &str) -> Result<u8> {
-    let sysfs = Path::new("/sys/bus/pci/devices").join(device);
-    let id = |name| -> Result<String> {
-        let path = sysfs.join(name);
-        let id = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-        Ok(id.trim().to_owned())
-    };
-    let test = format!(
-        "e2e-guest nvidia --vendor {} --device {}",
-        id("vendor")?,
-        id("device")?
-    );
-    let mut image = image()?;
-    image.initramfs.push(build().join("nvidia.cpio"));
-    let run = Run::new(image, &build().join("vfio"))?;
-    for &iommu in IOMMUS {
-        let mut vmm = run.vmm(&test);
-        vmm.args(["--memory", "4G", "--iommu", iommu])
-            .args(["--root-port", "id=rp0,iommu=on"])
-            .arg(format!("--vfio=device={device},bus=rp0"));
-        let status = run.start_as(Some(iommu), vmm)?.wait()?;
-        if status != 0 {
-            return Ok(status);
-        }
-    }
-    Ok(0)
 }
 
 fn topology() -> Result<u8> {

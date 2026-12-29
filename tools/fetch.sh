@@ -38,7 +38,7 @@ unpack() {
 }
 
 fetch_vm() {
-    local busybox kimage kmodules kheaders kheaders_common
+    local busybox kimage kmodules
     busybox=$(fetch "$BUSYBOX_URL" "$BUSYBOX_SHA256")
     if [[ $(cat "$bin/.busybox" 2>/dev/null) != "$BUSYBOX_SHA256" ]]; then
         deb_tar "$busybox" | tar -xOf - ./usr/bin/busybox > "$bin/busybox"
@@ -49,19 +49,8 @@ fetch_vm() {
     # Plain assignments, so a failed fetch stops the script under set -e.
     kimage=$(fetch "$KIMAGE_URL" "$KIMAGE_SHA256")
     kmodules=$(fetch "$KMODULES_URL" "$KMODULES_SHA256")
-    # What nvidia is built with. On macOS, whose file names ignore case, some
-    # would be lost.
-    if [[ $ARCH == x86_64 ]]; then
-        kheaders=$(fetch "$KHEADERS_URL" "$KHEADERS_SHA256")
-        kheaders_common=$(fetch "$KHEADERS_COMMON_URL" "$KHEADERS_COMMON_SHA256")
-        unpack "kernel $KVER" "$kernel" \
-            "$KIMAGE_SHA256 $KMODULES_SHA256 $KHEADERS_SHA256 $KHEADERS_COMMON_SHA256" \
-            unpack_kernel "$kimage" "$kmodules" "$kheaders" "$kheaders_common"
-        ln -sfn "root/usr/src/linux-headers-$KVER" "$kernel/build"
-    else
-        unpack "kernel $KVER" "$kernel" "$KIMAGE_SHA256 $KMODULES_SHA256" \
-            unpack_kernel "$kimage" "$kmodules"
-    fi
+    unpack "kernel $KVER" "$kernel" "$KIMAGE_SHA256 $KMODULES_SHA256" \
+        unpack_kernel "$kimage" "$kmodules"
     ln -sfn "kernel/$KVER/vmlinuz" "$top/build/vmlinuz"
 }
 
@@ -73,25 +62,6 @@ unpack_kernel() {
     done
     cp "$kernel/root/boot/vmlinuz-$KVER" "$kernel/vmlinuz"
     chmod 644 "$kernel/vmlinuz"
-}
-
-# NVIDIA's driver, unpacked without running its installer, and glibc for
-# nvidia-smi.
-fetch_nvidia() {
-    require_x86_64 "NVIDIA's driver"
-    local run libc6 dir=$top/build/nvidia/dist
-    run=$(fetch "$NVIDIA_URL" "$NVIDIA_SHA256")
-    libc6=$(fetch "$LIBC6_URL" "$LIBC6_SHA256")
-    unpack "NVIDIA $NVIDIA_VERSION" "$dir" "$NVIDIA_SHA256 $LIBC6_SHA256" \
-        unpack_nvidia "$run" "$libc6" "$dir"
-}
-
-unpack_nvidia() {
-    local run=$1 libc6=$2 dir=$3 skip
-    skip=$(sed -n 's/^skip=\([0-9]*\)$/\1/p;4q' "$run")
-    tail -n +"$skip" "$run" | zstd -dc | tar -xf - -C "$dir"
-    mkdir "$dir/libc6"
-    deb_tar "$libc6" | tar -xf - -C "$dir/libc6"
 }
 
 # Ubuntu's cloud image as a raw disk, which --disk takes, and the kernel
@@ -118,7 +88,7 @@ to_raw() {
 
 for group in "${@:-vm}"; do
     case $group in
-        vm|nvidia|ubuntu) "fetch_$group" ;;
-        *) echo "fetch: unknown group $group (vm, nvidia, ubuntu)" >&2; exit 1 ;;
+        vm|ubuntu) "fetch_$group" ;;
+        *) echo "fetch: unknown group $group (vm, ubuntu)" >&2; exit 1 ;;
     esac
 done

@@ -190,7 +190,7 @@ impl Vm {
         ensure!(
             created != ffi::DENIED,
             "macOS lets a program run VMs only if it is signed with the entitlement \
-             com.apple.security.hypervisor: `make vmm` does so, or codesign -s - \
+             com.apple.security.hypervisor: `cargo xtask vmm` does so, or codesign -s - \
              --entitlements vmm/omega-vmm/omega-vmm.entitlements -f omega-vmm"
         );
         check(created, "creating the VM")?;

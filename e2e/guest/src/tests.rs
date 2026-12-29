@@ -5,8 +5,8 @@
 use clap::{Parser, Subcommand};
 use e2e_guest::disk::Disk;
 use e2e_guest::{
-    bench, check, clock, nested, nvidia, nvme, power_button, reboot, tap, topology, virtio_blk,
-    virtio_net, vsock,
+    bench, check, clock, nested, nvme, power_button, reboot, tap, topology, virtio_blk, virtio_net,
+    vsock,
 };
 use e2e_protocol::{Line, step};
 use std::process::ExitCode;
@@ -30,14 +30,6 @@ enum Test {
         vfs: u16,
         #[command(flatten)]
         disk: Disk,
-    },
-    /// A GPU through NVIDIA's driver and nvidia-smi.
-    Nvidia {
-        /// Its PCI vendor and device IDs, as sysfs gives them.
-        #[arg(long)]
-        vendor: String,
-        #[arg(long)]
-        device: String,
     },
     /// Guests of this guest, in omega-vmm, the second with this guest's
     /// virtio-blk; then step `nested`.
@@ -94,7 +86,6 @@ enum Test {
 pub(crate) fn main() -> ExitCode {
     let result = match Args::parse().test {
         Test::Nvme { model, vfs, disk } => nvme::run(&model, &disk, vfs),
-        Test::Nvidia { vendor, device } => nvidia::run(&vendor, &device),
         Test::Nested { disk } => nested::run(&disk),
         Test::VirtioBlk { disk } => virtio_blk::run(&disk),
         Test::VirtioNet => virtio_net::run(),

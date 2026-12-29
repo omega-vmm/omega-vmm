@@ -54,7 +54,7 @@ Then build omega-vmm and boot an Ubuntu cloud image:
 ```sh
 git clone https://github.com/omega-vmm/omega-vmm
 cd omega-vmm
-make ubuntu
+cargo xtask ubuntu
 ```
 
 Log in as `ubuntu` with the password `ubuntu`. Press Ctrl-A x to quit.
@@ -95,6 +95,7 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 | [`nvme/`](nvme) | NVMe definitions |
 | [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, disk I/O, seccomp filters |
 | [`e2e/`](e2e), [`fuzz/`](fuzz) | End-to-end tests and fuzz targets |
+| [`xtask/`](xtask), [`tools/`](tools) | `cargo xtask`, which builds images and runs the end-to-end tests, and its scripts |
 
 ## Contributing
 

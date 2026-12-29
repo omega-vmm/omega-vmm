@@ -14,10 +14,6 @@ source "$top/versions.env"
 # Where tools/fetch.sh unpacks the guest's kernel and its modules.
 kroot=$top/build/kernel/$KVER/root
 
-require_x86_64() {
-    [[ $ARCH == x86_64 ]] || { echo "$0: $1 is for x86-64 guests only, not $ARCH" >&2; exit 1; }
-}
-
 sha256() {
     sha256sum "$1" | cut -d' ' -f1
 }
