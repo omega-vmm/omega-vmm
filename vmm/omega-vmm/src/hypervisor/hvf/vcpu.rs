@@ -241,9 +241,9 @@ impl Vcpu {
     }
 
     /// An access to a system register that the framework leaves to us, which
-    /// is few of them. With EL2 it has a failing of its own, as of macOS
-    /// 15.2: a read of `MDRAR_EL1`, or a write of `ICC_ASGI1R_EL1`, has it
-    /// abort the VMM. Linux does neither.
+    /// is few of them. With EL2 it aborts the VMM, as of macOS 15.2, for a
+    /// read of `MDRAR_EL1` or a write of `ICC_ASGI1R_EL1`, which never come
+    /// here: `--nested`'s help says so. Linux does neither.
     fn sys_reg_access(&self, access: SysReg, exit: &RawExit, shared: &Shared) -> Result<()> {
         match (access.owner(self.el2), access.write) {
             (Owner::Framework, true) => {

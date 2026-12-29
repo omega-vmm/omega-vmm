@@ -74,7 +74,8 @@ struct Args {
     cpus: Cpus,
     /// Let the guest run KVM guests of its own, or keep it from them. If not
     /// given, an x86-64 guest can where the host allows it, and an arm64
-    /// guest cannot.
+    /// guest cannot. On macOS, turn it on only for a guest you trust: a
+    /// fault in Hypervisor.framework lets its kernel end the VMM.
     #[arg(long, value_name = "on|off", value_parser = BoolishValueParser::new())]
     nested: Option<bool>,
     /// A NUMA node, node n the nth: its vCPUs, as in cpus=0-3:8-11, its
