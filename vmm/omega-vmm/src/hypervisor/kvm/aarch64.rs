@@ -3,7 +3,7 @@
 
 use super::Handled;
 use crate::arch::acpi::Firmware;
-use crate::arch::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
+use crate::arch::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
 use crate::arch::topology::Topology;
 use crate::devices::mmio;
 use crate::hypervisor::Exit;
@@ -27,8 +27,6 @@ use vmm_pci::Irq;
 
 /// Linux 6.16's `KVM_CAP_ARM_EL2`, which `kvm_bindings` has not.
 const KVM_CAP_ARM_EL2: libc::c_ulong = 240;
-/// All the INTIDs there are but the extended ones.
-const NR_IRQS: u32 = 1024;
 const FIRST_SPI: u32 = 32;
 
 /// `KVM_SET_ONE_REG`'s X0 and PC, by their places in `struct kvm_regs`.
@@ -136,8 +134,7 @@ fn create_gic(vm: &VmFd) -> Result<()> {
         _ => anyhow!("creating the GIC: {e}"),
     })?;
     let set = |group, attr: u32, value: &u64| set_attr(&gic, group, attr, value);
-    let nr_irqs = u64::from(NR_IRQS);
-    set(KVM_DEV_ARM_VGIC_GRP_NR_IRQS, 0, &nr_irqs)?;
+    set(KVM_DEV_ARM_VGIC_GRP_NR_IRQS, 0, &u64::from(IRQS))?;
     let addresses = [
         (KVM_VGIC_V3_ADDR_TYPE_DIST, GICD.start),
         (KVM_VGIC_V3_ADDR_TYPE_REDIST, GICR.start),
@@ -241,4 +238,31 @@ fn abort(vcpu: &VcpuFd) -> Result<()> {
     let mut events = kvm_vcpu_events::default();
     events.exception.ext_dabt_pending = 1;
     vcpu.set_vcpu_events(&events).context("KVM_SET_VCPU_EVENTS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
+    use vmm_pci::recording_irq;
+
+    // KVM takes this many interrupts, as vgic_set_common_attr has it with
+    // VGIC_MAX_RESERVED, and ours are among them.
+    const _: () = assert!(IRQS >= 64 && IRQS <= 1023 && IRQS.is_multiple_of(32));
+    const _: () = assert!(FIRST_SPI <= COM1_IRQ && COM1_IRQ < POWER_BUTTON_IRQ);
+    const _: () = assert!(POWER_BUTTON_IRQ < MSI_IRQS.start && MSI_IRQS.end <= IRQS);
+
+    #[test]
+    fn the_msi_frame_says_which_are_msis() {
+        let (irq, sent) = recording_irq();
+        let frame = MsiFrame(irq);
+        let base = MmioAddress(MSI_FRAME.start);
+        let mut typer = [0; 4];
+        frame.mmio_read(base, MSI_TYPER, &mut typer);
+        assert_eq!(u32::from_le_bytes(typer), 0x40_03a0);
+        frame.mmio_write(base, MSI_SETSPI_NS, &70_u32.to_le_bytes());
+        frame.mmio_write(base, MSI_SETSPI_NS, &[70]);
+        frame.mmio_write(base, MSI_TYPER, &70_u32.to_le_bytes());
+        assert_eq!(*sent.lock().unwrap(), [(MSI_FRAME.start + 0x40, 70)]);
+    }
 }

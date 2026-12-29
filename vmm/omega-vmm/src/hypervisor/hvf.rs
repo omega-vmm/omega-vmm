@@ -472,3 +472,22 @@ fn get<T: Default>(get: unsafe extern "C" fn(*mut T) -> Return, what: &str) -> R
     check(unsafe { get(&raw mut value) }, what)?;
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
+
+    #[test]
+    fn the_framework_has_our_interrupts() {
+        let (mut base, mut count) = (0, 0);
+        // SAFETY: it writes the two numbers.
+        let got = unsafe { ffi::hv_gic_get_spi_interrupt_range(&raw mut base, &raw mut count) };
+        check(got, "the range of SPIs").unwrap();
+        let spis = base..base + count;
+        for irq in [COM1_IRQ, POWER_BUTTON_IRQ] {
+            assert!(spis.contains(&irq) && !MSI_IRQS.contains(&irq));
+        }
+        assert!(spis.contains(&MSI_IRQS.start) && MSI_IRQS.end <= spis.end);
+    }
+}

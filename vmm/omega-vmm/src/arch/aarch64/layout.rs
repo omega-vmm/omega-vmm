@@ -32,9 +32,11 @@ pub(crate) const KERNEL: u64 = RAM + 0x20_0000;
 /// (SPIs) from 32.
 pub(crate) const COM1_IRQ: u32 = 32;
 pub(crate) const POWER_BUTTON_IRQ: u32 = 33;
-/// The SPIs for MSIs. Linux takes a `GICv2m` frame only if its last, counted
-/// inclusively, is below 1019.
-pub(crate) const MSI_IRQS: Range<u32> = 64..1019;
+/// How many there are, CPUs' own included: the most that KVM gives, though a
+/// GIC can have up to 1020.
+pub(crate) const IRQS: u32 = 992;
+/// The SPIs for MSIs, 32 to spare below them.
+pub(crate) const MSI_IRQS: Range<u32> = 64..IRQS;
 
 pub(crate) fn ram(size: u64) -> Vec<Range<u64>> {
     let ram = RAM..RAM + size;

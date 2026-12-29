@@ -60,6 +60,8 @@ unsafe extern "C" {
         count: u32,
     ) -> Return;
     pub(super) fn hv_gic_create(config: Config) -> Return;
+    #[cfg(test)]
+    pub(super) fn hv_gic_get_spi_interrupt_range(base: *mut u32, count: *mut u32) -> Return;
     pub(super) fn hv_gic_set_spi(intid: u32, level: bool) -> Return;
     pub(super) fn hv_gic_send_msi(address: u64, intid: u32) -> Return;
 
