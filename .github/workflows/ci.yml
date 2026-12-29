@@ -33,6 +33,41 @@ jobs:
           path: build/*/*.log
           if-no-files-found: ignore
 
+  # GitHub's arm64 Linux machines have no /dev/kvm (actions/runner-images
+  # issue 14549), and its arm64 macOS ones no nested virtualization, says its
+  # reference of hosted runners: neither can boot a guest. So these lint,
+  # unit-test and build, the guest's images too; `make check` and
+  # `make nested-e2e` on a Mac boot guests on both arm64 backends.
+  check-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Host packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(cat apt-requirements.txt)
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/omega-vmm
+          key: downloads-arm64-${{ hashFiles('versions.env') }}
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint test vmm guest
+      - run: tools/mknested.sh build/nested.cpio
+
+  check-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Host packages
+        run: brew install zstd
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/omega-vmm
+          key: downloads-arm64-${{ hashFiles('versions.env') }}
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint test vmm guest
+      - run: tools/mknested.sh build/nested.cpio
+
   fuzz:
     runs-on: ubuntu-24.04
     steps:
