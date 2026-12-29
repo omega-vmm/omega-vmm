@@ -9,12 +9,12 @@ pub mod config_space;
 pub mod dma;
 mod doorbell;
 pub mod eventfd_irqs;
-mod irq;
 pub mod msi;
+mod msi_sender;
 pub mod msix;
 mod vectors;
 
 pub use access::{Access, ConfigRequest};
-pub use doorbell::{Doorbell, IoEvents};
-pub use irq::{Irq, Msis, recording_irq};
+pub use doorbell::{Doorbell, Doorbells};
+pub use msi_sender::{MsiSender, Msis, recording_msi_sender};
 pub use pci_spec::Bdf;

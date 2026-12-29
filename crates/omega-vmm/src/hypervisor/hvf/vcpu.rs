@@ -1,16 +1,16 @@
 //! One vCPU: its registers, and what the VMM does of each instruction that
 //! exits.
 
-use super::Doorbells;
+use super::Registry;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
 use super::power::{Outcome, Power, Start};
 use super::syndrome::{self, Abort, Class, Owner, SysReg};
-use crate::hypervisor::{self, Ran};
+use crate::hypervisor::vcpu::{self, Exit};
 use crate::vcpu_exits::Access;
 use anyhow::{Result, bail};
 use log::{debug, warn};
 use machine::aarch64::mpidr;
-use machine::{Bus, Place};
+use machine::{Bus, Target};
 use std::collections::BTreeSet;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -79,7 +79,7 @@ const EL2: ExceptionRegs = ExceptionRegs {
 /// What the vCPUs have in common.
 #[derive(Debug)]
 pub(super) struct Shared {
-    pub doorbells: Doorbells,
+    pub doorbells: Arc<Registry>,
     pub power: Power,
     /// The system registers the guest was told are undefined, read or
     /// written.
@@ -112,7 +112,7 @@ pub(crate) struct Vcpu {
     shared: Arc<Shared>,
 }
 
-impl hypervisor::Vcpu for Vcpu {
+impl vcpu::Vcpu for Vcpu {
     type Seed = Seed;
     type Kicker = Kicker;
 
@@ -154,10 +154,10 @@ impl hypervisor::Vcpu for Vcpu {
         Kicker(self.id, Arc::clone(&self.shared))
     }
 
-    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran> {
+    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Exit> {
         if self.off {
             let Some(start) = self.shared.power.wait(self.n) else {
-                return Ok(Ran::Nothing);
+                return Ok(Exit::Nothing);
             };
             self.start(start)?;
             self.off = false;
@@ -197,9 +197,9 @@ impl Vcpu {
         Ok(unsafe { self.exit.read() })
     }
 
-    fn handle(&mut self, exit: &RawExit, bus: &Bus) -> Result<Ran> {
+    fn handle(&mut self, exit: &RawExit, bus: &Bus) -> Result<Exit> {
         match exit.reason {
-            ffi::EXIT_CANCELED => return Ok(Ran::Nothing),
+            ffi::EXIT_CANCELED => return Ok(Exit::Nothing),
             ffi::EXIT_EXCEPTION => {}
             reason => bail!("unhandled vCPU exit {reason}"),
         }
@@ -217,14 +217,14 @@ impl Vcpu {
                     let esr = syndrome::external_abort(exit.syndrome);
                     self.inject(esr, exit.virtual_address)?;
                 }
-                Ok(Ran::Nothing)
+                Ok(Exit::Nothing)
             }
             Class::Hvc => {
                 // Past it already. With EL2 it is the guest's own, and
                 // does not come here.
                 if self.el2 {
                     self.set_reg(0, u64::MAX)?;
-                    return Ok(Ran::Nothing);
+                    return Ok(Exit::Nothing);
                 }
                 self.call()
             }
@@ -234,11 +234,11 @@ impl Vcpu {
             }
             Class::SysReg(access) => {
                 self.sys_reg_access(access, exit)?;
-                Ok(Ran::Nothing)
+                Ok(Exit::Nothing)
             }
             Class::Wait => {
                 self.advance()?;
-                Ok(Ran::Nothing)
+                Ok(Exit::Nothing)
             }
             Class::Other(class) => bail!(
                 "unhandled exception {class:#x} at {:#x}: syndrome {:#x}, address {:#x}",
@@ -250,17 +250,17 @@ impl Vcpu {
     }
 
     /// A load or store of a device's.
-    fn access(&self, addr: u64, access: syndrome::Access, bus: &Bus) -> Result<Ran> {
+    fn access(&self, addr: u64, access: syndrome::Access, bus: &Bus) -> Result<Exit> {
         let mut data = [0; 8];
         let data = &mut data[..access.size];
         let ran = if access.write {
             let value = self.general(access.reg)?.to_le_bytes();
             data.copy_from_slice(&value[..access.size]);
-            Ran::Access(self.write(bus, addr, data), Access::Write)
+            Exit::Access(self.write(bus, addr, data), Access::Write)
         } else {
-            let place = bus.read(addr, data);
+            let target = bus.read(addr, data);
             self.set_general(access.reg, access.extend(data))?;
-            Ran::Access(place, Access::Read)
+            Exit::Access(target, Access::Read)
         };
         self.advance()?;
         Ok(ran)
@@ -268,8 +268,8 @@ impl Vcpu {
 
     /// A write of a device's, or of a doorbell, which wants no lock of the
     /// devices.
-    fn write(&self, bus: &Bus, addr: u64, data: &[u8]) -> Place {
-        let doorbells = self.shared.doorbells.read().unwrap();
+    fn write(&self, bus: &Bus, addr: u64, data: &[u8]) -> Target {
+        let doorbells = self.shared.doorbells.0.read().unwrap();
         if let Some(fd) = doorbells.get(&addr) {
             // It fails only when it has more to say than it can count.
             drop(fd.write(1));
@@ -279,7 +279,7 @@ impl Vcpu {
         bus.write(addr, data)
     }
 
-    fn call(&mut self) -> Result<Ran> {
+    fn call(&mut self) -> Result<Exit> {
         let mut args = [0; 4];
         for (n, arg) in (0..).zip(&mut args) {
             *arg = self.reg(n)?;
@@ -287,13 +287,13 @@ impl Vcpu {
         Ok(match self.shared.power.call(self.n, args) {
             Outcome::Return(value) => {
                 self.set_reg(0, value.cast_unsigned())?;
-                Ran::Nothing
+                Exit::Nothing
             }
             Outcome::Off => {
                 self.off = true;
-                Ran::Nothing
+                Exit::Nothing
             }
-            Outcome::Stop(exit) => Ran::Stop(exit),
+            Outcome::Stop(exit) => Exit::Stop(exit),
         })
     }
 

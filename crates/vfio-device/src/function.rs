@@ -3,7 +3,7 @@ use log::warn;
 use pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
 use pci::dma::Requester;
 use pci::eventfd_irqs::{self, EventfdIrqs, Kind};
-use pci::{Access, Irq};
+use pci::{Access, MsiSender};
 use pci_spec as spec;
 use std::io;
 use std::os::fd::BorrowedFd;
@@ -35,7 +35,12 @@ pub(super) struct Function {
 }
 
 impl Function {
-    pub(super) fn new(mut dev: Box<dyn Vfio>, vf: bool, irq: &Irq, ram: &GuestMemoryMmap) -> Self {
+    pub(super) fn new(
+        mut dev: Box<dyn Vfio>,
+        vf: bool,
+        msi_sender: &MsiSender,
+        ram: &GuestMemoryMmap,
+    ) -> Self {
         let dma = Arc::new(Requester::new(ram.clone(), Some(dev.mapper())));
         let d = dev.as_mut();
         let (id, class) = (d.config_u32(spec::ID), d.config_u32(spec::CLASS));
@@ -63,7 +68,7 @@ impl Function {
             };
             shadow.bar(reg, size, flags);
         }
-        let irqs = EventfdIrqs::new(d, irq);
+        let irqs = EventfdIrqs::new(d, msi_sender);
         Self {
             dev,
             dma,

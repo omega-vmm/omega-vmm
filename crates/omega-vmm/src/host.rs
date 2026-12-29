@@ -9,12 +9,12 @@ use crate::hypervisor::Arch;
 use anyhow::{Result, ensure};
 use machine::Topology as _;
 use seccomp::Seccomp;
-use vm_config::{Device, Iommu, Vm, Wire};
+use vm_config::Wire;
 
 pub(crate) const NO_VFIO: &str = "vfio-user and VFIO devices need Linux";
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Host {
+pub(crate) struct Features {
     /// VFIO and vfio-user devices, for which alone RAM can be shared.
     vfio: bool,
     taps: bool,
@@ -41,13 +41,13 @@ impl Machines {
 }
 
 /// The one that omega-vmm runs on.
-pub(crate) const HERE: Host = if cfg!(target_os = "macos") {
-    Host::macos::<Arch>()
+pub(crate) const HERE: Features = if cfg!(target_os = "macos") {
+    Features::macos::<Arch>()
 } else {
-    Host::linux::<Arch>()
+    Features::linux::<Arch>()
 };
 
-impl Host {
+impl Features {
     pub(crate) const fn linux<A: machine::Arch>() -> Self {
         Self {
             vfio: true,
@@ -72,7 +72,7 @@ impl Host {
     }
 
     /// Refuses `dev` if it, or a device below it, cannot be on this host.
-    pub(crate) fn check(self, dev: &Device) -> Result<()> {
+    pub(crate) fn check(self, dev: &vm_config::Device) -> Result<()> {
         ensure!(self.vfio || !dev.maps_memory(), "{dev}: {NO_VFIO}");
         ensure!(
             self.taps || !on_tap(dev),
@@ -83,9 +83,9 @@ impl Host {
 }
 
 /// Refuses `vm` if it cannot be on `host` as it is described.
-pub(crate) fn validate(vm: &Vm, seccomp: Seccomp, host: Host) -> Result<()> {
+pub(crate) fn validate(vm: &vm_config::Vm, seccomp: Seccomp, host: Features) -> Result<()> {
     ensure!(
-        host.machines.vtd || vm.iommu != Iommu::Intel,
+        host.machines.vtd || vm.iommu != vm_config::Iommu::Intel,
         "--iommu intel is for x86-64 guests; use --iommu virtio"
     );
     ensure!(
@@ -105,8 +105,8 @@ pub(crate) fn validate(vm: &Vm, seccomp: Seccomp, host: Host) -> Result<()> {
 }
 
 /// Whether `dev` or a device below it is a network device on a tap.
-fn on_tap(dev: &Device) -> bool {
-    matches!(dev, Device::Net(n) if matches!(n.wire, Wire::Tap(_)))
+fn on_tap(dev: &vm_config::Device) -> bool {
+    matches!(dev, vm_config::Device::Net(n) if matches!(n.wire, Wire::Tap(_)))
         || (dev.ports().iter()).any(|(_, d)| d.is_some_and(on_tap))
 }
 
@@ -116,10 +116,10 @@ mod tests {
     use machine::{Aarch64, X86_64};
     use serde_json::{Value, json};
 
-    const HOSTS: [Host; 3] = [
-        Host::linux::<X86_64>(),
-        Host::linux::<Aarch64>(),
-        Host::macos::<Aarch64>(),
+    const HOSTS: [Features; 3] = [
+        Features::linux::<X86_64>(),
+        Features::linux::<Aarch64>(),
+        Features::macos::<Aarch64>(),
     ];
 
     /// What each of `HOSTS` says of a VM that is `asked` for beside a kernel;

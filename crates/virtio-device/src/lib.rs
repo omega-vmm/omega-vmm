@@ -27,7 +27,7 @@ use metrics::{Count, Counter, Value};
 use pci::config_space::{ConfigSpace, PciId, PortType};
 use pci::dma::{self, Requester};
 use pci::msix::{Location, Msix};
-use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
+use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
 use pci_fabric::PciDevice;
 use pci_spec as spec;
 use seccomp::Seccomp;
@@ -215,7 +215,7 @@ impl VirtioPci {
         dev: Box<dyn VirtioDevice>,
         kind: PortType,
         ram: &GuestMemoryMmap,
-        irq: Irq,
+        msi_sender: MsiSender,
         seccomp: Seccomp,
     ) -> io::Result<Self> {
         let id = PciId {
@@ -261,7 +261,7 @@ impl VirtioPci {
         let (table, pba) = (MSIX_TABLE.offset as u32, MSIX_PBA.offset as u32);
         let msix_cap = cfg.msix_cap(vectors, 0, table, pba);
         let irq = Interrupt(Arc::new(Signals {
-            msix: Mutex::new(Msix::new(vectors, MSIX_TABLE, MSIX_PBA, irq)),
+            msix: Mutex::new(Msix::new(vectors, MSIX_TABLE, MSIX_PBA, msi_sender)),
             isr: AtomicU8::new(0),
             needs_reset: AtomicU8::new(0),
             config_vector: AtomicU16::new(NO_VECTOR),

@@ -5,7 +5,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use pci::config_space::PortType;
-use pci::{Access, Irq};
+use pci::{Access, MsiSender};
 use pci_fabric::PciDevice;
 use pci_fabric::port::Port;
 use pci_fabric::root::RootComplex;
@@ -67,22 +67,25 @@ impl Bytes {
     }
 }
 
-fn console(ram: &GuestMemoryMmap, irq: &Irq) -> Box<dyn PciDevice> {
+fn console(ram: &GuestMemoryMmap, msi_sender: &MsiSender) -> Box<dyn PciDevice> {
     let console = Box::new(Console::new(Box::new(io::sink()), false).unwrap().0);
     let kind = PortType::Endpoint;
-    Box::new(VirtioPci::new(console, kind, ram, irq.clone(), Seccomp::Off).unwrap())
+    Box::new(VirtioPci::new(console, kind, ram, msi_sender.clone(), Seccomp::Off).unwrap())
 }
 
 fuzz_target!(|ops: Vec<Op>| {
     let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    let irq = Irq::new(|_, _| {});
+    let msi_sender = MsiSender::new(|_, _| {});
     let mut root = RootComplex::new(ECAM..ECAM + 0x1000_0000);
-    let mut switch = Switch::new("sw0", 2, 2, &irq);
-    switch.port("sw0.0").unwrap().insert(console(&ram, &irq));
-    let mut rp0 = Port::root("rp0", 1, irq.clone(), true);
+    let mut switch = Switch::new("sw0", 2, 2, &msi_sender);
+    switch
+        .port("sw0.0")
+        .unwrap()
+        .insert(console(&ram, &msi_sender));
+    let mut rp0 = Port::root("rp0", 1, msi_sender.clone(), true);
     rp0.insert(Box::new(switch));
     root.add(0, Box::new(rp0)).unwrap();
-    root.add(1, Box::new(Port::root("rp1", 4, irq.clone(), false)))
+    root.add(1, Box::new(Port::root("rp1", 4, msi_sender.clone(), false)))
         .unwrap();
     root.number_buses().unwrap();
     for op in ops {
@@ -101,7 +104,7 @@ fuzz_target!(|ops: Vec<Op>| {
             Op::Io { port, access } => access.access(|a| root.pio(0xcf8 + u16::from(port % 8), a)),
             Op::Plug { port } => {
                 if let Some(port) = root.port(id(port)) {
-                    port.replace(console(&ram, &irq));
+                    port.replace(console(&ram, &msi_sender));
                 }
             }
             Op::Unplug { port } => {

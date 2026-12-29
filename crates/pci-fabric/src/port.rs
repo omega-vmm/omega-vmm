@@ -4,7 +4,7 @@ use log::info;
 use metrics::{Count, Value};
 use pci::config_space::{PciId, PortType};
 use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
+use pci::{Access, Bdf, ConfigRequest, Doorbell, MsiSender};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
 use std::ops::RangeInclusive;
@@ -20,7 +20,7 @@ pub struct Port {
     pub id: String,
     bridge: Bridge,
     msi: u16,
-    irq: Irq,
+    msi_sender: MsiSender,
     link: Option<Box<dyn PciDevice>>,
     pending: Pending,
     asserted: bool,
@@ -66,7 +66,14 @@ enum Pending {
 }
 
 impl Port {
-    pub fn new(id: &str, pci: PciId, kind: PortType, port: u8, slot: u16, irq: Irq) -> Self {
+    pub fn new(
+        id: &str,
+        pci: PciId,
+        kind: PortType,
+        port: u8,
+        slot: u16,
+        msi_sender: MsiSender,
+    ) -> Self {
         let mut bridge = Bridge::new(pci, kind, port, Some(slot));
         let msi = bridge.cfg.msi_cap();
         let cap = bridge.cfg.ext_cap(spec::EXT_CAP_ACS, 1, acs::LEN);
@@ -75,7 +82,7 @@ impl Port {
             id: id.to_owned(),
             bridge,
             msi,
-            irq,
+            msi_sender,
             link: None,
             pending: Pending::Nothing,
             asserted: false,
@@ -85,8 +92,8 @@ impl Port {
         }
     }
 
-    pub fn root(id: &str, slot: u16, irq: Irq, iommu: bool) -> Self {
-        let mut port = Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, irq);
+    pub fn root(id: &str, slot: u16, msi_sender: MsiSender, iommu: bool) -> Self {
+        let mut port = Self::new(id, ROOT_PORT, PortType::RootPort, 0, slot, msi_sender);
         port.iommu = iommu;
         port
     }
@@ -275,7 +282,7 @@ impl Port {
         if (hot_plug && !self.asserted || error)
             && let Some((addr, data)) = self.bridge.cfg.msi_message(self.msi)
         {
-            self.irq.msi(addr, data);
+            self.msi_sender.send(addr, data);
         }
         self.asserted = hot_plug;
     }

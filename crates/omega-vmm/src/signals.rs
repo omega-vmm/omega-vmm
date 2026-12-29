@@ -1,6 +1,6 @@
 use anyhow::Result;
 use libc::{SIGINT, SIGTERM, c_int, sigset_t};
-use machine::Exit;
+use machine::StopReason;
 use std::io;
 use std::mem::MaybeUninit;
 use std::sync::mpsc::Sender;
@@ -9,7 +9,7 @@ use std::thread;
 /// Has SIGTERM and SIGINT stop the VM. Call it before spawning threads,
 /// each of which must block the signals too. A second signal kills the
 /// VMM, should stopping take too long.
-pub(crate) fn stop_vm(exit: Sender<Result<Exit>>) -> io::Result<()> {
+pub(crate) fn stop_vm(exit: Sender<Result<StopReason>>) -> io::Result<()> {
     let signals = sigset(&[SIGTERM, SIGINT])?;
     mask(libc::SIG_BLOCK, &signals)?;
     thread::Builder::new()
@@ -19,7 +19,7 @@ pub(crate) fn stop_vm(exit: Sender<Result<Exit>>) -> io::Result<()> {
             // SAFETY: sigwait reads the set and writes the signal's number.
             unsafe { libc::sigwait(&raw const signals, &raw mut signal) };
             drop(mask(libc::SIG_UNBLOCK, &signals));
-            drop(exit.send(Ok(Exit::Stopped)));
+            drop(exit.send(Ok(StopReason::Stopped)));
             loop {
                 thread::park();
             }

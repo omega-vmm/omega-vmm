@@ -1,6 +1,6 @@
 use super::*;
 use pci::dma::{Mapping, Translations, Walker};
-use pci::recording_irq;
+use pci::recording_msi_sender;
 use pci_fabric::routing::{AcsViolation, Bridge, Node};
 use pci_spec::acs;
 use pcie_link::{Addr, Message, ROOT};
@@ -135,10 +135,17 @@ fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below
 }
 
 /// Connects to the device at `addr`, below a root port of its own.
-fn link_device(addr: Addr, ram: &GuestMemoryMmap, irq: Irq) -> LinkDevice {
+fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> LinkDevice {
     let routing = Arc::default();
-    let d =
-        LinkDevice::connect(addr, irq, ram, MSI, Arc::clone(&routing), Box::new(|_| ())).unwrap();
+    let d = LinkDevice::connect(
+        addr,
+        msi_sender,
+        ram,
+        MSI,
+        Arc::clone(&routing),
+        Box::new(|_| ()),
+    )
+    .unwrap();
     let below = d.routing().unwrap();
     *routing.write().unwrap() = Routing::new(vec![root_port(1..=1, Vec::new(), below)]);
     d
@@ -146,8 +153,8 @@ fn link_device(addr: Addr, ram: &GuestMemoryMmap, irq: Irq) -> LinkDevice {
 
 fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, pci::Msis) {
     let (addr, sent) = device();
-    let (irq, msis) = recording_irq();
-    (link_device(addr, ram, irq), sent, msis)
+    let (msi_sender, msis) = recording_msi_sender();
+    (link_device(addr, ram, msi_sender), sent, msis)
 }
 
 fn received(sent: &Receiver<Request>, n: usize) -> Vec<Request> {
@@ -282,10 +289,10 @@ fn a_pf_is_a_requester_once_the_guest_finds_it() {
 /// A link to `addr`, and what it signals.
 fn watched(addr: Addr) -> (LinkDevice, Receiver<Event>) {
     let (tx, events) = mpsc::channel();
-    let (irq, _) = recording_irq();
+    let (msi_sender, _) = recording_msi_sender();
     let send = Box::new(move |e| tx.send(e).unwrap());
     let routing = Arc::default();
-    let d = LinkDevice::connect(addr, irq, &ram(), MSI, routing, send).unwrap();
+    let d = LinkDevice::connect(addr, msi_sender, &ram(), MSI, routing, send).unwrap();
     (d, events)
 }
 
@@ -360,13 +367,13 @@ fn translations_come_from_the_functions_mappings() {
         perm: Permissions::Read,
     };
     requester.set([mapping]);
-    let (irq, _) = recording_irq();
-    let mut up = Upstream {
+    let (msi_sender, _) = recording_msi_sender();
+    let mut up = Router {
         link: Arc::default(),
         routing: Arc::default(),
         functions: Arc::new(RwLock::new(BTreeMap::from([(0, mem)]))),
         ram: ram.clone(),
-        irq,
+        msi_sender,
         msi: MSI,
         errors: Arc::default(),
         events: Box::new(|_| ()),
@@ -453,11 +460,11 @@ impl Peers {
         let routing = Arc::new(RwLock::new(Routing::default()));
         let (tx, events) = mpsc::channel();
         let connect = |addr| {
-            let (irq, _) = recording_irq();
+            let (msi_sender, _) = recording_msi_sender();
             let routing = Arc::clone(&routing);
             let tx = tx.clone();
             let send = Box::new(move |e| tx.send(e).unwrap());
-            LinkDevice::connect(addr, irq, ram, MSI, routing, send).unwrap()
+            LinkDevice::connect(addr, msi_sender, ram, MSI, routing, send).unwrap()
         };
         let (a, b) = (connect(a_addr), connect(b_addr));
         Self {
@@ -724,7 +731,7 @@ fn poisoned_read_data_is_not_used() {
             Message::Tlp(cpl.encode()).write(&mut link).unwrap();
         }
     });
-    let mut d = link_device(addr, &ram(), recording_irq().0);
+    let mut d = link_device(addr, &ram(), recording_msi_sender().0);
     let mut b = [0; 4];
     assert!(d.memory_request(0x9000_0000, Access::Read(&mut b)));
     assert_eq!(b, [0xff; 4]);

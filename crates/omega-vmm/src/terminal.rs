@@ -1,5 +1,5 @@
 use anyhow::Result;
-use machine::Exit;
+use machine::StopReason;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::mpsc::Sender;
@@ -28,7 +28,7 @@ unsafe impl Terminal for Tty {
 impl Stdin {
     pub(crate) fn start(
         input: Box<dyn Write + Send>,
-        exit: Sender<Result<Exit>>,
+        exit: Sender<Result<StopReason>>,
     ) -> io::Result<Self> {
         let tty = io::stdin().is_terminal();
         let terminal = if tty {
@@ -51,7 +51,7 @@ impl Drop for Stdin {
     }
 }
 
-fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<Exit>>) {
+fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<StopReason>>) {
     let mut buf = [0; 256];
     let mut keys = Keys::default();
     loop {
@@ -70,7 +70,7 @@ fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<
             return;
         }
         if stop {
-            drop(exit.send(Ok(Exit::Stopped)));
+            drop(exit.send(Ok(StopReason::Stopped)));
             return;
         }
     }

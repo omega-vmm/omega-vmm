@@ -8,7 +8,7 @@ use pci_spec::ats::Translation;
 /// Where the hierarchy above a link sends a memory request from below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// To the Root Complex, which completes it with `Host`'s accessors.
+    /// To the Root Complex, which completes it with `Upstream`'s accessors.
     RootComplex,
     /// To the peer it is for, which completes it.
     Forwarded,
@@ -18,7 +18,7 @@ pub enum Route {
 
 /// The hierarchy above a link: memory with an MSI window, a Translation
 /// Agent if it has one, and routes to the device's peers.
-pub trait Host {
+pub trait Upstream {
     /// Where `req`, a memory read or write, goes.
     fn route(&mut self, req: &DeviceRequest) -> Route {
         _ = req;
@@ -72,31 +72,34 @@ pub trait Host {
 }
 
 /// Serves a request from the device; returns the completions to send back.
-pub fn serve<H: Host + ?Sized>(host: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
+pub fn serve<H: Upstream + ?Sized>(upstream: &mut H, tlp: &[u32]) -> Vec<Vec<u32>> {
     match DeviceRequest::decode(tlp) {
-        Ok(req) => complete(host, &req),
-        Err(e) => refuse(host, &e),
+        Ok(req) => complete(upstream, &req),
+        Err(e) => refuse(upstream, &e),
     }
 }
 
 /// Returns the completion to send back for what is no `DeviceRequest`. A
 /// Malformed TLP gets none (2.3.1).
-pub(crate) fn refuse<H: Host + ?Sized>(host: &mut H, e: &DecodeError) -> Vec<Vec<u32>> {
+pub(crate) fn refuse<H: Upstream + ?Sized>(upstream: &mut H, e: &DecodeError) -> Vec<Vec<u32>> {
     warn!("dropped: {e}");
     match e {
         DecodeError::Malformed(_) => Vec::new(),
         DecodeError::Unexpected(tlp) => tlp::unsupported_request(ROOT, tlp).into_iter().collect(),
         DecodeError::Poisoned(tlp) => {
-            host.poisoned(tlp);
+            upstream.poisoned(tlp);
             Vec::new()
         }
     }
 }
 
-pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> Vec<Vec<u32>> {
+pub(crate) fn complete<H: Upstream + ?Sized>(
+    upstream: &mut H,
+    req: &DeviceRequest,
+) -> Vec<Vec<u32>> {
     debug!("<- {req}");
     if let DeviceRequest::Read { .. } | DeviceRequest::Write { .. } = req {
-        match host.route(req) {
+        match upstream.route(req) {
             Route::RootComplex => {}
             Route::Forwarded => return Vec::new(),
             Route::Rejected(status) => {
@@ -112,7 +115,7 @@ pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> V
             ref data,
             translated: true,
         } => {
-            host.write_translated(requester, addr, data);
+            upstream.write_translated(requester, addr, data);
         }
         DeviceRequest::Write {
             requester,
@@ -120,8 +123,8 @@ pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> V
             ref data,
             translated: false,
         } => match <[u8; 4]>::try_from(data.as_slice()) {
-            _ if !host.is_msi(addr) => host.write(requester, addr, data),
-            Ok(d) => host.msi(addr, u32::from_le_bytes(d)),
+            _ if !upstream.is_msi(addr) => upstream.write(requester, addr, data),
+            Ok(d) => upstream.msi(addr, u32::from_le_bytes(d)),
             Err(_) => warn!(
                 "MSI to {addr:#x} from {requester} with {} bytes",
                 data.len()
@@ -136,9 +139,9 @@ pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> V
         } => {
             let mut data = vec![0; len];
             let done = if translated {
-                host.read_translated(requester, addr, &mut data)
+                upstream.read_translated(requester, addr, &mut data)
             } else {
-                host.read(requester, addr, &mut data)
+                upstream.read(requester, addr, &mut data)
             };
             return if done {
                 tlp::read_completions(ROOT, requester, tag, addr, &data)
@@ -152,18 +155,18 @@ pub(crate) fn complete<H: Host + ?Sized>(host: &mut H, req: &DeviceRequest) -> V
             addr,
             write,
         } => {
-            let t = host.translate(requester, addr, write);
+            let t = upstream.translate(requester, addr, write);
             return vec![tlp::translation_completion(ROOT, requester, tag, t)];
         }
         DeviceRequest::InvalidateCompletion {
             requester, itags, ..
         } => {
-            host.invalidated(requester, itags);
+            upstream.invalidated(requester, itags);
         }
         DeviceRequest::Error {
             requester,
             severity,
-        } => host.error(requester, severity),
+        } => upstream.error(requester, severity),
     }
     Vec::new()
 }

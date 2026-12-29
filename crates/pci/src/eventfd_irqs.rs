@@ -7,7 +7,7 @@
 use crate::msi::Msi;
 use crate::msix::{Location, Msix};
 use crate::vectors::Vectors;
-use crate::{Access, Irq};
+use crate::{Access, MsiSender};
 use log::warn;
 use pci_spec as spec;
 use std::io;
@@ -83,15 +83,15 @@ pub struct EventfdIrqs {
 }
 
 impl EventfdIrqs {
-    /// For the capabilities `f` has, sending their messages to `irq`.
-    pub fn new<F: Function + ?Sized>(f: &mut F, irq: &Irq) -> Self {
+    /// For the capabilities `f` has, sending their messages to `msi_sender`.
+    pub fn new<F: Function + ?Sized>(f: &mut F, msi_sender: &MsiSender) -> Self {
         let msi = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSI)
-            .map(|at| Cap::new(at, Msi::new(at, irq.clone())));
+            .map(|at| Cap::new(at, Msi::new(at, msi_sender.clone())));
         let msix = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSIX).map(|at| {
             let vectors = spec::msix::table_size(f.config_u32(at)) as u16;
             let table = Location::from_register(f.config_u32(at + spec::msix::TABLE));
             let pba = Location::from_register(f.config_u32(at + spec::msix::PBA));
-            Cap::new(at, Msix::new(vectors, table, pba, irq.clone()))
+            Cap::new(at, Msix::new(vectors, table, pba, msi_sender.clone()))
         });
         Self { msi, msix }
     }
