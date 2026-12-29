@@ -1,18 +1,23 @@
 //! The flags of `omega-vmm` and `omega-remote` that describe devices and NUMA
 //! nodes.
 
-use crate::{Device, Disk, Net, Node, PcieLink, RootPort, Switch, Vfio, VfioUser, Vsock};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    ConfigError, Device, Disk, Net, Node, PcieLink, Result, RootPort, Switch, Vfio, VfioUser, Vsock,
+};
 use std::collections::BTreeMap;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, ParseIntError};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 /// `--numa cpus=0-3,memory=1G[,distances=10:20]`.
 pub fn numa_node(s: &str) -> Result<Node> {
     let mut o = options(s, &["cpus", "memory", "distances"])?;
     let distances = o.remove("distances").map_or(Ok(Vec::new()), |d| {
         d.split(':')
-            .map(|n| n.parse().with_context(|| format!("distance {n:?}")))
+            .map(|n| {
+                let distance = n.parse();
+                distance.map_err(|e| ConfigError::Number(format!("distance {n:?}"), e))
+            })
             .collect()
     })?;
     Ok(Node {
@@ -111,14 +116,20 @@ impl Devices {
                 None => roots.push(device),
                 Some(port) => {
                     if let Some(other) = below.insert(port.clone(), device) {
-                        bail!("{port} has two devices, one of them {other}");
+                        return Err(ConfigError::PortTwice {
+                            port,
+                            other: Box::new(other),
+                        });
                     }
                 }
             }
         }
         let roots = roots.into_iter().map(|d| fill(d, &mut below)).collect();
         if let Some((port, device)) = below.into_iter().next() {
-            bail!("{device}: no port {port}");
+            return Err(ConfigError::NoPort {
+                device: Box::new(device),
+                port,
+            });
         }
         Ok(roots)
     }
@@ -126,10 +137,9 @@ impl Devices {
     /// The one tree the flags describe, for a slot.
     pub fn subtree(self) -> Result<Device> {
         let mut roots = self.assemble()?;
-        ensure!(
-            roots.len() == 1,
-            "give one device without bus=, the one in the slot"
-        );
+        if roots.len() != 1 {
+            return Err(ConfigError::NotOneDevice);
+        }
         Ok(roots.remove(0))
     }
 }
@@ -147,47 +157,60 @@ pub(crate) fn options<'a>(s: &'a str, keys: &[&str]) -> Result<BTreeMap<&'a str,
     for part in s.split(',') {
         let (k, v) = part
             .split_once('=')
-            .with_context(|| format!("{part:?} is not KEY=VALUE"))?;
-        ensure!(
-            keys.contains(&k),
-            "unknown option {k:?}; expected {}",
-            keys.join(", ")
-        );
-        ensure!(out.insert(k, v).is_none(), "{k} is given twice");
+            .ok_or_else(|| ConfigError::NotKeyValue(part.into()))?;
+        if !keys.contains(&k) {
+            return Err(ConfigError::UnknownOption {
+                option: k.into(),
+                expected: keys.join(", "),
+            });
+        }
+        if out.insert(k, v).is_some() {
+            return Err(ConfigError::OptionTwice(k.into()));
+        }
     }
     Ok(out)
 }
 
-fn required(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<String> {
+/// The number that option `key` gives, if it is given.
+fn number<T>(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<Option<T>>
+where
+    T: FromStr<Err = ParseIntError>,
+{
+    let n = options.remove(key).map(str::parse).transpose();
+    n.map_err(|e| ConfigError::Number(format!("{key}="), e))
+}
+
+fn required(options: &mut BTreeMap<&str, &str>, key: &'static str) -> Result<String> {
     let value = options.remove(key).filter(|v| !v.is_empty());
-    value
-        .map(String::from)
-        .with_context(|| format!("{key}= is required"))
+    value.map(String::from).ok_or(ConfigError::NoOption(key))
 }
 
 fn root_port(s: &str) -> Result<Placed> {
     let mut o = options(s, &["id", "iommu", "numa"])?;
-    let numa = o.remove("numa").map_or(Ok(0), str::parse);
+    let numa = number(&mut o, "numa")?.unwrap_or(0);
     let device = Device::RootPort(RootPort {
         id: required(&mut o, "id")?,
         iommu: on_off(&mut o, "iommu")?,
-        numa: numa.context("numa=")?,
+        numa,
         device: None,
     });
     Ok(Placed::new(device, &mut o))
 }
 
-fn on_off(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<bool> {
+fn on_off(options: &mut BTreeMap<&str, &str>, key: &'static str) -> Result<bool> {
     match options.remove(key) {
         None | Some("off") => Ok(false),
         Some("on") => Ok(true),
-        Some(v) => bail!("{key}={v}: expected on or off"),
+        Some(v) => Err(ConfigError::NotOnOff {
+            option: key,
+            value: v.into(),
+        }),
     }
 }
 
 fn switch(s: &str) -> Result<Placed> {
     let mut o = options(s, &["id", "bus", "ports"])?;
-    let ports: usize = required(&mut o, "ports")?.parse().context("ports=")?;
+    let ports = number(&mut o, "ports")?.ok_or(ConfigError::NoOption("ports"))?;
     let device = Device::Switch(Switch {
         id: required(&mut o, "id")?,
         ports: vec![None; ports],
@@ -199,7 +222,7 @@ fn pcie_link(s: &str) -> Result<Placed> {
     let mut o = options(s, &["addr", "bus"])?;
     let addr = required(&mut o, "addr")?;
     let device = Device::PcieLink(PcieLink {
-        addr: addr.parse().map_err(anyhow::Error::msg)?,
+        addr: addr.parse().map_err(ConfigError::Addr)?,
     });
     Ok(Placed::new(device, &mut o))
 }
@@ -224,18 +247,13 @@ fn vfio(s: &str) -> Result<Placed> {
     Ok(Placed::new(device, &mut o))
 }
 
-fn queues(options: &mut BTreeMap<&str, &str>) -> Result<Option<NonZeroU8>> {
-    let queues = options.remove("queues").map(str::parse);
-    queues.transpose().context("queues=")
-}
-
 fn net(s: &str) -> Result<Placed> {
     let mut o = options(s, &["tap", "socket", "mac", "queues", "bus"])?;
     let mut wire = |key| o.remove(key).filter(|v| !v.is_empty());
     let tap = wire("tap").map(String::from);
     let socket = wire("socket").map(PathBuf::from);
     let mac = o.remove("mac").map(str::parse).transpose()?;
-    let queues = queues(&mut o)?.unwrap_or(NonZeroU8::MIN);
+    let queues = number(&mut o, "queues")?.unwrap_or(NonZeroU8::MIN);
     let device = Device::Net(Net::new(tap, socket, mac, queues)?);
     Ok(Placed::new(device, &mut o))
 }
@@ -249,7 +267,7 @@ fn disk(s: &str) -> Result<Placed> {
         path: required(&mut o, "path")?.into(),
         readonly: on_off(&mut o, "readonly")?,
         direct: on_off(&mut o, "direct")?,
-        queues: queues(&mut o)?,
+        queues: number(&mut o, "queues")?,
         serial: o.remove("serial").map(String::from),
     });
     Ok(Placed::new(device, &mut o))
@@ -258,7 +276,7 @@ fn disk(s: &str) -> Result<Placed> {
 fn vsock(s: &str) -> Result<Placed> {
     let mut o = options(s, &["cid", "socket", "bus"])?;
     let device = Device::Vsock(Vsock {
-        cid: required(&mut o, "cid")?.parse().context("cid=")?,
+        cid: number(&mut o, "cid")?.ok_or(ConfigError::NoOption("cid"))?,
         socket: required(&mut o, "socket")?.into(),
     });
     Ok(Placed::new(device, &mut o))
@@ -277,9 +295,13 @@ mod tests {
         devices: Devices,
     }
 
-    fn assemble(args: &str) -> Result<Vec<Device>> {
-        let flags = Flags::try_parse_from(args.split_whitespace())?;
-        flags.devices.assemble()
+    fn assemble(args: &str) -> std::result::Result<Vec<Device>, String> {
+        let flags = Flags::try_parse_from(args.split_whitespace());
+        flags
+            .map_err(|e| e.to_string())?
+            .devices
+            .assemble()
+            .map_err(|e| e.to_string())
     }
 
     fn vfio(socket: &str) -> Device {
@@ -319,7 +341,7 @@ mod tests {
 
     #[test]
     fn flags_must_fit_together() {
-        let err = |args| assemble(args).unwrap_err().to_string();
+        let err = |args| assemble(args).unwrap_err();
         assert_eq!(
             err("--root-port id=rp0 --vfio-user socket=a,bus=rp1"),
             "vfio-user a: no port rp1"

@@ -6,9 +6,8 @@
 use super::efi::{self, DESCRIPTOR, DESCRIPTOR_VERSION};
 use super::image::{self, Image};
 use super::layout::{FDT, FIRMWARE, KERNEL};
-use crate::Linux;
 use crate::initramfs::Initramfs;
-use anyhow::{Context, Result, ensure};
+use crate::{KernelError, Linux, MachineError, Result};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -16,6 +15,7 @@ use std::path::Path;
 use vm_fdt::FdtWriter;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
+const RANDOM: &str = "/dev/urandom";
 /// Linux's `COMMAND_LINE_SIZE`, which has room for a NUL.
 const CMDLINE_MAX: usize = 2048;
 /// Where the initramfs may start: from the largest page's boundary.
@@ -27,37 +27,35 @@ const SECURE_BOOT_OFF: u32 = 2;
 /// Loads the kernel at `path` into RAM that ends at `end`; returns what it
 /// takes of it.
 fn load_kernel(mem: &GuestMemoryMmap, path: &Path, end: u64) -> Result<Range<u64>> {
-    let name = || path.display().to_string();
-    let loading = || format!("loading {}", path.display());
+    let unread = |e| MachineError::File(path.into(), e);
+    let refused = |e| MachineError::Kernel(path.into(), e);
     let limit = end.saturating_sub(KERNEL);
     let place = |offset, size: u64| {
         let at = KERNEL + offset;
-        ensure!(
-            end.checked_sub(at).is_some_and(|room| size <= room),
-            "{} does not fit in the VM's memory",
-            name()
-        );
+        if end.checked_sub(at).is_none_or(|room| size > room) {
+            return Err(MachineError::KernelTooBig(path.into()));
+        }
         Ok(at..at + size)
     };
-    let mut file = File::open(path).with_context(name)?;
-    let metadata = file.metadata().with_context(name)?;
+    let mut file = File::open(path).map_err(unread)?;
+    let metadata = file.metadata().map_err(unread)?;
     // A pipe can be read only once.
     if metadata.is_file() && metadata.len() >= image::HEADER as u64 {
         let mut header = [0; image::HEADER];
-        file.read_exact(&mut header).with_context(name)?;
+        file.read_exact(&mut header).map_err(unread)?;
         if Image::is_plain(&header) {
             // To the guest's memory without a copy between.
             let len = metadata.len();
-            let (offset, size) = image::place(&header, len, limit).with_context(loading)?;
+            let (offset, size) = image::place(&header, len, limit).map_err(refused)?;
             let at = place(offset, size)?;
-            file.rewind()?;
+            file.rewind().map_err(unread)?;
             mem.read_exact_volatile_from(GuestAddress(at.start), &mut file, len as usize)
-                .with_context(loading)?;
+                .map_err(|e| refused(KernelError::Memory(e)))?;
             return Ok(at);
         }
     }
-    let file = std::fs::read(path).with_context(name)?;
-    let kernel = Image::parse(&file, limit).with_context(loading)?;
+    let file = std::fs::read(path).map_err(unread)?;
+    let kernel = Image::parse(&file, limit).map_err(refused)?;
     let at = place(kernel.offset, kernel.size)?;
     mem.write_slice(&kernel.data, GuestAddress(at.start))?;
     Ok(at)
@@ -82,10 +80,9 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
         let initramfs = Initramfs::open(linux.initramfs)?;
         let start = kernel_end.next_multiple_of(INITRAMFS_ALIGN);
         let range = start..start + initramfs.len;
-        ensure!(
-            range.end <= end,
-            "the initramfs does not fit in the VM's memory"
-        );
+        if range.end > end {
+            return Err(MachineError::InitramfsTooBig);
+        }
         initramfs.load(mem, start)?;
         Some(range)
     };
@@ -94,13 +91,12 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
     // CPUs need have no random number instructions, so the guest gets a
     // seed for its addresses, and one for its random numbers.
     let mut seed = [0; 72];
-    (File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)))
-        .context("/dev/urandom")?;
+    (File::open(RANDOM).and_then(|mut f| f.read_exact(&mut seed)))
+        .map_err(|e| MachineError::File(RANDOM.into(), e))?;
     let fdt = fdt(linux.cmdline, initramfs.as_ref(), &tables, &seed)?;
-    ensure!(
-        fdt.len() as u64 <= FDT.end - FDT.start,
-        "the device tree overflows"
-    );
+    if fdt.len() as u64 > FDT.end - FDT.start {
+        return Err(MachineError::FdtOverflows);
+    }
     mem.write_slice(&fdt, GuestAddress(FDT.start))?;
     Ok(at)
 }
@@ -111,12 +107,12 @@ fn fdt(
     efi: &efi::Tables,
     seed: &[u8; 72],
 ) -> Result<Vec<u8>> {
-    ensure!(
-        cmdline.len() < CMDLINE_MAX,
-        "a command line of {} bytes: Linux takes up to {}",
-        cmdline.len(),
-        CMDLINE_MAX - 1
-    );
+    if cmdline.len() >= CMDLINE_MAX {
+        return Err(MachineError::CmdlineTooLong {
+            len: cmdline.len(),
+            max: CMDLINE_MAX - 1,
+        });
+    }
     let mut fdt = FdtWriter::new()?;
     let root = fdt.begin_node("")?;
     fdt.property_u32("#address-cells", 2)?;
@@ -124,7 +120,7 @@ fn fdt(
     // Another node, and Linux would use the device tree in place of ACPI.
     let chosen = fdt.begin_node("chosen")?;
     fdt.property_string("bootargs", cmdline)
-        .context("the command line")?;
+        .map_err(MachineError::FdtCmdline)?;
     if let Some(r) = initramfs {
         fdt.property_u64("linux,initrd-start", r.start)?;
         fdt.property_u64("linux,initrd-end", r.end)?;

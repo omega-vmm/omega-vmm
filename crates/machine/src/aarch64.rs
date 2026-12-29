@@ -14,12 +14,10 @@ pub use acpi::{Conduit, Firmware};
 pub use msi_frame::{MSI_DOORBELL, msi_frame};
 pub use topology::{Topology, mpidr};
 
-use crate::{Arch, Linux, Map, OnMmio, PlatformDevice, Region, SerialDevice, StopReason};
+use crate::{Arch, Linux, Map, OnMmio, PlatformDevice, Region, Result, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
-use anyhow::Result;
 use clock::Clock;
 use std::ops::Range;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 
@@ -74,7 +72,7 @@ impl Arch for Aarch64 {
     }
 
     /// The guest powers off and resets by PSCI, which the hypervisor handles.
-    fn devices(_: Sender<Result<StopReason>>) -> Vec<PlatformDevice> {
+    fn devices(_: Stop) -> Vec<PlatformDevice> {
         vec![PlatformDevice {
             name: "clock",
             at: Some(Region::Mmio(layout::CLOCK, Some(Arc::new(Clock)))),

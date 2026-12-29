@@ -1,5 +1,4 @@
-use crate::{Addr, Mac};
-use anyhow::{Result, bail, ensure};
+use crate::{Addr, ConfigError, Mac, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroU8;
@@ -179,12 +178,11 @@ impl Net {
         let wire = match (tap, socket) {
             (Some(tap), None) => Wire::Tap(tap),
             (None, Some(socket)) => Wire::Socket(socket),
-            _ => bail!("a network device is on either a tap or a socket"),
+            _ => return Err(ConfigError::TapOrSocket),
         };
-        ensure!(
-            queues == NonZeroU8::MIN || matches!(wire, Wire::Tap(_)),
-            "a network device on a socket has one queue pair"
-        );
+        if matches!(wire, Wire::Socket(_)) && queues != NonZeroU8::MIN {
+            return Err(ConfigError::SocketQueues);
+        }
         Ok(Self { wire, mac, queues })
     }
 }
@@ -204,7 +202,7 @@ struct NetFields {
 }
 
 impl TryFrom<NetFields> for Net {
-    type Error = anyhow::Error;
+    type Error = ConfigError;
 
     fn try_from(f: NetFields) -> Result<Self> {
         Self::new(f.tap, f.socket, f.mac, f.queues)

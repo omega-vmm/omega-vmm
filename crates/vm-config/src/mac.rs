@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::{ConfigError, Result};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::str::FromStr;
@@ -20,18 +20,18 @@ impl Mac {
 }
 
 impl FromStr for Mac {
-    type Err = anyhow::Error;
+    type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self> {
         let bytes: Vec<u8> = s
             .split(':')
             .map(|b| u8::from_str_radix(b, 16))
-            .collect::<Result<_, _>>()
-            .with_context(|| format!("MAC address {s:?}"))?;
-        let bytes = bytes.try_into().ok();
-        Ok(Self(bytes.with_context(|| {
-            format!("MAC address {s:?} is not 6 bytes")
-        })?))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| ConfigError::Number(format!("MAC address {s:?}"), e))?;
+        let bytes = bytes.try_into();
+        bytes
+            .map(Self)
+            .map_err(|_| ConfigError::MacLength(s.into()))
     }
 }
 

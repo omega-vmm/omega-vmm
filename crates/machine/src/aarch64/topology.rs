@@ -2,7 +2,7 @@
 //! tells the guest. There are no dies: the PPTT can only say a die is a
 //! level between core and socket, which Linux takes for a cluster.
 
-use anyhow::Result;
+use crate::Result;
 use vm_config::Cpus;
 
 /// The sockets, cores and threads of an arm64 machine.

@@ -135,7 +135,7 @@ fn what_is_refused() {
         };
         let mem = ram(mib << 20);
         let e = load(&mem, linux(&kernel, &initramfs, cmdline), RSDP).unwrap_err();
-        format!("{e:#}").replace(&dir.0.display().to_string(), "DIR")
+        e.to_string().replace(&dir.0.display().to_string(), "DIR")
     };
     let with = |at: usize, field: &[u8]| {
         let mut image = bzimage();
@@ -253,7 +253,7 @@ fn what_vmlinux_is_refused() {
     let error = |image: &[u8]| {
         let kernel = dir.file("vmlinux", image);
         let e = load(&ram(32 << 20), linux(&kernel, &[], ""), RSDP).unwrap_err();
-        format!("{e:#}")
+        e.to_string()
     };
     let with = |at: usize, field: &[u8]| {
         let mut image = vmlinux();

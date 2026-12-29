@@ -4,10 +4,9 @@
 use crate::acpi;
 use crate::serial::SerialDevice;
 use crate::vtd::Vtd;
-use crate::{Arch, StopReason};
+use crate::{Arch, Stop};
 use std::fmt;
 use std::ops::Range;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use vm_device::{DeviceMmio, DevicePio};
 use vtd::RemappingUnit;
@@ -54,7 +53,7 @@ pub struct Parts<P> {
     pub pci: Arc<P>,
     pub vtd: Option<Arc<RemappingUnit>>,
     /// Told when the guest powers off or resets, where a device does that.
-    pub exit: Sender<anyhow::Result<StopReason>>,
+    pub stop: Stop,
 }
 
 /// The devices of every machine, and those of `A`'s own, in the order that
@@ -69,7 +68,7 @@ where
         serial,
         pci,
         vtd,
-        exit,
+        stop,
     } = parts;
     let mut devices = vec![
         PlatformDevice {
@@ -104,7 +103,7 @@ where
         irq: None,
         aml: None,
     }));
-    devices.extend(A::devices(exit));
+    devices.extend(A::devices(stop));
     devices
 }
 

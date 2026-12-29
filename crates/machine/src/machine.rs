@@ -1,6 +1,5 @@
 use crate::numa::Node;
-use crate::{Arch, Linux, Parts, PlatformDevice, acpi, device};
-use anyhow::Result;
+use crate::{Arch, Linux, Parts, PlatformDevice, Result, acpi, device};
 use std::fmt::Debug;
 use std::ops::Range;
 use vm_device::{DeviceMmio, DevicePio};
@@ -48,15 +47,6 @@ impl<A: Arch> Machine<A> {
         let rsdp = acpi::write(mem, self, boot)?;
         A::load(mem, linux, rsdp)
     }
-}
-
-/// Why the guest has the machine stop, or who else does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
-    Shutdown,
-    Reset,
-    /// By the user: a signal, or Ctrl-A x.
-    Stopped,
 }
 
 /// The 64-bit MMIO window: the upper half of what `bits` of physical address

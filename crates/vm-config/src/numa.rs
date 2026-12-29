@@ -1,5 +1,4 @@
-use crate::Size;
-use anyhow::{Context, Result, ensure};
+use crate::{ConfigError, Result, Size};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -29,23 +28,30 @@ impl CpuList {
 }
 
 impl FromStr for CpuList {
-    type Err = anyhow::Error;
+    type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self> {
         let mut cpus = Vec::new();
         for part in s.split(':').filter(|p| !p.is_empty()) {
-            let n = |n: &str| n.parse::<u8>().with_context(|| format!("CPU {n:?}"));
+            let n = |n: &str| {
+                let cpu = n.parse::<u8>();
+                cpu.map_err(|e| ConfigError::Number(format!("CPU {n:?}"), e))
+            };
             let (first, last) = match part.split_once('-') {
                 Some((a, b)) => (n(a)?, n(b)?),
                 None => (n(part)?, n(part)?),
             };
-            ensure!(first <= last, "CPUs {part}: the range is backwards");
+            if first > last {
+                return Err(ConfigError::CpusBackwards(part.into()));
+            }
             cpus.extend(first..=last);
         }
         let mut sorted = cpus.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        ensure!(sorted.len() == cpus.len(), "CPUs {s}: one is given twice");
+        if sorted.len() != cpus.len() {
+            return Err(ConfigError::CpusTwice(s.into()));
+        }
         Ok(Self(sorted))
     }
 }

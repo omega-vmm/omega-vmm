@@ -125,7 +125,7 @@ struct Args {
 impl Args {
     fn vm(self) -> Result<vm_config::Vm> {
         if let Some(path) = &self.config {
-            return vm_config::Vm::load(path);
+            return Ok(vm_config::Vm::load(path)?);
         }
         let memory = if self.numa.is_empty() {
             self.memory

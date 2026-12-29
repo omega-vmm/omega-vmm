@@ -4,13 +4,12 @@ use crate::device_factory::DeviceFactory;
 use crate::fabric::Fabric;
 use machine::aarch64::msi_frame;
 use machine::{
-    Aarch64, Arch, Bus, Labels, Line, Machine, Parts, PlatformDevice, Region, SerialDevice, Target,
-    Topology as _, X86_64,
+    Aarch64, Arch, Bus, Labels, Line, Machine, Parts, PlatformDevice, Region, SerialDevice, Stop,
+    Target, Topology as _, X86_64,
 };
 use pci::recording_msi_sender;
 use seccomp::Seccomp;
 use std::ops::RangeInclusive;
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use vm_config::RootPort;
 use vm_memory::{GuestAddress, GuestMemoryMmap};
@@ -35,7 +34,7 @@ fn devices<A: Arch>(iommu: vm_config::Iommu) -> Vec<PlatformDevice> {
         serial: Some(Arc::new(Mutex::new(serial()))),
         vtd: fabric.remapping_unit(),
         pci: fabric,
-        exit: mpsc::channel().0,
+        stop: Stop::new(|_| ()),
     };
     let topology = A::Topology::new("1".parse().unwrap()).unwrap();
     let mmio64 = machine::mmio64(46);

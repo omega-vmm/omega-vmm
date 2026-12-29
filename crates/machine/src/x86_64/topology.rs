@@ -7,7 +7,7 @@
 //! and from 0x80000008 and 0x8000001e on AMD. A core's threads share its
 //! L1 and L2, a die's cores its L3 (leaves 4 and 0x8000001d).
 
-use anyhow::{Result, ensure};
+use crate::{MachineError, Result};
 use vm_config::Cpus;
 
 /// Leaf 0x1f and 0xb level types.
@@ -52,10 +52,9 @@ impl crate::Topology for Topology {
             core_bits: bits(cpus.cores.get()),
             die_bits: bits(cpus.dies.get()),
         };
-        ensure!(
-            t.wide_apic_id(cpus.count() - 1) < 0xff,
-            "{cpus}: APIC IDs, with each level rounded up to a power of 2, go past 254"
-        );
+        if t.wide_apic_id(cpus.count() - 1) >= 0xff {
+            return Err(MachineError::ApicIds(cpus));
+        }
         Ok(t)
     }
 

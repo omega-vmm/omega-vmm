@@ -3,7 +3,7 @@
 //! What is refused, and why, is in the words of `linux-loader`, whose own
 //! parser is for x86-64 hosts alone.
 
-use anyhow::{Error, Result, anyhow, ensure};
+use crate::KernelError;
 use std::ops::Range;
 
 /// The setup header, by its place in a bzImage and the zero page alike.
@@ -31,7 +31,7 @@ pub(super) struct BzImage<'a> {
 
 impl<'a> BzImage<'a> {
     /// The kernel in `file`, which must go at `lowest` or above.
-    pub(super) fn parse(file: &'a [u8], lowest: u64) -> Result<Self> {
+    pub(super) fn parse(file: &'a [u8], lowest: u64) -> Result<Self, KernelError> {
         // What a file that ends within the header lacks of it is zero.
         let mut header = [0; HEADER.end - HEADER.start];
         for (to, from) in header.iter_mut().zip(file.iter().skip(HEADER.start)) {
@@ -43,12 +43,12 @@ impl<'a> BzImage<'a> {
             start: 0,
             end: 0,
         };
-        ensure!(
-            image.field(MAGIC) == *b"HdrS"
-                && image.field::<1>(VERSION)[0] >= 2
-                && image.field::<1>(LOADFLAGS)[0] & LOADED_HIGH != 0,
-            refused("Invalid bzImage")
-        );
+        if image.field(MAGIC) != *b"HdrS"
+            || image.field::<1>(VERSION)[0] < 2
+            || image.field::<1>(LOADFLAGS)[0] & LOADED_HIGH == 0
+        {
+            return Err(KernelError::BzImage("Invalid bzImage"));
+        }
         let sectors = match image.field(SETUP_SECTS) {
             [0] => 4,
             [n] => usize::from(n),
@@ -56,15 +56,19 @@ impl<'a> BzImage<'a> {
         // At most 256 sectors.
         image.kernel = file
             .get((sectors + 1) * SECTOR..)
-            .ok_or_else(|| refused("Underflow occurred during an arithmetic operation"))?;
+            .ok_or(KernelError::BzImage(
+                "Underflow occurred during an arithmetic operation",
+            ))?;
         image.start = u32_at(&image.header, CODE32_START).into();
-        ensure!(
-            image.start >= lowest,
-            "Kernel Loader: invalid kernel start address"
-        );
-        image.end = (image.start)
-            .checked_add(image.kernel.len() as u64)
-            .ok_or_else(|| refused("Overflow occurred during an arithmetic operation"))?;
+        if image.start < lowest {
+            return Err(KernelError::BzImageStart);
+        }
+        image.end =
+            (image.start)
+                .checked_add(image.kernel.len() as u64)
+                .ok_or(KernelError::BzImage(
+                    "Overflow occurred during an arithmetic operation",
+                ))?;
         Ok(image)
     }
 
@@ -81,11 +85,4 @@ pub(super) fn u32_at(header: &[u8; HEADER.end - HEADER.start], at: usize) -> u32
 fn field<const N: usize>(header: &[u8; HEADER.end - HEADER.start], at: usize) -> [u8; N] {
     let at = at - HEADER.start;
     header[at..at + N].try_into().unwrap()
-}
-
-pub(super) fn refused(why: &str) -> Error {
-    anyhow!(
-        "Kernel Loader: failed to load bzImage kernel image: Kernel Loader: {why}: \
-         Kernel Loader: {why}"
-    )
 }
