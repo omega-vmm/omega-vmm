@@ -1,8 +1,9 @@
 # omega-vmm
 
-A virtual machine monitor for Linux guests on KVM, in Rust, built on
+A virtual machine monitor for Linux guests, in Rust, built on
 [rust-vmm](https://github.com/rust-vmm) crates, that gives its guests a PCI
-Express fabric. x86-64.
+Express fabric. On KVM, x86-64 and arm64, and on macOS's
+Hypervisor.framework, Apple Silicon.
 
 ```sh
 omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
@@ -11,15 +12,16 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
 
 ## Features
 
-- **Boot**: a bzImage and initramfs, booted directly; hardware-reduced
-  ACPI.
+- **Boot**: a kernel, a bzImage or arm64's Image, and an initramfs, booted
+  directly; hardware-reduced ACPI.
 - **CPUs and memory**: sockets, dies, cores and threads; NUMA nodes with
   their distances.
 - **Nested virtualization**: a guest runs KVM guests of its own, and
-  passes them its devices, where the host's KVM allows it; `--nested on`
-  insists, and `--nested off` keeps the guest from it.
+  passes them its devices, where the host allows it; `--nested on`
+  insists, and `--nested off` keeps the guest from it. An arm64 guest gets
+  it only by `--nested on`.
 - **Devices**: a 16550 serial port; virtio-net on a tap, multi-queue,
-  with checksum and segmentation offloads; virtio-blk on io_uring,
+  with checksum and segmentation offloads, or on a socket; virtio-blk,
   multi-queue; virtio-vsock on Unix sockets; virtio-console;
   virtio-iommu or Intel VT-d.
 - **Passthrough**: host PCI functions bound to vfio-pci, through VFIO and
@@ -33,6 +35,29 @@ omega-vmm --kernel bzImage --initramfs root.cpio --cpus 4 --memory 2G \
   virtqueues, PCI Express errors, DMA an IOMMU refused, and reboots.
   A VM is JSON that `--config` takes and `omega-remote info` prints.
 - **Isolation**: a seccomp filter for each thread, by its work.
+
+## Hosts
+
+The guest is of the host's architecture. What a host lacks is refused, not
+ignored:
+
+| | Linux, x86-64 | Linux, arm64 | macOS 15, Apple Silicon |
+| --- | --- | --- | --- |
+| Hypervisor | KVM | KVM, with a GICv3 | Hypervisor.framework |
+| PCI Express, hot-plug, PCIe link | yes | yes | yes |
+| virtio-blk | io_uring | io_uring | a pool of threads; regular files only, no `/dev/disk*` |
+| virtio-net | tap, socket | tap, socket | socket: one queue, no offloads |
+| virtio-vsock, virtio-console | yes | yes | yes |
+| `--iommu` | virtio, intel | virtio | virtio |
+| Dies in `--cpus` | yes | no: Linux takes none from its PPTT | no |
+| VFIO, vfio-user | yes | yes | no |
+| Nested virtualization | SVM, VMX | EL2, where KVM has it | EL2, from M3 on |
+| seccomp filters | yes | yes | no: macOS has none |
+| KVM's statistics in the metrics | yes | yes | no |
+| Guests booted by CI | yes | no: by a Mac's nested guest | no: by hand |
+
+Not supported: Intel Macs, a guest of another architecture than the
+host's, and arm64 hosts with a GICv2.
 
 ## PCI Express
 
@@ -65,6 +90,17 @@ sudo apt install $(cat apt-requirements.txt)    # and rustup
 make vmm guest
 ```
 
+On a Mac, with Xcode's command line tools and rustup:
+
+```sh
+brew install zstd
+make vmm guest
+```
+
+`make vmm` signs `omega-vmm` with the entitlement
+`com.apple.security.hypervisor`, without which macOS refuses it a VM; a
+binary of `cargo build` has to be signed the same way.
+
 ## Run
 
 A kernel and an initramfs, the guest's whole root file system in memory:
@@ -78,6 +114,24 @@ fetches it and runs [`examples/ubuntu.sh`](examples/ubuntu.sh).
 [`examples/`](examples) also has SR-IOV, hot-plug and a VM from JSON, with
 [ohm](https://github.com/omega-vmm/ohm)'s accel0 on `PATH`. Ctrl-A x quits.
 
+### Networking on a Mac
+
+macOS has no taps. `--net socket=PATH` connects to a Unix datagram socket, a
+frame a datagram, on which [gvproxy](https://github.com/containers/gvisor-tap-vsock)
+gives the guest a network of its own, with DHCP and a way out:
+
+```sh
+gvproxy -listen unix:///tmp/network.sock -listen-vfkit unixgram:///tmp/net.sock &
+examples/ubuntu.sh --net socket=/tmp/net.sock
+```
+
+or [vmnet-helper](https://github.com/nirs/vmnet-helper) one shared with the
+host and other guests, by macOS's vmnet, for which macOS 15 wants `sudo`:
+
+```sh
+sudo /opt/vmnet-helper/bin/vmnet-helper --socket /tmp/net.sock &
+```
+
 ## Tests
 
 ```sh
@@ -85,7 +139,7 @@ make test                  # the hierarchy, IOMMUs, devices, conformance; no VM
 make fuzz                  # what a guest or a linked device controls, with cargo-fuzz
 make prove                 # proofs of the bit-level PCI Express code, with Kani
 make e2e                   # CPU topology and NUMA, the VMM's virtio devices
-make nested-e2e            # guests of a guest, with a device passed through
+make nested-e2e            # guests of a guest, with a device passed through; arm64's KVM on a Mac
 make bench BASE=omega-vmm  # how fast the virtio devices are, beside another build's
 make ubuntu-e2e            # Ubuntu's cloud image, checked by cloud-init
 sudo tools/vfio-bind.sh 0000:01:00.0
