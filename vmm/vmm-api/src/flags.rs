@@ -56,24 +56,30 @@ pub struct Devices {
     /// tcp:HOST:PORT; a link goes in a port.
     #[arg(long = "pcie-link", value_name = "addr=ADDR[,bus=PORT]", value_parser = pcie_link)]
     pcie_link: Vec<Placed>,
-    /// A device served over vfio-user, with one socket per SR-IOV VF.
+    /// A device served over vfio-user, with one socket per SR-IOV VF. Linux
+    /// only.
     #[arg(
         long = "vfio-user",
         value_name = "socket=PATH[,bus=PORT][,vfs=PATH:...]",
         value_parser = vfio_user
     )]
     vfio_user: Vec<Placed>,
-    /// A function on this host, bound to vfio-pci, without its VFs.
+    /// A function on this host, bound to vfio-pci, without its VFs. Linux
+    /// only.
     #[arg(long = "vfio", value_name = "device=BDF[,bus=PORT]", value_parser = vfio)]
     vfio: Vec<Placed>,
-    /// virtio-net on a tap; more than one queue pair needs a multi-queue tap.
+    /// virtio-net on a Linux tap, where more than one queue pair needs a
+    /// multi-queue tap; or on the Unix datagram socket at PATH, a frame a
+    /// datagram, such as gvproxy's --listen-vfkit. That program must have
+    /// made the socket already, in a directory where omega-vmm can make one
+    /// of its own.
     #[arg(
         long = "net",
-        value_name = "tap=NAME[,mac=MAC][,queues=N][,bus=PORT]",
+        value_name = "tap=NAME[,queues=N]|socket=PATH[,mac=MAC][,bus=PORT]",
         value_parser = net
     )]
     net: Vec<Placed>,
-    /// virtio-blk on a file or block device.
+    /// virtio-blk on a file or, on Linux, a block device.
     #[arg(
         long = "disk",
         value_name = "path=PATH[,readonly=on][,direct=on][,queues=N][,serial=TEXT][,bus=PORT]",
@@ -224,12 +230,13 @@ fn queues(options: &mut BTreeMap<&str, &str>) -> Result<Option<NonZeroU8>> {
 }
 
 fn net(s: &str) -> Result<Placed> {
-    let mut o = options(s, &["tap", "mac", "queues", "bus"])?;
-    let device = Device::Net(Net {
-        tap: required(&mut o, "tap")?,
-        mac: o.remove("mac").map(str::parse).transpose()?,
-        queues: queues(&mut o)?.unwrap_or(NonZeroU8::MIN),
-    });
+    let mut o = options(s, &["tap", "socket", "mac", "queues", "bus"])?;
+    let mut wire = |key| o.remove(key).filter(|v| !v.is_empty());
+    let tap = wire("tap").map(String::from);
+    let socket = wire("socket").map(PathBuf::from);
+    let mac = o.remove("mac").map(str::parse).transpose()?;
+    let queues = queues(&mut o)?.unwrap_or(NonZeroU8::MIN);
+    let device = Device::Net(Net::new(tap, socket, mac, queues)?);
     Ok(Placed::new(device, &mut o))
 }
 
@@ -260,7 +267,7 @@ fn vsock(s: &str) -> Result<Placed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CpuList, Mac, Size};
+    use crate::config::{CpuList, Mac, Size, Wire};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -391,7 +398,7 @@ mod tests {
         )
         .unwrap();
         let net = Device::Net(Net {
-            tap: "t0".into(),
+            wire: Wire::Tap("t0".into()),
             mac: Some(Mac([0x52, 0x54, 0, 0, 0, 1])),
             queues: NonZeroU8::new(2).unwrap(),
         });
@@ -420,6 +427,27 @@ mod tests {
         let json = serde_json::to_string(&pci).unwrap();
         assert!(json.contains(r#""mac":"52:54:00:00:00:01""#), "{json}");
         assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+    }
+
+    #[test]
+    fn net_on_a_socket() {
+        let pci = assemble("--net socket=/run/n.sock,mac=52:54:00:00:00:01").unwrap();
+        let net = Device::Net(Net {
+            wire: Wire::Socket("/run/n.sock".into()),
+            mac: Some(Mac([0x52, 0x54, 0, 0, 0, 1])),
+            queues: NonZeroU8::MIN,
+        });
+        assert_eq!(pci, [net]);
+        let json = serde_json::to_string(&pci).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+        for bad in [
+            "tap=t,socket=s",
+            "mac=52:54:00:00:00:01",
+            "socket=",
+            "socket=s,queues=2",
+        ] {
+            assert!(assemble(&format!("--net {bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

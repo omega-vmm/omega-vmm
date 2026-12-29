@@ -1,7 +1,7 @@
 //! The VM as JSON, which `omega-vmm --config` reads and `GET /v1/vm` gives.
 
 use crate::flags::options;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 pub use pci_spec::aer::Error as PortError;
 pub use pcie_link::Addr;
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub struct Vm {
     #[serde(default = "default_cpus")]
     pub cpus: Cpus,
     /// Whether the guest can run KVM guests of its own; if not given, where
-    /// the host's KVM allows it.
+    /// the host allows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<bool>,
     /// The NUMA nodes, node n at index n; none is one node with every CPU
@@ -97,7 +97,7 @@ pub enum Iommu {
     /// A virtio-iommu on bus 0.
     #[default]
     Virtio,
-    /// An Intel VT-d DMA remapping hardware unit.
+    /// An Intel VT-d DMA remapping hardware unit, for x86-64 guests.
     Intel,
 }
 
@@ -211,7 +211,7 @@ pub struct VfioUser {
     pub vfs: Vec<PathBuf>,
 }
 
-/// A function on this host, bound to vfio-pci.
+/// A function on this Linux host, bound to vfio-pci.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vfio {
@@ -219,19 +219,84 @@ pub struct Vfio {
     pub device: String,
 }
 
-/// virtio-net on a tap, one tap queue per queue pair.
+/// virtio-net, in JSON with `tap` or `socket`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "NetFields", into = "NetFields")]
 pub struct Net {
-    pub tap: String,
+    pub wire: Wire,
     /// Random if not given.
-    #[serde(default)]
     pub mac: Option<Mac>,
-    #[serde(default = "one")]
+    /// Queue pairs, 1 on a socket.
     pub queues: NonZeroU8,
 }
 
-/// virtio-blk on a file or block device.
+/// What a virtio-net device's frames go through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// The Linux tap of this name, with a queue per queue pair.
+    Tap(String),
+    /// The Unix datagram socket at this path, a frame a datagram.
+    Socket(PathBuf),
+}
+
+impl Net {
+    pub(crate) fn new(
+        tap: Option<String>,
+        socket: Option<PathBuf>,
+        mac: Option<Mac>,
+        queues: NonZeroU8,
+    ) -> Result<Self> {
+        let wire = match (tap, socket) {
+            (Some(tap), None) => Wire::Tap(tap),
+            (None, Some(socket)) => Wire::Socket(socket),
+            _ => bail!("a network device is on either a tap or a socket"),
+        };
+        ensure!(
+            queues == NonZeroU8::MIN || matches!(wire, Wire::Tap(_)),
+            "a network device on a socket has one queue pair"
+        );
+        Ok(Self { wire, mac, queues })
+    }
+}
+
+/// `Net` as it is in JSON.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    socket: Option<PathBuf>,
+    #[serde(default)]
+    mac: Option<Mac>,
+    #[serde(default = "one")]
+    queues: NonZeroU8,
+}
+
+impl TryFrom<NetFields> for Net {
+    type Error = anyhow::Error;
+
+    fn try_from(f: NetFields) -> Result<Self> {
+        Self::new(f.tap, f.socket, f.mac, f.queues)
+    }
+}
+
+impl From<Net> for NetFields {
+    fn from(net: Net) -> Self {
+        let (tap, socket) = match net.wire {
+            Wire::Tap(tap) => (Some(tap), None),
+            Wire::Socket(socket) => (None, Some(socket)),
+        };
+        Self {
+            tap,
+            socket,
+            mac: net.mac,
+            queues: net.queues,
+        }
+    }
+}
+
+/// virtio-blk on a file or, on Linux, a block device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Disk {
@@ -436,7 +501,10 @@ impl fmt::Display for Device {
                 }
             }
             Self::Vfio(v) => write!(f, "VFIO {}", v.device),
-            Self::Net(n) => write!(f, "net on tap {}", n.tap),
+            Self::Net(n) => match &n.wire {
+                Wire::Tap(tap) => write!(f, "net on tap {tap}"),
+                Wire::Socket(socket) => write!(f, "net on socket {}", socket.display()),
+            },
             Self::Disk(d) => write!(f, "disk {}", d.path.display()),
             Self::Vsock(v) => write!(f, "vsock {}", v.socket.display()),
         }
@@ -650,6 +718,36 @@ mod tests {
         assert!(list("3-1").is_err());
         assert!(list("0-2:2").is_err());
         assert_eq!(CpuList(vec![0, 1, 2, 4, 6, 7]).to_string(), "0-2:4:6-7");
+    }
+
+    /// What is on a tap prints as it did before there were sockets.
+    #[test]
+    fn net_json() {
+        let round_trip = |json: &str| {
+            let device: Device = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&device).unwrap(), json);
+            device.to_string()
+        };
+        let tap = r#"{"type":"net","tap":"t0","mac":"52:54:00:00:00:01","queues":2}"#;
+        assert_eq!(round_trip(tap), "net on tap t0");
+        let bare = r#"{"type":"net","tap":"t0"}"#;
+        let bare: Device = serde_json::from_str(bare).unwrap();
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            r#"{"type":"net","tap":"t0","mac":null,"queues":1}"#
+        );
+        let socket = r#"{"type":"net","socket":"/run/n.sock","mac":null,"queues":1}"#;
+        assert_eq!(round_trip(socket), "net on socket /run/n.sock");
+
+        let error = |json: &str| {
+            let e = serde_json::from_str::<Device>(json).unwrap_err();
+            e.to_string()
+        };
+        let either = "either a tap or a socket";
+        assert!(error(r#"{"type":"net"}"#).contains(either));
+        assert!(error(r#"{"type":"net","tap":"t","socket":"s"}"#).contains(either));
+        assert!(error(r#"{"type":"net","socket":"s","queues":2}"#).contains("one queue pair"));
+        assert!(error(r#"{"type":"net","tap":"t","sock":"s"}"#).contains("unknown field"));
     }
 
     #[test]

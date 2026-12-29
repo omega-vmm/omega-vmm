@@ -19,7 +19,7 @@ use std::thread;
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_api::config::{self, Device, Mac, PortError, State, Status};
+use vmm_api::config::{self, Device, Mac, PortError, State, Status, Wire};
 use vmm_pci::config_space::PortType;
 use vmm_pci::dma::mappings_max;
 use vmm_pci::port::{self, Port};
@@ -467,7 +467,10 @@ impl DeviceManager {
             Device::Vfio(v) => vfio::on_host(dev, v, &self.irq, &self.mem)?,
             Device::Net(n) => {
                 let mac = n.mac.unwrap_or_else(Mac::random);
-                let net = Net::new(&n.tap, mac.0, usize::from(n.queues.get()))?;
+                let net = match &n.wire {
+                    Wire::Tap(tap) => Net::new(tap, mac.0, usize::from(n.queues.get()))?,
+                    Wire::Socket(path) => Net::socket(path, mac.0)?,
+                };
                 self.virtio(Box::new(net), on_bus0)?
             }
             Device::Disk(d) => {
