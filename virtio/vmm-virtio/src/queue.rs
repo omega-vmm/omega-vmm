@@ -3,6 +3,7 @@ use event::eventfd::EventFd;
 use libc::c_int;
 use log::warn;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
@@ -532,6 +533,48 @@ impl IoVecs {
 
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Has `out` be these but for their first `skip` bytes.
+    pub(crate) fn after(&self, mut skip: usize, out: &mut Self) {
+        out.clear();
+        for v in &self.0 {
+            let n = skip.min(v.iov_len);
+            skip -= n;
+            if n < v.iov_len {
+                out.0.push(libc::iovec {
+                    iov_base: v.iov_base.wrapping_byte_add(n),
+                    iov_len: v.iov_len - n,
+                });
+            }
+        }
+    }
+
+    /// Zeroes the first `len` bytes.
+    pub(crate) fn zero(&self, mut len: usize) {
+        for v in &self.0 {
+            let n = len.min(v.iov_len);
+            // SAFETY: the iovecs are guest memory, mapped while the VM lives.
+            unsafe { v.iov_base.cast::<u8>().write_bytes(0, n) };
+            len -= n;
+        }
+    }
+
+    /// Receives a datagram: how much of it, and whether that is all.
+    pub(crate) fn recvmsg(&mut self, fd: BorrowedFd<'_>) -> io::Result<(usize, bool)> {
+        // Its type differs among C libraries.
+        fn count<T: TryFrom<usize>>(n: usize) -> io::Result<T> {
+            T::try_from(n).map_err(|_| io::ErrorKind::InvalidInput.into())
+        }
+        let mut msg = MaybeUninit::<libc::msghdr>::zeroed();
+        // SAFETY: all zeroes is a msghdr, one with no buffers.
+        let msg = unsafe { msg.assume_init_mut() };
+        msg.msg_iov = self.0.as_mut_ptr();
+        msg.msg_iovlen = count(self.0.len())?;
+        // SAFETY: the iovecs are guest memory, mapped while the VM lives.
+        let received = unsafe { libc::recvmsg(fd.as_raw_fd(), msg, 0) };
+        let len = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
+        Ok((len, msg.msg_flags & libc::MSG_TRUNC == 0))
     }
 
     pub(crate) fn readv(&self, fd: BorrowedFd<'_>) -> io::Result<usize> {

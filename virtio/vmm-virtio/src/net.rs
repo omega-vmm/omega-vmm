@@ -3,7 +3,11 @@
 //! the tap does the checksum and segmentation offloads the guest takes.
 //! Only the queues of the pairs the driver uses stay attached, so the tap
 //! spreads received frames over those alone.
+//!
+//! Or on a Unix datagram socket, with one queue pair and no offloads: the
+//! wire carries whole frames alone, without the virtio header.
 
+mod socket;
 #[cfg_attr(target_os = "macos", path = "net/no_tap.rs")]
 mod tap;
 
@@ -14,11 +18,14 @@ use super::{
 use event::epoll::EventSet;
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
+use socket::Socket;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MAC, VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_CTRL_RX,
@@ -46,6 +53,10 @@ const FRAME_MAX: usize = 1518;
 /// Frames received at a time before the worker looks at other queues.
 const BUDGET: usize = 64;
 
+/// How long a full socket keeps a frame waiting before it is dropped, as
+/// are those after it until the socket takes one.
+const PATIENCE: Duration = Duration::from_millis(100);
+
 const RX: u64 = 0;
 const TX: u64 = 1;
 const TAP: u64 = 2;
@@ -66,20 +77,75 @@ pub(super) const FEATURES: u64 = bit(VIRTIO_NET_F_CSUM)
     | bit(VIRTIO_NET_F_MRG_RXBUF)
     | bit(VIRTIO_NET_F_MAC)
     | bit(VIRTIO_NET_F_STATUS);
+/// The socket's other end takes whole frames, checksums and all.
+pub(super) const SOCKET_FEATURES: u64 =
+    bit(VIRTIO_NET_F_MRG_RXBUF) | bit(VIRTIO_NET_F_MAC) | bit(VIRTIO_NET_F_STATUS);
 pub(super) const MQ_FEATURES: u64 = bit(VIRTIO_NET_F_CTRL_VQ) | bit(VIRTIO_NET_F_MQ);
 
 #[derive(Debug)]
 pub struct Net {
-    /// The tap's.
+    /// The tap's, or the socket's path.
     name: String,
     mac: [u8; 6],
-    /// A tap queue per queue pair.
-    taps: Vec<Arc<File>>,
+    /// One per queue pair.
+    links: Vec<Arc<Link>>,
     /// False for a socket standing in for a tap, which has no offloads.
     tap: bool,
     queue_max_sizes: Vec<u16>,
     /// Each queue pair's, kept as the device resets.
     counts: Vec<Arc<FrameCounts>>,
+}
+
+/// What carries a queue pair's frames.
+#[derive(Debug)]
+enum Link {
+    /// A tap queue, or a socket like one: a virtio header is before each
+    /// frame.
+    Tap(File),
+    Socket(Socket),
+}
+
+impl Link {
+    /// How much of what is in guest memory it does not carry.
+    const fn skipped(&self) -> usize {
+        match self {
+            Self::Tap(_) => 0,
+            Self::Socket(_) => VNET_HDR_LEN,
+        }
+    }
+
+    /// Reads a frame into `buffers`; how long it is, header included. None
+    /// if it was dropped.
+    fn receive(&self, buffers: &IoVecs, scratch: &mut IoVecs) -> io::Result<Option<usize>> {
+        match self {
+            Self::Tap(tap) => buffers.readv(tap.as_fd()).map(Some),
+            Self::Socket(socket) => socket.receive(buffers, scratch),
+        }
+    }
+
+    /// Sends `frame`, without what is `skipped`; how long it is, header
+    /// included.
+    fn send(&self, frame: &IoVecs) -> io::Result<usize> {
+        match self {
+            Self::Tap(tap) => frame.writev(tap.as_fd()),
+            Self::Socket(socket) => socket.send(frame),
+        }
+    }
+
+    /// Whether `e` is that it is full, and will not tell when it has room:
+    /// so macOS's sockets are.
+    fn full(&self, e: &io::Error) -> bool {
+        matches!(self, Self::Socket(_)) && e.raw_os_error() == Some(libc::ENOBUFS)
+    }
+}
+
+impl AsRawFd for Link {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tap(tap) => tap.as_raw_fd(),
+            Self::Socket(socket) => socket.as_raw_fd(),
+        }
+    }
 }
 
 /// What a queue pair moved: frames as they cross the tap, where one of a
@@ -91,6 +157,8 @@ pub struct Net {
 struct FrameCounts {
     received: Counter,
     received_bytes: Counter,
+    /// What the socket had that was not a whole frame.
+    receive_dropped: Counter,
     /// Times frames came to wait for the driver's buffers.
     starved: Counter,
     sent: Counter,
@@ -130,15 +198,28 @@ impl Net {
     /// On `taps`, a queue of a virtio tap or a socket like one for each
     /// queue pair.
     pub fn with(name: &str, mac: [u8; 6], taps: Vec<File>, tap: bool) -> Self {
-        let mut queue_max_sizes = vec![QUEUE_SIZE; 2 * taps.len()];
-        if taps.len() > 1 {
+        let links = taps.into_iter().map(Link::Tap).collect();
+        Self::on(name.to_owned(), mac, links, tap)
+    }
+
+    /// On the Unix datagram socket at `path`, which its other end has bound,
+    /// from one in the same directory.
+    pub fn socket(path: &Path, mac: [u8; 6]) -> io::Result<Self> {
+        let link = Link::Socket(Socket::connect(path)?);
+        let name = path.display().to_string();
+        Ok(Self::on(name, mac, vec![link], false))
+    }
+
+    fn on(name: String, mac: [u8; 6], links: Vec<Link>, tap: bool) -> Self {
+        let mut queue_max_sizes = vec![QUEUE_SIZE; 2 * links.len()];
+        if links.len() > 1 {
             queue_max_sizes.push(CTRL_QUEUE_SIZE);
         }
         Self {
-            name: name.to_owned(),
+            name,
             mac,
-            counts: taps.iter().map(|_| Arc::default()).collect(),
-            taps: taps.into_iter().map(Arc::new).collect(),
+            counts: links.iter().map(|_| Arc::default()).collect(),
+            links: links.into_iter().map(Arc::new).collect(),
             tap,
             queue_max_sizes,
         }
@@ -147,7 +228,10 @@ impl Net {
 
 impl VirtioDevice for Net {
     fn name(&self) -> String {
-        format!("net on tap {}", self.name)
+        match &*self.links[0] {
+            Link::Tap(_) => format!("net on tap {}", self.name),
+            Link::Socket(socket) => socket.to_string(),
+        }
     }
 
     fn device_type(&self) -> u32 {
@@ -159,10 +243,10 @@ impl VirtioDevice for Net {
     }
 
     fn features(&self) -> u64 {
-        if self.taps.len() > 1 {
-            FEATURES | MQ_FEATURES
-        } else {
-            FEATURES
+        match &*self.links[0] {
+            Link::Socket(_) => SOCKET_FEATURES,
+            Link::Tap(_) if self.links.len() > 1 => FEATURES | MQ_FEATURES,
+            Link::Tap(_) => FEATURES,
         }
     }
 
@@ -174,7 +258,7 @@ impl VirtioDevice for Net {
         let config = virtio_net_config {
             mac: self.mac,
             status: (VIRTIO_NET_S_LINK_UP as u16).to_le(),
-            max_virtqueue_pairs: (self.taps.len() as u16).to_le(),
+            max_virtqueue_pairs: (self.links.len() as u16).to_le(),
             ..Default::default()
         };
         read(config.as_bytes(), offset, data);
@@ -186,15 +270,17 @@ impl VirtioDevice for Net {
         queues: Vec<Virtqueue>,
         workers: &mut Workers,
     ) -> io::Result<()> {
-        if self.tap {
-            tap::set_features(&self.taps[0], features)?;
+        if self.tap
+            && let Link::Tap(tap) = &*self.links[0]
+        {
+            tap::set_features(tap, features)?;
         }
         let gso = features & GUEST_GSO != 0;
         // The driver uses the first pair until it asks for more.
         let pairs = Arc::new(AtomicUsize::new(1));
         let mut steering = Steering {
             taps: if self.tap {
-                self.taps.clone()
+                self.links.clone()
             } else {
                 Vec::new()
             },
@@ -203,7 +289,7 @@ impl VirtioDevice for Net {
         };
         steering.set(1)?;
         let mut queues = queues.into_iter();
-        for (n, tap) in self.taps.iter().enumerate() {
+        for (n, link) in self.links.iter().enumerate() {
             let (Some(rx), Some(tx)) = (queues.next(), queues.next()) else {
                 break;
             };
@@ -216,10 +302,11 @@ impl VirtioDevice for Net {
                 rx,
                 tx,
                 tap: TapQueue {
-                    file: Arc::clone(tap),
+                    link: Arc::clone(link),
                     used: n == 0,
                     starved: false,
                     blocked: false,
+                    full_since: None,
                 },
                 mergeable: features & bit(VIRTIO_NET_F_MRG_RXBUF) != 0,
                 frame_max: VNET_HDR_LEN + if gso { GSO_MAX } else { FRAME_MAX },
@@ -248,11 +335,21 @@ impl VirtioDevice for Net {
                 ("virtio_net_transmit_bytes_total", &c.sent_bytes),
                 ("virtio_net_transmit_drop_total", &c.dropped),
             ];
-            out.extend(counts.map(|(name, counter)| Count {
-                name,
-                labels: vec![("tap", self.name.clone()), ("queue", queue.to_string())],
-                value: Value::Total(counter.get()),
-            }));
+            let (key, dropped) = match *self.links[queue] {
+                Link::Tap(_) => ("tap", None),
+                Link::Socket(_) => ("socket", Some(&c.receive_dropped)),
+            };
+            let dropped = dropped.map(|c| ("virtio_net_receive_drop_total", c));
+            out.extend(
+                counts
+                    .into_iter()
+                    .chain(dropped)
+                    .map(|(name, counter)| Count {
+                        name,
+                        labels: vec![(key, self.name.clone()), ("queue", queue.to_string())],
+                        value: Value::Total(counter.get()),
+                    }),
+            );
         }
     }
 }
@@ -283,20 +380,23 @@ struct Pair {
     buffers: IoVecs,
     epoch: u64,
     room: usize,
-    /// The frame `transmit` is sending.
+    /// The frame `transmit` is sending, or what `Link::receive` needs.
     iovecs: IoVecs,
     counts: Arc<FrameCounts>,
 }
 
-/// A pair's tap queue, and what its worker waits on it for.
+/// A pair's tap queue or socket, and what its worker waits on it for.
 struct TapQueue {
-    file: Arc<File>,
+    link: Arc<Link>,
     /// The driver uses the pair, and the queue is attached.
     used: bool,
     /// Frames wait for receive buffers.
     starved: bool,
     /// The tap takes no more frames for now.
     blocked: bool,
+    /// Since when a link that is `full` has been, to be tried again and
+    /// again: it has no event for that.
+    full_since: Option<Instant>,
 }
 
 /// Adds the memory of `chain`, a receive buffer, to `buffers`; how many
@@ -321,10 +421,10 @@ impl Pair {
         if self.tap.used && !self.tap.starved && !self.rx.broken() {
             events |= EventSet::IN;
         }
-        if self.tap.used && self.tap.blocked {
+        if self.tap.used && self.tap.blocked && self.tap.full_since.is_none() {
             events |= EventSet::OUT;
         }
-        poll.watch(&*self.tap.file, TAP, events);
+        poll.watch(&*self.tap.link, TAP, events);
     }
 
     /// Holds chains until they can take the largest frame: one chain
@@ -352,13 +452,18 @@ impl Pair {
         Ok(true)
     }
 
-    /// Reads one frame into held chains; false if the tap has none.
+    /// Reads one frame into held chains, or drops it; false if the tap has
+    /// none.
     fn read_frame(&mut self) -> Result<bool, Broken> {
-        let mut left = match self.buffers.readv(self.tap.file.as_fd()) {
-            Ok(n) => n,
+        let mut left = match self.tap.link.receive(&self.buffers, &mut self.iovecs) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                self.counts.receive_dropped.add(1);
+                return Ok(true);
+            }
             Err(e) => {
                 if e.kind() != io::ErrorKind::WouldBlock {
-                    warn!("reading tap: {e}");
+                    warn!("receiving frames: {e}");
                 }
                 return Ok(false);
             }
@@ -410,7 +515,7 @@ impl Pair {
                 if self.rx.notifications(true)? {
                     continue;
                 }
-                *starved = readable(&*self.tap.file);
+                *starved = readable(&*self.tap.link);
                 break;
             }
             if !self.read_frame()? {
@@ -426,7 +531,10 @@ impl Pair {
 
     /// Sends the frames available; whether there were any.
     fn transmit(&mut self, poll: &Poll) -> bool {
-        let tap = &self.tap.file;
+        let TapQueue {
+            link, full_since, ..
+        } = &mut self.tap;
+        let was_full = full_since.is_some();
         let iovecs = &mut self.iovecs;
         let mut sent = 0;
         let mut blocked = false;
@@ -440,13 +548,25 @@ impl Pair {
                     vq.notifications(false)?;
                 }
                 iovecs.clear();
-                let frame = pieces(chain.readable(), 0, u64::MAX);
+                let frame = pieces(chain.readable(), link.skipped() as u64, u64::MAX);
                 let written = match vq.iovecs(&io, frame, Permissions::Read, iovecs) {
-                    Ok(()) => iovecs.writev(tap.as_fd()),
+                    Ok(()) => link.send(iovecs),
                     Err(Broken) => Ok(0),
                 };
                 drop(io);
                 iovecs.clear();
+                if let Err(e) = &written
+                    && link.full(e)
+                {
+                    let since = *full_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < PATIENCE {
+                        vq.unpop();
+                        blocked = true;
+                        break;
+                    }
+                } else {
+                    *full_since = None;
+                }
                 self.counts.send(&written);
                 if let Err(e) = written {
                     if e.kind() == io::ErrorKind::WouldBlock {
@@ -461,7 +581,8 @@ impl Pair {
             }
             vq.signal()
         });
-        if blocked != self.tap.blocked {
+        let is_full = self.tap.full_since.is_some();
+        if (blocked, is_full) != (self.tap.blocked, was_full) {
             self.tap.blocked = blocked;
             self.watch_tap(poll);
         }
@@ -493,6 +614,9 @@ impl Handler for Pair {
             }
             _ => {
                 if events.contains(EventSet::ERROR) {
+                    if let Link::Socket(socket) = &*self.tap.link {
+                        return socket.take_error();
+                    }
                     // Detached: the driver's last change of pairs failed.
                     self.tap.used = false;
                     self.watch_tap(poll);
@@ -509,7 +633,11 @@ impl Handler for Pair {
     }
 
     fn work(&mut self, poll: &Poll) -> bool {
-        !self.tap.blocked && self.transmit(poll)
+        (!self.tap.blocked || self.tap.full_since.is_some()) && self.transmit(poll)
+    }
+
+    fn sleep_max(&self) -> Option<i32> {
+        (self.tap.blocked && self.tap.full_since.is_some()).then_some(1)
     }
 
     fn rest(&mut self) -> bool {
@@ -518,7 +646,7 @@ impl Handler for Pair {
 
     fn idle(&self) -> bool {
         let rx_waits =
-            !self.tap.used || self.tap.starved || self.rx.broken() || !readable(&*self.tap.file);
+            !self.tap.used || self.tap.starved || self.rx.broken() || !readable(&*self.tap.link);
         (self.tap.blocked || !self.tx.kicked()) && rx_waits && !readable(&*self.changed)
     }
 }
@@ -533,7 +661,7 @@ struct Ctrl {
 /// Which pairs the driver uses.
 struct Steering {
     /// The tap queues to attach and detach; none for sockets.
-    taps: Vec<Arc<File>>,
+    taps: Vec<Arc<Link>>,
     pairs: Arc<AtomicUsize>,
     /// Each pair's signal that `pairs` changed.
     changed: Vec<Arc<EventFd>>,
@@ -547,7 +675,10 @@ impl Steering {
             .taps
             .iter()
             .enumerate()
-            .try_for_each(|(i, tap)| tap::set_queue(tap, i < n));
+            .try_for_each(|(i, link)| match &**link {
+                Link::Tap(tap) => tap::set_queue(tap, i < n),
+                Link::Socket(_) => Ok(()),
+            });
         for changed in &self.changed {
             drop(changed.write(1));
         }

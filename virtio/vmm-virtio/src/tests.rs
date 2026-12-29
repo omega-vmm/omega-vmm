@@ -3,7 +3,7 @@
 use super::{
     Blk, BlkConfig, COMMON_FEATURES as COMMON, Console, Endpoints, Iommu, Net, VirtioDevice,
     VirtioPci, Vsock, blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU,
-    net::FEATURES as NET, net::MQ_FEATURES as MQ, vsock::FEATURES as VSOCK,
+    net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES, vsock::FEATURES as VSOCK,
 };
 use pci_host::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
 use pci_spec::{CMD_MEM, COMMAND};
@@ -47,6 +47,8 @@ struct Bench {
     msis: Msis,
     /// The far end of a network device's wire.
     wire: Option<UnixDatagram>,
+    /// What is before each frame on the wire: a virtio header, or nothing.
+    wire_header: usize,
     /// Whether to wait for the device after every write.
     settles: bool,
 }
@@ -72,6 +74,7 @@ impl Bench {
             mem,
             msis,
             wire: None,
+            wire_header: VNET_HDR_LEN,
             settles: true,
         };
         bench.requester().set([mapping(HOST, HOST_SIZE, HOST)]);
@@ -160,8 +163,8 @@ impl Function for Bench {
 impl Wire for Bench {
     fn arrive(&mut self, frame: &[u8]) {
         let wire = self.wire.as_ref().unwrap();
-        wire.send(&[&[0; VNET_HDR_LEN][..], frame].concat())
-            .unwrap();
+        let header = vec![0; self.wire_header];
+        wire.send(&[&header, frame].concat()).unwrap();
         self.dev.settle();
     }
 
@@ -170,7 +173,7 @@ impl Wire for Bench {
         let mut frames = Vec::new();
         let mut buf = vec![0; 65536];
         while let Ok(n) = wire.recv(&mut buf) {
-            frames.push(buf[VNET_HDR_LEN..n].to_vec());
+            frames.push(buf[self.wire_header..n].to_vec());
         }
         frames
     }
@@ -397,6 +400,242 @@ mod net_device {
         d.dev.arrive(&FRAME);
         assert_eq!(d.mem(at, PAGE as usize), [0; PAGE as usize]);
         assert_ne!(d.status() & VIRTIO_CONFIG_S_NEEDS_RESET, 0);
+    }
+}
+
+mod socket_net_device {
+    use super::*;
+    use socket2::SockRef;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    const FRAME: [u8; 60] = [0x5a; 60];
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// A directory for the sockets of one test, removed when this drops.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = format!("vmm-net-{}-{n}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("net.sock")
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            let files = std::fs::read_dir(&self.0).unwrap();
+            files.map(|f| f.unwrap().path()).collect()
+        }
+
+        /// The other end, with room for `buffer` bytes.
+        fn listen(&self, buffer: usize) -> UnixDatagram {
+            let far = UnixDatagram::bind(self.path()).unwrap();
+            SockRef::from(&far).set_recv_buffer_size(buffer).unwrap();
+            far.set_read_timeout(Some(LONG)).unwrap();
+            far
+        }
+
+        fn device(&self) -> Bench {
+            let mut bench = Bench::new(Box::new(Net::socket(&self.path(), MAC).unwrap()));
+            bench.wire_header = 0;
+            bench
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// Takes the device's first datagram, and sends to where it is from.
+    fn greeted(far: &UnixDatagram) -> PathBuf {
+        let mut buf = [0; 64];
+        let (n, from) = far.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"VFKT");
+        let own = from.as_pathname().unwrap().to_owned();
+        far.connect(&own).unwrap();
+        own
+    }
+
+    fn bench() -> Bench {
+        let dir = Dir::new();
+        let far = dir.listen(1 << 20);
+        let mut bench = dir.device();
+        greeted(&far);
+        far.set_nonblocking(true).unwrap();
+        bench.wire = Some(far);
+        bench
+    }
+
+    const VIRTIO: Virtio<Bench> = Virtio {
+        new: bench,
+        id: VIRTIO_ID_NET as u16,
+        features: SOCKET_FEATURES | COMMON,
+        sizes: &[256; 2],
+        nop_queue: TXQ,
+        nop: net::nop,
+        drain: drain_wire,
+    };
+
+    virtio_host::virtio_conformance!(VIRTIO);
+    virtio_host::virtio_net_tests!(bench);
+
+    /// Makes `frame` available to send, behind a header.
+    fn add(d: &mut Driver<Bench>, frame: &[u8]) {
+        let buf = d.data(&[&[0; VNET_HDR_LEN][..], frame].concat(), 0);
+        d.add(TXQ, &[buf]);
+    }
+
+    fn wait_for(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + LONG;
+        while !done() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_devices_path_is_beside_the_other_ends_until_it_goes() {
+        let dir = Dir::new();
+        // As a VMM that was killed leaves behind.
+        drop(UnixDatagram::bind(dir.0.join("omega-00000000.sock")).unwrap());
+        let far = dir.listen(1 << 16);
+        let devices = [dir.device(), dir.device()];
+        let own = [greeted(&far), greeted(&far)];
+        assert_ne!(own[0], own[1]);
+        assert!(own.iter().all(|own| dir.files().contains(own)));
+        drop(devices);
+        assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
+    }
+
+    #[test]
+    fn a_device_needs_the_other_end() {
+        let dir = Dir::new();
+        let error = |path: &Path| Net::socket(path, MAC).unwrap_err().to_string();
+        assert!(error(&dir.path()).contains("net.sock: "));
+        assert!(dir.files().is_empty());
+        let long = PathBuf::from(format!("/tmp/{}/a", "x".repeat(90)));
+        let e = error(&long);
+        let max = if cfg!(target_os = "macos") { 103 } else { 107 };
+        assert!(e.contains(&format!("longer than the {max} bytes")), "{e}");
+    }
+
+    /// Each is one datagram, of which the device has nothing left.
+    #[test]
+    fn what_is_not_a_whole_frame_is_dropped() {
+        let mut d = Driver::ready(bench(), REQUIRED);
+        let buf = d.buffer(RX_BUF, true);
+        d.add(RXQ, &[buf]);
+        d.kick(RXQ);
+        d.dev.arrive(&[1; RX_BUF]);
+        d.dev.arrive(&[2; 13]);
+        d.dev.arrive(&[]);
+        assert_eq!(d.take_used(RXQ), None);
+        d.dev.arrive(&FRAME);
+        let (_, len) = d.take_used(RXQ).unwrap();
+        assert_eq!(len as usize, VNET_HDR_LEN + FRAME.len());
+        let header = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        assert_eq!(d.mem(buf.addr, VNET_HDR_LEN), header);
+        assert_eq!(d.mem(buf.addr + VNET_HDR_LEN as u64, FRAME.len()), FRAME);
+        assert_eq!(totals(&d, "virtio_net_receive_drop_total"), [3]);
+        assert_eq!(totals(&d, "virtio_net_receive_packets_total"), [1]);
+    }
+
+    /// The other end takes them slower than the driver sends them.
+    #[test]
+    fn no_frame_is_lost_to_a_full_socket() {
+        const FRAMES: u32 = 200;
+        let dir = Dir::new();
+        // On macOS, for two frames; Linux counts them.
+        let far = dir.listen(4096);
+        let mut bench = dir.device();
+        bench.settles = false;
+        greeted(&far);
+        let mut d = Driver::ready(bench, REQUIRED);
+        for n in 0..FRAMES {
+            add(&mut d, &[&n.to_le_bytes()[..], &[0; 1400]].concat());
+        }
+        d.kick(TXQ);
+        let mut buf = [0; 2048];
+        for n in 0..FRAMES {
+            assert_eq!(far.recv(&mut buf).unwrap(), 1404);
+            assert_eq!(buf[..4], n.to_le_bytes());
+            if n % 50 == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        wait_for(|| totals(&d, "virtio_net_transmit_packets_total") == [u64::from(FRAMES)]);
+        assert_eq!(totals(&d, "virtio_net_transmit_drop_total"), [0]);
+    }
+
+    /// macOS does not tell when a socket has room, so the device may not
+    /// wait for ever.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_that_nobody_takes_are_dropped() {
+        const FRAMES: u32 = 100;
+        let dir = Dir::new();
+        let far = dir.listen(4096);
+        let mut bench = dir.device();
+        bench.settles = false;
+        greeted(&far);
+        let mut d = Driver::ready(bench, REQUIRED);
+        for _ in 0..FRAMES {
+            add(&mut d, &[0; 1400]);
+        }
+        d.kick(TXQ);
+        wait_for(|| totals(&d, "virtio_queue_used_total") == [0, u64::from(FRAMES)]);
+        let sent = totals(&d, "virtio_net_transmit_packets_total")[0];
+        let dropped = totals(&d, "virtio_net_transmit_drop_total")[0];
+        assert_eq!(sent + dropped, u64::from(FRAMES));
+        assert!((1..10).contains(&sent), "{sent}");
+        // Once there is room, frames go out again.
+        for _ in 0..sent {
+            far.recv(&mut [0; 2048]).unwrap();
+        }
+        add(&mut d, &FRAME);
+        d.kick(TXQ);
+        let mut buf = [0; 2048];
+        assert_eq!(far.recv(&mut buf).unwrap(), FRAME.len());
+    }
+
+    #[test]
+    fn the_other_end_may_go_and_come_back() {
+        let dir = Dir::new();
+        let far = dir.listen(1 << 16);
+        let mut d = Driver::ready(dir.device(), REQUIRED);
+        greeted(&far);
+        drop(far);
+        std::fs::remove_file(dir.path()).unwrap();
+        for _ in 0..3 {
+            add(&mut d, &FRAME);
+            d.kick(TXQ);
+        }
+        assert_eq!(totals(&d, "virtio_net_transmit_drop_total"), [3]);
+        let far = dir.listen(1 << 16);
+        wait_for(|| {
+            add(&mut d, &FRAME);
+            d.kick(TXQ);
+            totals(&d, "virtio_net_transmit_packets_total") == [1]
+        });
+        greeted(&far);
+        let mut buf = [0; 128];
+        assert_eq!(far.recv(&mut buf).unwrap(), FRAME.len());
+        let into = d.buffer(RX_BUF, true);
+        d.add(RXQ, &[into]);
+        d.kick(RXQ);
+        far.send(&FRAME).unwrap();
+        d.dev.dev.settle();
+        assert_eq!(d.mem(into.addr + VNET_HDR_LEN as u64, FRAME.len()), FRAME);
     }
 }
 

@@ -26,6 +26,11 @@ pub(crate) trait Handler: Send + 'static {
     }
     /// Waits for the I/O in flight to guest memory, and completes it.
     fn finish(&mut self) {}
+    /// How many milliseconds to sleep at most, with work that no descriptor
+    /// would tell of.
+    fn sleep_max(&self) -> Option<i32> {
+        None
+    }
     /// Nothing to do until something outside changes.
     fn idle(&self) -> bool;
 }
@@ -266,7 +271,12 @@ fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<C
             }
         }
         let asleep = Instant::now();
-        let n = match poll.0.wait(if again { 0 } else { -1 }, &mut events) {
+        let timeout = if again {
+            0
+        } else {
+            handler.sleep_max().unwrap_or(-1)
+        };
+        let n = match poll.0.wait(timeout, &mut events) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return warn!("epoll: {e}"),

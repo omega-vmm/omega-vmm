@@ -114,7 +114,15 @@ const IOMMU: &[Rule] = &[
     Any(SYS_sendmsg),
 ];
 
-const NET: &[Rule] = &[Any(SYS_readv)];
+/// The socket a network device may be on, `connect` being to its other end
+/// again.
+const NET: &[Rule] = &[
+    Any(SYS_connect),
+    Any(SYS_getsockopt),
+    Any(SYS_readv),
+    Any(SYS_recvmsg),
+    Any(SYS_sendto),
+];
 
 const NET_CTRL: &[Rule] = &[ioctl(TUNSETQUEUE)];
 
