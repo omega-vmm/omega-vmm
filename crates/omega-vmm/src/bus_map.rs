@@ -21,7 +21,7 @@ const GIB: u64 = 1 << 30;
 fn devices<A: Arch>(iommu: vm_config::Iommu) -> Vec<PlatformDevice> {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let msi_sender = recording_msi_sender().0;
-    let fabric = Fabric::new(A::MAP.ecam, Arc::new(()));
+    let fabric = Fabric::new(A::MAP.ecam, machine::mmio64(46), Arc::new(()));
     let factory = DeviceFactory::new(&fabric, &A::MAP, msi_sender, mem, Seccomp::On, 1);
     let port = vm_config::Device::RootPort(RootPort {
         id: "rp0".into(),

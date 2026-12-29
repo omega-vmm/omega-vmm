@@ -166,6 +166,36 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
 }
 
 #[test]
+fn firmware_shares_memory_among_root_ports() {
+    const GIB: u64 = 1 << 30;
+    let rc: RootComplex = RootComplex::new(ECAM);
+    for (numa, id) in [(0, "rp0"), (0, "rp1"), (1, "rp2")] {
+        let port = Port::root(id, 1, recording_msi_sender().0, false);
+        rc.change().add(numa, port).unwrap();
+    }
+    rc.change().number_buses().unwrap();
+    // Node 0's is not aligned as its ports' windows are to be.
+    let windows = [255 * GIB..512 * GIB, 512 * GIB..768 * GIB];
+    rc.change().assign_memory(&windows);
+
+    let window = |b: Bdf| {
+        let low = read(&rc, b, spec::PREF_WINDOW);
+        assert_eq!(low & 0x000f_000f, 0x0001_0001, "64-bit");
+        let of = |high: u16, low: u32| u64::from(read(&rc, b, high)) << 32 | u64::from(low);
+        of(spec::PREF_BASE_HI, (low & 0xfff0) << 16)
+            ..of(spec::PREF_LIMIT_HI, low & 0xfff0_0000) + 0x10_0000
+    };
+    let ports = rc.hierarchy().ports();
+    let of_ports: Vec<Range<u64>> = (ports.iter()).map(|p| window(p.address.unwrap())).collect();
+    let expected = [
+        256 * GIB..320 * GIB,
+        320 * GIB..384 * GIB,
+        512 * GIB..640 * GIB,
+    ];
+    assert_eq!(of_ports, expected);
+}
+
+#[test]
 fn ari_forwarding_reaches_other_device_numbers() {
     let (msi_sender, _) = recording_msi_sender();
     let rc: RootComplex = RootComplex::new(ECAM);

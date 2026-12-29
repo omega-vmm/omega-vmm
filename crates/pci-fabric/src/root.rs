@@ -271,6 +271,32 @@ impl<C: Debug + Send + 'static> Hierarchy<C> {
         Ok(())
     }
 
+    /// Shares each host bridge's 64-bit memory, `windows`, among its root
+    /// ports, as firmware does before the OS boots: what is plugged in later
+    /// gets no more than its root port has.
+    ///
+    /// The shares are equal, for any device may come to any port, and one is
+    /// left for the devices of the root bus. The OS makes the windows of
+    /// switches within them, and all those of 32-bit memory.
+    pub fn assign_memory(&mut self, windows: &[Range<u64>]) {
+        for (root, window) in self.roots.iter_mut().zip(windows) {
+            let ports = root.bus.0.iter_mut().filter_map(|n| match n {
+                Node::Port(p) => Some(p),
+                Node::Device(_) | Node::Link(_) | Node::Switch(_) => None,
+            });
+            let mut ports: Vec<_> = ports.collect();
+            let shares = ports.len() as u64 + 1;
+            // A power of two, and so aligned, as BARs are. To align the first
+            // takes less than the share that is left over.
+            let len = 1 << ((window.end - window.start) / shares).ilog2();
+            let mut start = window.start.next_multiple_of(len);
+            for port in &mut ports {
+                port.set_prefetchable_window(&(start..start + len));
+                start += len;
+            }
+        }
+    }
+
     /// Each host bridge's NUMA node and buses, once they are numbered: from
     /// its root bus to the next host bridge's, or to the last that a slot
     /// reserves. No bus is past that, and x86-64 Linux looks for 32 devices

@@ -65,6 +65,8 @@ pub const BRIDGE_SBR: u32 = 1 << 22;
 pub const BAR_IO: u32 = 0b1;
 /// A memory BAR's Type: 64-bit.
 pub const BAR_64: u32 = 0b100;
+/// A memory BAR's Prefetchable bit.
+pub const BAR_PREFETCHABLE: u32 = 0b1000;
 /// Capability ID: MSI.
 pub const CAP_MSI: u8 = 0x05;
 /// Capability ID: Vendor Specific.

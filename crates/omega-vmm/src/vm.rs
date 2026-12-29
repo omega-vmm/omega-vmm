@@ -88,7 +88,7 @@ impl Vm {
         let shared = config.shared_memory || config.pci.iter().any(vm_config::Device::maps_memory);
         let hypervisor = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
         let Memory { ram, mmio64 } = hypervisor.memory();
-        let fabric = Fabric::new(Arch::MAP.ecam, hypervisor.doorbells());
+        let fabric = Fabric::new(Arch::MAP.ecam, mmio64.clone(), hypervisor.doorbells());
         let devices = Devices(Arc::clone(&fabric));
         let factory = DeviceFactory::new(
             &fabric,

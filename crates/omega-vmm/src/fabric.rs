@@ -71,6 +71,8 @@ enum Iommu {
 pub(crate) struct Fabric {
     root: RootComplex<vm_config::Device>,
     ecam: Range<u64>,
+    /// The 64-bit memory that the host bridges share.
+    mmio64: Range<u64>,
     /// The root buses' devices but for those the VMM adds itself, their
     /// ports empty: they stay as they were booted.
     booted: OnceLock<Vec<vm_config::Device>>,
@@ -87,10 +89,15 @@ pub(crate) struct Fabric {
 impl Fabric {
     /// Bus 0 alone, with ECAM at `ecam`; has the hypervisor signal the
     /// doorbells it can, by `registry`.
-    pub(crate) fn new(ecam: Range<u64>, registry: Arc<dyn Doorbells>) -> Arc<Self> {
+    pub(crate) fn new(
+        ecam: Range<u64>,
+        mmio64: Range<u64>,
+        registry: Arc<dyn Doorbells>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root: RootComplex::new(ecam.clone()),
             ecam,
+            mmio64,
             booted: OnceLock::new(),
             registry,
             doorbells: Mutex::default(),
@@ -223,7 +230,7 @@ impl Fabric {
     /// Adds the root buses' devices, of `factory`'s making: a root port on
     /// NUMA node n > 0 to that node's own host bridge, the rest to bus 0,
     /// and `iommu` if a root port has one: a virtio-iommu after them. Then
-    /// numbers the buses as firmware would.
+    /// configures the bridges as firmware would.
     pub(crate) fn boot(
         &self,
         factory: &DeviceFactory,
@@ -262,7 +269,7 @@ impl Fabric {
                 .set(iommu)
                 .map_err(|_| anyhow!("the devices boot once"))?;
         }
-        root.number_buses()?;
+        self.configure(&mut root)?;
         drop(root);
         self.follow();
         let booted = pci.iter().map(vm_config::Device::with_empty_ports);
@@ -271,7 +278,16 @@ impl Fabric {
             .map_err(|_| anyhow!("the devices boot once"))
     }
 
-    /// Resets every device in place, and numbers the buses again.
+    /// Numbers the buses and gives each root port memory, as firmware would.
+    fn configure(&self, root: &mut Hierarchy<vm_config::Device>) -> anyhow::Result<()> {
+        root.number_buses()?;
+        let n = root.host_bridges().len();
+        let windows: Vec<_> = (0..n).map(|i| acpi::share(&self.mmio64, i, n)).collect();
+        root.assign_memory(&windows);
+        Ok(())
+    }
+
+    /// Resets every device in place, and configures them again.
     pub(crate) fn reset(&self) -> anyhow::Result<()> {
         self.root.reset();
         // The devices' doorbells and DMA end before the IOMMU lets go.
@@ -279,7 +295,7 @@ impl Fabric {
         if let Some(unit) = self.remapping_unit() {
             unit.reset();
         }
-        self.root.change().number_buses()?;
+        self.configure(&mut self.root.change())?;
         self.follow();
         Ok(())
     }
@@ -449,7 +465,7 @@ mod tests {
         mem: &GuestMemoryMmap,
         doorbells: Arc<dyn Doorbells>,
     ) -> Arc<Fabric> {
-        let fabric = Fabric::new(Arch::MAP.ecam, doorbells);
+        let fabric = Fabric::new(Arch::MAP.ecam, machine::mmio64(46), doorbells);
         let (msi_sender, mem) = (recording_msi_sender().0, mem.clone());
         let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
         let pci = serde_json::from_value(pci).unwrap();

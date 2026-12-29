@@ -189,7 +189,7 @@ mod tests {
 
     fn setup_on(host: Features) -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let fabric = Fabric::new(Arch::MAP.ecam, Arc::new(()));
+        let fabric = Fabric::new(Arch::MAP.ecam, machine::mmio64(46), Arc::new(()));
         let msi_sender = recording_msi_sender().0;
         let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
         let rp = |id: &str| {

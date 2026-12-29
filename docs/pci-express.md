@@ -8,6 +8,11 @@ slot. Fill and empty slots while the VM runs with `omega-remote plug` and
 link goes down, and the new device's comes up once the guest has powered the
 slot off and on.
 
+As firmware would, omega-vmm shares the 64-bit memory of the guest's address
+space equally among the root ports before the guest boots, so that a switch
+plugged in later has room for a device in each of its slots. A device's
+64-bit, prefetchable BARs must fit in its root port's share.
+
 ## Errors
 
 Every port supports Advanced Error Reporting. If the process that serves a
