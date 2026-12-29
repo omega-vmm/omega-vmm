@@ -4,12 +4,12 @@ use crate::temp::TempDir;
 use crate::timeline::{Source, Timeline};
 use crate::ubuntu;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use e2e_agent::{PORT, Reply, Request};
+use guest_client::{Client, ClientError, Start, Status};
 use std::cell::{Cell, RefCell};
 use std::env;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::fmt::Debug;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -20,16 +20,17 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_mins(2);
 /// For what the guest does by itself, such as hot-plug, which takes 5 s.
 const EVENTUALLY: Duration = Duration::from_secs(20);
+/// For an agent to answer that may not be up.
+const HELLO: Duration = Duration::from_secs(1);
 /// Between looks at what cannot be waited for.
 const TICK: Duration = Duration::from_millis(20);
 
 /// `iommu.strict=1` flushes an IOMMU's TLB as it unmaps: Linux 6.8 otherwise
 /// flushes from a timer, which may fire after power-off has reset the
 /// virtio-iommu, and then waits forever for its answer.
-const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=e2e-agent";
+const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=guest-agent";
 
-/// What a guest boots. It is to run `e2e-agent`, and to power off once
-/// that exits.
+/// What a guest boots. It is to run `guest-agent`.
 struct System {
     vmm: PathBuf,
     kernel: PathBuf,
@@ -54,15 +55,13 @@ impl System {
 #[derive(Debug)]
 pub struct Vm {
     vmm: RefCell<Child>,
-    agent: RefCell<BufReader<UnixStream>>,
-    /// Where the guest connects each time it boots.
-    listener: UnixListener,
+    agent: Client,
+    /// The ID of the guest's boot.
+    boot: RefCell<String>,
     /// Whether the guest failed to answer, which it then never will.
     lost: Cell<bool>,
     /// Whether it powered off as it should.
     done: Cell<bool>,
-    /// How long the guest may take to answer.
-    patience: Duration,
     timeline: Timeline,
     /// They add to `timeline` what omega-vmm writes.
     readers: Vec<JoinHandle<()>>,
@@ -110,8 +109,6 @@ impl Vm {
     fn start(dir: TempDir, system: &System, args: &str) -> Result<Self> {
         let timeline = Timeline::new(&build().join("e2e"))?;
         let vsock = dir.0.join("vsock");
-        let listener = UnixListener::bind(dir.0.join(format!("vsock_{PORT}")))?;
-        listener.set_nonblocking(true)?;
 
         let mut command = Command::new(&system.vmm);
         (command.arg("--kernel").arg(&system.kernel))
@@ -136,16 +133,17 @@ impl Vm {
             readers.push(timeline.follow(Source::Vmm, stderr));
         }
 
-        match accept(&listener, &mut vmm) {
-            Ok(agent) => {
+        let mut agent = Client::new(&vsock);
+        agent.set_patience(Some(PATIENCE));
+        match booted(&agent, &mut vmm, "") {
+            Ok(boot) => {
                 timeline.add(Source::Host, "the guest is up".to_owned());
                 Ok(Self {
                     vmm: vmm.into(),
-                    agent: agent.into(),
-                    listener,
+                    agent,
+                    boot: boot.into(),
                     lost: Cell::new(false),
                     done: Cell::new(false),
-                    patience: PATIENCE,
                     timeline,
                     readers,
                     dir,
@@ -198,7 +196,7 @@ impl Vm {
     /// Gives the guest until `patience` to answer each request from now on,
     /// rather than 2 minutes.
     pub const fn set_patience(&mut self, patience: Duration) {
-        self.patience = patience;
+        self.agent.set_patience(Some(patience));
     }
 
     /// omega-vmm's process ID.
@@ -208,39 +206,67 @@ impl Vm {
 
     /// The text of the guest's file `path`, without surrounding blanks.
     pub fn read(&self, path: &str) -> Result<String> {
-        let text = self.ask(&Request::Read(path.into()))?;
+        let text = self.ask(&format!("read {path}"), |agent| {
+            let text = agent.read(path.as_ref())?;
+            Ok(String::from_utf8_lossy(&text).into_owned())
+        })?;
         Ok(text.trim().to_owned())
     }
 
     pub fn write(&self, path: &str, text: &str) -> Result<()> {
-        let request = Request::Write(path.into(), text.to_owned());
-        self.ask(&request).map(drop)
+        self.ask(&format!("write {text:?} to {path}"), |agent| {
+            agent.write(path.as_ref(), None, text.as_bytes())
+        })
     }
 
     /// The names in the guest's directory `path`, sorted.
     pub fn list(&self, path: &str) -> Result<Vec<String>> {
-        let names = self.ask(&Request::List(path.into()))?;
-        Ok(names.lines().map(str::to_owned).collect())
+        self.ask(&format!("list {path}"), |agent| agent.list(path.as_ref()))
     }
 
     /// The guest's `path` without symbolic links: of a device in sysfs, where
     /// it is in the hierarchy.
     pub fn resolve(&self, path: &str) -> Result<String> {
-        self.ask(&Request::Resolve(path.into()))
+        let path = self.ask(&format!("resolve {path}"), |agent| {
+            agent.resolve(path.as_ref())
+        })?;
+        Ok(path.display().to_string())
     }
 
     /// Runs `command`, its words separated by spaces, in the guest, where it
     /// must succeed; what it wrote to standard output.
     pub fn exec(&self, command: &str) -> Result<String> {
         let words = command.split_whitespace().map(str::to_owned);
-        self.ask(&Request::Exec(words.collect()))
+        self.run(words.collect())
     }
 
     /// Runs `script` in the guest's shell, as `exec` does a program.
     pub fn sh(&self, script: &str) -> Result<String> {
-        self.ask(&Request::Exec(
-            ["sh", "-c", script].map(str::to_owned).into(),
-        ))
+        self.run(["sh", "-c", script].map(str::to_owned).into())
+    }
+
+    fn run(&self, command: Vec<String>) -> Result<String> {
+        let words = command.join(" ");
+        let start = Start {
+            command,
+            ..Start::default()
+        };
+        let (status, stdout, stderr) = self.ask(&words, |agent| {
+            let out = agent.run(start)?;
+            let [stdout, stderr] =
+                [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
+            Ok((out.status, stdout, stderr))
+        })?;
+        ensure!(
+            status == Status::Exited(0),
+            "{words}: {status:?}\n{stdout}{stderr}"
+        );
+        Ok(stdout)
+    }
+
+    /// Asks the guest's agent for what the others here do not.
+    pub const fn agent(&self) -> &Client {
+        &self.agent
     }
 
     /// The name of the guest's block device with serial number `serial`.
@@ -279,11 +305,9 @@ impl Vm {
     /// Has the guest reboot, at once, and waits until it is up again.
     pub fn reboot(&self) -> Result<()> {
         self.timeline.add(Source::Host, "reboot".to_owned());
-        let request = Request::Exec(["reboot", "-f"].map(str::to_owned).into());
-        let mut agent = self.agent.borrow_mut();
-        // The guest is gone before it could answer.
-        writeln!(agent.get_mut(), "{}", serde_json::to_string(&request)?)?;
-        *agent = accept(&self.listener, &mut self.vmm.borrow_mut())?;
+        self.stop("reboot")?;
+        let mut boot = self.boot.borrow_mut();
+        *boot = booted(&self.agent, &mut self.vmm.borrow_mut(), &boot)?;
         self.timeline
             .add(Source::Host, "the guest is up again".to_owned());
         Ok(())
@@ -301,51 +325,43 @@ impl Vm {
     /// Has the guest power off, and omega-vmm exit as it then should.
     pub fn power_off(self) -> Result<()> {
         self.timeline.add(Source::Host, "power off".to_owned());
-        // The guest powers off once the agent exits.
-        self.agent.borrow().get_ref().shutdown(Shutdown::Both)?;
+        self.stop("poweroff")?;
         let status = self.exited(PATIENCE)?.context("the guest is still on")?;
         ensure!(status.success(), "omega-vmm: {status}");
         self.done.set(true);
         Ok(())
     }
 
-    fn ask(&self, request: &Request) -> Result<String> {
-        let reply = self.answer(request).map_err(|e| {
-            self.lost.set(true);
-            e.context(format!("{request:?}"))
-        })?;
-        let shown = match &reply {
-            Ok(text) => format!("{text:?}"),
-            Err(why) => why.clone(),
+    /// Runs `program`, which stops the guest at once.
+    fn stop(&self, program: &str) -> Result<()> {
+        let start = Start {
+            command: [program, "-f"].map(str::to_owned).into(),
+            ..Start::default()
         };
-        self.timeline
-            .add(Source::Guest, format!("{request:?}: {shown}"));
-        reply.map_err(|why| anyhow!(why))
+        match self.agent.start(start) {
+            // The guest may be gone before it could answer.
+            Ok(_) | Err(ClientError::Lost(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// The guest's answer to `request`; an error if there is none.
-    fn answer(&self, request: &Request) -> Result<Reply> {
-        let mut agent = self.agent.borrow_mut();
-        let sent = writeln!(agent.get_mut(), "{}", serde_json::to_string(request)?);
-        let deadline = Instant::now() + self.patience;
-        let mut line = Vec::new();
-        while sent.is_ok() && !line.ends_with(b"\n") {
-            match agent.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if Instant::now() > deadline || self.vmm.borrow_mut().try_wait()?.is_some() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
+    /// Does `ask`, which `what` says, of the guest.
+    fn ask<T, F>(&self, what: &str, ask: F) -> Result<T>
+    where
+        T: Debug,
+        F: FnOnce(&Client) -> Result<T, ClientError>,
+    {
+        let answer = ask(&self.agent);
+        if let Err(ClientError::Lost(_)) = answer {
+            self.lost.set(true);
+            return Err(self.fate()?.context(what.to_owned()));
         }
-        if line.ends_with(b"\n") {
-            Ok(serde_json::from_slice(&line)?)
-        } else {
-            Err(self.fate()?)
-        }
+        let shown = match &answer {
+            Ok(answer) => format!("{answer:?}"),
+            Err(why) => why.to_string(),
+        };
+        self.timeline.add(Source::Guest, format!("{what}: {shown}"));
+        Ok(answer?)
     }
 
     /// What became of a guest that does not answer. Its connection may end
@@ -391,20 +407,18 @@ fn finish(vmm: &mut Child, readers: Vec<JoinHandle<()>>) {
     }
 }
 
-/// The connection of the guest that `vmm` boots.
-fn accept(listener: &UnixListener, vmm: &mut Child) -> Result<BufReader<UnixStream>> {
+/// Waits for the agent of the guest that `vmm` boots; the ID of its boot,
+/// which is not the one `before`.
+fn booted(agent: &Client, vmm: &mut Child, before: &str) -> Result<String> {
     let deadline = Instant::now() + PATIENCE;
+    // Until the guest has a driver for its vsock, nothing answers at all.
+    let mut hello = agent.clone();
+    hello.set_patience(Some(HELLO));
     loop {
-        match listener.accept() {
-            Ok((agent, _)) => {
-                // On macOS it is as the listener is.
-                agent.set_nonblocking(false)?;
-                // There too, the end of a blocking read can be missed.
-                agent.set_read_timeout(Some(TICK))?;
-                return Ok(BufReader::new(agent));
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
+        match hello.boot_id() {
+            Ok(boot) if boot != before => return Ok(boot),
+            Err(e @ ClientError::Refused(_)) => return Err(e.into()),
+            Ok(_) | Err(_) => {}
         }
         if let Some(status) = vmm.try_wait()? {
             bail!("omega-vmm exited before the guest was up: {status}");

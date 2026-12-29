@@ -1,6 +1,7 @@
 //! Tests that boot guests, a module for each thing tested.
 
 mod aer;
+mod agent;
 mod clock;
 mod disk;
 mod guest_lost;

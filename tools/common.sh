@@ -112,6 +112,8 @@ install_modules() {
 
 # Directory $1 as an initramfs, $2.
 initramfs() {
+    # It is the guest's /, and mktemp keeps other users out.
+    chmod 755 "$1"
     mkdir -p "$(dirname "$2")"
     if [[ $(uname) == Darwin ]]; then
         # The guest's busybox does not run here.

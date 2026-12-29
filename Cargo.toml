@@ -11,11 +11,12 @@ publish = false
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 disk-io = { path = "crates/disk-io" }
-e2e-agent = { path = "crates/e2e-agent" }
 e2e-harness = { path = "crates/e2e-harness" }
 e2e-protocol = { path = "crates/e2e-protocol" }
 env_logger = "0.11.13"
 event = { path = "crates/event" }
+guest-agent = { path = "crates/guest-agent" }
+guest-client = { path = "crates/guest-client" }
 guest-ram = { path = "crates/guest-ram" }
 hypervisor = { path = "crates/hypervisor" }
 io-uring = "0.7.17"

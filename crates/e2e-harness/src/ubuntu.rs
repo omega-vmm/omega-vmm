@@ -1,5 +1,5 @@
 //! Ubuntu's cloud image, as `tools/fetch.sh ubuntu` gives it, with
-//! cloud-init to start `e2e-agent`.
+//! cloud-init to start `guest-agent`.
 
 use anyhow::{Context, Result, ensure};
 use std::fs;
@@ -12,15 +12,12 @@ pub(crate) const CMDLINE: &str = "console=ttyS0 root=LABEL=cloudimg-rootfs ro pa
     iommu.strict=1 systemd.mask=systemd-networkd-wait-online.service \
     systemd.mask=serial-getty@ttyS0.service";
 
-/// Once the agent exits it powers off, as the guest image's init does, and
-/// stops no service, for the disk is thrown away. A seed made on macOS
-/// loses the agent's mode.
+/// A seed made on macOS loses the agent's mode.
 const USER_DATA: &str = "#cloud-config
 runcmd:
   - mount -o ro LABEL=cidata /mnt
-  - install -m 755 /mnt/e2e-agent /usr/local/bin/
-  - e2e-agent
-  - systemctl poweroff --force
+  - install -m 755 /mnt/guest-agent /usr/local/bin/
+  - guest-agent
 ";
 
 /// Makes in `dir` a copy of the disk in `image`, and a seed disk for
@@ -40,8 +37,8 @@ pub(crate) fn disks(image: &Path, build: &Path, dir: &Path) -> Result<String> {
     fs::create_dir_all(&files)?;
     fs::write(files.join("user-data"), USER_DATA)?;
     fs::write(files.join("meta-data"), "instance-id: e2e\n")?;
-    fs::copy(build.join("e2e-agent"), files.join("e2e-agent"))
-        .context("build/e2e-agent, which `cargo xtask guest` makes")?;
+    fs::copy(build.join("guest-agent"), files.join("guest-agent"))
+        .context("build/guest-agent, which `cargo xtask guest` makes")?;
     let seed = dir.join("seed.iso");
     let mut iso;
     if cfg!(target_os = "macos") {

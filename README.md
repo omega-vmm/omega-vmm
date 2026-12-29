@@ -101,6 +101,7 @@ The crates are in [`crates/`](crates), each in a directory of its name:
 | `nvme-spec` | NVMe definitions |
 | `metrics` | Counters, histograms and Prometheus's text format |
 | `event`, `tap`, `unix-socket`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, sockets, guest RAM, disk I/O, seccomp filters |
+| `guest-agent`, `guest-client` | What runs programs and moves files in a guest for the host, over vsock, and the host's side of it |
 | `e2e-*` | End-to-end tests |
 
 A crate's suffix is its role: `-spec` has a standard's definitions, `-device` a
