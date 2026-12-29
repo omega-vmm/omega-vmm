@@ -2,34 +2,44 @@ use crate::function::{Functions, memory};
 use crate::router::{Event, Router};
 use log::warn;
 use pci::config_space::{copy_lanes, lanes};
-use pci::dma::Requester;
+use pci::dma::{Readers, Requester};
 use pci::{Access, Bdf, ConfigRequest, MsiSender};
-use pci_fabric::routing::Routing;
-use pci_fabric::{ErrorMessage, PciDevice};
+use pci_fabric::routing::Current;
+use pci_fabric::{ErrorMessage, Peer};
 use pci_spec::{self as spec, sriov};
 use pcie_link::tlp::{self, Completion, CplStatus, Request};
 use pcie_link::{Addr, DownstreamPort};
 use std::collections::BTreeSet;
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use vm_memory::GuestMemoryMmap;
 
 /// How long a device that is still starting has to listen.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The device at the far end of a link, as the hierarchy sees it.
+/// The device at the far end of a link, as the hierarchy sees it. Nothing
+/// is locked while a request waits for it.
 #[derive(Debug)]
 pub struct LinkDevice {
     addr: Addr,
-    link: Arc<DownstreamPort>,
+    pub(crate) link: Arc<DownstreamPort>,
     ram: GuestMemoryMmap,
     /// The function numbers of the PFs: 0, and those the guest has found.
-    pfs: BTreeSet<u8>,
+    pfs: Mutex<BTreeSet<u8>>,
     functions: Arc<Functions>,
+    /// How often the VFs have been read, or disabled by a reset, and which
+    /// of those `functions` has: reads take turns to begin, not to end.
+    vfs_read: AtomicU64,
+    vfs_known: Mutex<u64>,
     /// The Error Messages the device has sent, yet to be routed.
     errors: Arc<Mutex<Vec<ErrorMessage>>>,
+    /// Its requests that reach memory.
+    serving: Arc<Readers>,
+    /// For one thread at a time to wait for them.
+    settling: Mutex<()>,
 }
 
 impl LinkDevice {
@@ -42,14 +52,15 @@ impl LinkDevice {
         msi_sender: MsiSender,
         ram: &GuestMemoryMmap,
         msi: RangeInclusive<u64>,
-        routing: Arc<RwLock<Routing>>,
+        routing: Arc<Current>,
         events: Box<dyn Fn(Event) + Send>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Arc<Self>> {
         let functions = Arc::new(Functions::default());
         let errors = Arc::default();
         let this = Arc::new(OnceLock::new());
+        let serving = Arc::default();
         let up = Router {
-            link: Arc::clone(&this),
+            device: Arc::clone(&this),
             routing,
             functions: Arc::clone(&functions),
             ram: ram.clone(),
@@ -57,20 +68,27 @@ impl LinkDevice {
             msi,
             errors: Arc::clone(&errors),
             events,
+            serving: Arc::clone(&serving),
+            in_flight: None,
         };
         let link = DownstreamPort::connect(&addr, CONNECT_TIMEOUT, up)
             .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;
         let link = Arc::new(link);
-        this.set(Arc::downgrade(&link)).expect("a new link");
         (functions.write().unwrap()).insert(0, memory(ram, &link));
-        Ok(Self {
+        let device = Arc::new(Self {
             addr,
             link,
             ram: ram.clone(),
-            pfs: BTreeSet::from([0]),
+            pfs: Mutex::new(BTreeSet::from([0])),
             functions,
+            vfs_read: AtomicU64::new(0),
+            vfs_known: Mutex::new(0),
             errors,
-        })
+            serving,
+            settling: Mutex::new(()),
+        });
+        this.set(Arc::downgrade(&device)).expect("a new link");
+        Ok(device)
     }
 
     fn cfg_read(&self, bdf: Bdf, reg: u16) -> u32 {
@@ -100,10 +118,18 @@ impl LinkDevice {
     /// Gives each enabled VF guest memory of its own, and takes it from
     /// each VF that is gone.
     fn sync_vfs(&self, bus: u8) {
-        let pfs = self.pfs.iter().map(|&devfn| Bdf { bus, devfn });
-        let vfs: Vec<u8> = pfs.flat_map(|pf| self.vfs(pf)).collect();
+        let read = self.vfs_read.fetch_add(1, Ordering::Relaxed) + 1;
+        let pfs = self.pfs.lock().unwrap().clone();
+        let at = pfs.iter().map(|&devfn| Bdf { bus, devfn });
+        let vfs: Vec<u8> = at.flat_map(|pf| self.vfs(pf)).collect();
+        let mut known = self.vfs_known.lock().unwrap();
+        if read < *known {
+            // Another vCPU's write came after, and it has read them since.
+            return;
+        }
+        *known = read;
         let mut functions = self.functions.write().unwrap();
-        functions.retain(|f, _| self.pfs.contains(f) || vfs.contains(f));
+        functions.retain(|f, _| pfs.contains(f) || vfs.contains(f));
         for f in vfs {
             functions
                 .entry(f)
@@ -124,8 +150,8 @@ impl LinkDevice {
     }
 }
 
-impl PciDevice for LinkDevice {
-    fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+impl Peer for LinkDevice {
+    fn config_request(&self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool {
         let ConfigRequest::Type0 { bus, function } = to else {
             return false;
         };
@@ -142,7 +168,7 @@ impl PciDevice for LinkDevice {
                 };
                 let dw = cpl.data.first().copied().unwrap_or(!0);
                 // A VF's IDs read all ones, so a function with any is a PF.
-                if reg == spec::ID && dw != !0 && self.pfs.insert(function) {
+                if reg == spec::ID && dw != !0 && self.pfs.lock().unwrap().insert(function) {
                     let memory = memory(&self.ram, &self.link);
                     self.functions.write().unwrap().insert(function, memory);
                 }
@@ -152,7 +178,8 @@ impl PciDevice for LinkDevice {
             Access::Write(data) => {
                 let data = lanes(off, data).0;
                 let done = self.request(&Request::CfgWr { bdf, reg, be, data });
-                if done.is_some() && self.pfs.contains(&function) && reg >= spec::EXT_CAPS {
+                let pf = self.pfs.lock().unwrap().contains(&function);
+                if done.is_some() && pf && reg >= spec::EXT_CAPS {
                     self.sync_vfs(bus);
                 }
                 done.is_some()
@@ -160,9 +187,8 @@ impl PciDevice for LinkDevice {
         }
     }
 
-    /// The port forwards only what is below it, and the device on its link
-    /// takes it all: reads it does not claim complete as all ones.
-    fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
+    /// Reads the device does not claim complete as all ones.
+    fn memory_request(&self, addr: u64, mut access: Access<'_>) {
         for (at, bytes) in tlp::pages(addr, access.size()) {
             match &mut access {
                 Access::Read(data) => {
@@ -179,27 +205,48 @@ impl PciDevice for LinkDevice {
                 }
             }
         }
-        true
     }
 
-    fn reset(&mut self) {
-        if let Err(e) = self.link.reset() {
-            warn!("{}: reset: {e}", self.addr);
-        }
-        let mut functions = self.functions.write().unwrap();
-        functions.retain(|f, _| self.pfs.contains(f));
+    fn forward(&self, tlp: Vec<u32>) -> io::Result<()> {
+        self.link.forward(tlp)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.link.is_closed()
+    }
+
+    fn close(&self) {
+        self.link.close();
+    }
+
+    /// Which disables the VFs.
+    fn begin_reset(&self) {
+        self.link.begin_reset();
+        let mut known = self.vfs_known.lock().unwrap();
+        *known = self.vfs_read.fetch_add(1, Ordering::Relaxed) + 1;
+        let pfs = self.pfs.lock().unwrap().clone();
+        (self.functions.write().unwrap()).retain(|f, _| pfs.contains(f));
         self.errors.lock().unwrap().clear();
     }
 
-    fn present(&self) -> bool {
-        !self.link.is_closed()
+    fn send_reset(&self) {
+        if let Err(e) = self.link.send_reset() {
+            warn!("{}: reset: {e}", self.addr);
+        }
     }
 
-    fn link(&self) -> Option<Arc<DownstreamPort>> {
-        Some(Arc::clone(&self.link))
+    fn await_reset(&self) {
+        if let Err(e) = self.link.await_reset() {
+            warn!("{}: reset: {e}", self.addr);
+        }
     }
 
-    fn route_errors(&mut self, _at: Bdf, out: &mut Vec<ErrorMessage>) {
+    fn settle(&self) {
+        let _settling = self.settling.lock().unwrap();
+        self.serving.synchronize();
+    }
+
+    fn take_errors(&self, out: &mut Vec<ErrorMessage>) {
         out.append(&mut self.errors.lock().unwrap());
     }
 

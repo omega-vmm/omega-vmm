@@ -2,7 +2,7 @@ use super::aer::{Aer, ErrorMessage};
 use super::routing;
 use log::warn;
 use pci::config_space::{ConfigSpace, PciId, PortType};
-use pci::{Access, Bdf, ConfigRequest};
+use pci::{Access, Bdf};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;
@@ -96,10 +96,6 @@ impl Bridge {
         last
     }
 
-    pub(super) fn forwards(&self, addr: u64) -> bool {
-        self.windows().iter().any(|w| w.contains(&addr))
-    }
-
     /// The memory and prefetchable memory windows.
     fn windows(&self) -> Vec<RangeInclusive<u64>> {
         if !self.cfg.mem_enabled() {
@@ -124,6 +120,7 @@ impl Bridge {
             windows: self.windows(),
             buses: self.buses(),
             bus_master: self.bus_master(),
+            ari: self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0,
         }
     }
 
@@ -143,22 +140,5 @@ impl Bridge {
 
     fn secondary_bus_reset(&self) -> bool {
         self.cfg.u32(spec::BRIDGE_CONTROL) & spec::BRIDGE_SBR != 0
-    }
-
-    /// How `bdf` crosses the link below: the device on it is device 0
-    /// unless ARI makes its device number part of the function number.
-    pub(super) fn route(&self, bdf: Bdf) -> Option<ConfigRequest> {
-        let buses = self.buses()?;
-        if bdf.bus == *buses.start() {
-            let ari = self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0;
-            (bdf.devfn < 8 || ari).then_some(ConfigRequest::Type0 {
-                bus: bdf.bus,
-                function: bdf.devfn,
-            })
-        } else {
-            buses
-                .contains(&bdf.bus)
-                .then_some(ConfigRequest::Type1(bdf))
-        }
     }
 }

@@ -1,28 +1,82 @@
 use crate::bus::Bus;
 use crate::port::{Port, Status};
-use crate::routing::Routing;
+use crate::routing::{Current, Root, Routing, Target};
 use crate::{HOST_BRIDGE, Node, PciDevice};
-use metrics::{Count, Value};
 use pci::config_space::ConfigSpace;
-use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell};
+use pci::{Access, Bdf, ConfigRequest};
 use std::fmt::{self, Debug};
-use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut, Range, RangeInclusive};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The Root Complex: the configuration mechanisms that reach every bus, the
+/// memory routing down from the CPU, and the hierarchy they reach.
+///
+/// Any thread may have it carry out a CPU's access. An access goes to its
+/// device by the routing current as it begins, and locks that device alone;
+/// one that is on a link is not locked, as it may never answer. Only a
+/// bridge's configuration locks the hierarchy, and nothing waits for a link
+/// while it is locked.
+#[derive(Debug)]
+pub struct RootComplex<C = ()> {
+    hierarchy: Mutex<Hierarchy<C>>,
+    routing: Arc<Current>,
+    cf8: AtomicU32,
+    ecam: Range<u64>,
+}
+
+/// The hierarchy, being changed. As this drops, what it has become takes
+/// effect: requests route by it, and those of devices that no longer may
+/// make them have ended.
+#[derive(Debug)]
+pub struct Change<'a, C: Debug + Send + 'static = ()> {
+    /// Until this drops.
+    hierarchy: Option<MutexGuard<'a, Hierarchy<C>>>,
+    routing: &'a Current,
+}
+
+impl<C: Debug + Send + 'static> Deref for Change<'_, C> {
+    type Target = Hierarchy<C>;
+
+    fn deref(&self) -> &Hierarchy<C> {
+        self.hierarchy.as_ref().expect("not dropped")
+    }
+}
+
+impl<C: Debug + Send + 'static> DerefMut for Change<'_, C> {
+    fn deref_mut(&mut self) -> &mut Hierarchy<C> {
+        self.hierarchy.as_mut().expect("not dropped")
+    }
+}
+
+impl<C: Debug + Send + 'static> Drop for Change<'_, C> {
+    fn drop(&mut self) {
+        let Some(mut hierarchy) = self.hierarchy.take() else {
+            return;
+        };
+        let before = self.routing.set(hierarchy.routing());
+        before.links().iter().for_each(|l| l.settle());
+        hierarchy.set_forwarded();
+        drop(hierarchy);
+        // Which waits for room on the link.
+        self.routing
+            .get()
+            .links()
+            .iter()
+            .for_each(|l| l.send_reset());
+    }
+}
 
 /// The host bridges, one for each NUMA node with a root port, each with
-/// its root bus; the configuration mechanisms that reach every bus; and
-/// the memory routing down from the CPU.
+/// its root bus.
 ///
 /// The host bridges are in node order. Node 0's root bus is bus 0; each
 /// other's is numbered after the buses below the one before it.
 #[derive(Debug)]
-pub struct RootComplex<C = ()> {
+pub struct Hierarchy<C = ()> {
     roots: Vec<RootBus<C>>,
     /// The last bus numbered.
     last: u8,
-    cf8: u32,
-    ecam: Range<u64>,
 }
 
 /// Why the hierarchy cannot be as asked.
@@ -56,6 +110,108 @@ struct RootBus<C> {
 impl<C: Debug + Send + 'static> RootComplex<C> {
     /// Node 0's host bridge alone, with ECAM at `ecam`.
     pub fn new(ecam: Range<u64>) -> Self {
+        let hierarchy = Hierarchy::new();
+        let routing = Current::default();
+        routing.set(hierarchy.routing());
+        Self {
+            hierarchy: Mutex::new(hierarchy),
+            routing: Arc::new(routing),
+            cf8: AtomicU32::new(0),
+            ecam,
+        }
+    }
+
+    /// How requests route.
+    pub const fn routing(&self) -> &Arc<Current> {
+        &self.routing
+    }
+
+    /// The hierarchy as it is.
+    pub fn hierarchy(&self) -> impl Deref<Target = Hierarchy<C>> {
+        self.hierarchy.lock().unwrap()
+    }
+
+    /// The hierarchy, to change.
+    pub fn change(&self) -> Change<'_, C> {
+        Change {
+            hierarchy: Some(self.hierarchy.lock().unwrap()),
+            routing: &self.routing,
+        }
+    }
+
+    /// Resets every device; the buses are to be numbered again.
+    pub fn reset(&self) {
+        self.cf8.store(0, Ordering::Relaxed);
+        self.change().reset();
+        for link in self.routing.get().links() {
+            link.await_reset();
+        }
+    }
+
+    /// Delivers the Error Messages that ports have sent to the root ports
+    /// above them. Those of integrated endpoints are lost: there is no
+    /// Root Complex Event Collector.
+    pub fn route_errors(&self) {
+        self.hierarchy.lock().unwrap().route_errors();
+    }
+
+    fn config_request(&self, bdf: Bdf, reg: u16, access: Access<'_>) {
+        let mut access = access.truncate(4 - usize::from(reg & 3));
+        let target = self.routing.get().config(bdf);
+        let claimed = target.is_some_and(|target| match target {
+            Target::Bridge if access.is_write() => {
+                (self.change()).config_request(bdf, reg, access.reborrow())
+            }
+            Target::Bridge => {
+                let mut hierarchy = self.hierarchy.lock().unwrap();
+                hierarchy.config_request(bdf, reg, access.reborrow())
+            }
+            Target::Device(slot, to) => slot
+                .with(|d| d.config_request(to, reg, access.reborrow()))
+                .unwrap_or(false),
+            Target::Link(link, to) => link.config_request(to, reg, access.reborrow()),
+        });
+        if !claimed {
+            access.unclaimed();
+        }
+    }
+
+    /// A CPU memory access: ECAM, or memory below a root port.
+    pub fn mmio(&self, addr: u64, mut access: Access<'_>) {
+        if self.ecam.contains(&addr) {
+            let off = addr - self.ecam.start;
+            let bdf = Bdf::from_id((off >> 12) as u16);
+            self.config_request(bdf, (off & 0xfff) as u16, access);
+        } else if !(self.routing.get()).memory_request(addr, access.reborrow()) {
+            access.unclaimed();
+        }
+    }
+
+    /// Configuration Mechanism #1: `CONFIG_ADDRESS` at 0xcf8, `CONFIG_DATA` at
+    /// 0xcfc.
+    pub fn pio(&self, port: u16, access: Access<'_>) {
+        let cf8 = self.cf8.load(Ordering::Relaxed);
+        let enabled = cf8 & 1 << 31 != 0;
+        match (port, access) {
+            (0xcf8, Access::Read(data)) if data.len() == 4 => {
+                data.copy_from_slice(&cf8.to_le_bytes());
+            }
+            (0xcf8, Access::Write(data)) if data.len() == 4 => {
+                let data = data.try_into().unwrap();
+                self.cf8.store(u32::from_le_bytes(data), Ordering::Relaxed);
+            }
+            (0xcfc..=0xcff, access) if enabled => {
+                let bdf = Bdf::from_id((cf8 >> 8) as u16);
+                let reg = (cf8 & 0xfc | cf8 >> 16 & 0xf00) as u16 | (port & 3);
+                self.config_request(bdf, reg, access);
+            }
+            (_, access) => access.unclaimed(),
+        }
+    }
+}
+
+impl<C: Debug + Send + 'static> Hierarchy<C> {
+    fn new() -> Self {
         let host = ConfigSpace::endpoint(HOST_BRIDGE, 0, 0);
         let bus0 = RootBus {
             node: 0,
@@ -65,9 +221,13 @@ impl<C: Debug + Send + 'static> RootComplex<C> {
         Self {
             roots: vec![bus0],
             last: 0,
-            cf8: 0,
-            ecam,
         }
+    }
+
+    /// Removes every device but node 0's host bridge.
+    pub fn clear(&mut self) {
+        let was = std::mem::replace(self, Self::new());
+        was.roots.into_iter().for_each(|r| r.bus.remove());
     }
 
     /// Puts `node` in the next device number on NUMA node `numa`'s root bus,
@@ -94,9 +254,7 @@ impl<C: Debug + Send + 'static> RootComplex<C> {
         Ok(n as u8)
     }
 
-    /// Resets every device; the buses are to be numbered again.
-    pub fn reset(&mut self) {
-        self.cf8 = 0;
+    fn reset(&mut self) {
         self.roots.iter_mut().for_each(|r| r.bus.reset());
     }
 
@@ -133,58 +291,18 @@ impl<C: Debug + Send + 'static> RootComplex<C> {
             .collect()
     }
 
-    fn config_request(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) {
-        let mut access = access.truncate(4 - usize::from(reg & 3));
-        let write = access.is_write();
+    /// A configuration request for a bridge; false if there is none.
+    fn config_request(&mut self, bdf: Bdf, reg: u16, access: Access<'_>) -> bool {
         let root = (self.roots.iter_mut())
             .filter_map(|r| Some((r.number?, &mut r.bus)))
             .take_while(|&(number, _)| number <= bdf.bus)
             .last();
-        let claimed = root
-            .is_some_and(|(number, bus)| bus.config_request(number, bdf, reg, access.reborrow()));
-        if !claimed {
-            access.unclaimed();
-        }
-        if write {
-            self.roots
-                .iter_mut()
-                .for_each(|r| r.bus.set_forwarded(true));
-        }
+        root.is_some_and(|(number, bus)| bus.config_request(number, bdf, reg, access))
     }
 
-    /// A CPU memory access: ECAM, or memory below a root port.
-    pub fn mmio(&mut self, addr: u64, mut access: Access<'_>) {
-        if self.ecam.contains(&addr) {
-            let off = addr - self.ecam.start;
-            let bdf = Bdf::from_id((off >> 12) as u16);
-            self.config_request(bdf, (off & 0xfff) as u16, access);
-        } else if !self
-            .roots
-            .iter_mut()
-            .any(|r| r.bus.memory_request(addr, access.reborrow()))
-        {
-            access.unclaimed();
-        }
-    }
-
-    /// Configuration Mechanism #1: `CONFIG_ADDRESS` at 0xcf8, `CONFIG_DATA` at
-    /// 0xcfc.
-    pub fn pio(&mut self, port: u16, access: Access<'_>) {
-        let enabled = self.cf8 & 1 << 31 != 0;
-        match (port, access) {
-            (0xcf8, Access::Read(data)) if data.len() == 4 => {
-                data.copy_from_slice(&self.cf8.to_le_bytes());
-            }
-            (0xcf8, Access::Write(data)) if data.len() == 4 => {
-                self.cf8 = u32::from_le_bytes(data.try_into().unwrap());
-            }
-            (0xcfc..=0xcff, access) if enabled => {
-                let bdf = Bdf::from_id((self.cf8 >> 8) as u16);
-                let reg = (self.cf8 & 0xfc | self.cf8 >> 16 & 0xf00) as u16 | (port & 3);
-                self.config_request(bdf, reg, access);
-            }
-            (_, access) => access.unclaimed(),
-        }
+    /// Tells each device whether the ports above it are bus masters.
+    fn set_forwarded(&mut self) {
+        (self.roots.iter_mut()).for_each(|r| r.bus.set_forwarded(true));
     }
 
     pub fn port(&self, id: &str) -> Option<&Port<C>> {
@@ -195,10 +313,7 @@ impl<C: Debug + Send + 'static> RootComplex<C> {
         self.roots.iter_mut().find_map(|r| r.bus.port_mut(id))
     }
 
-    /// Delivers the Error Messages that ports have sent to the root ports
-    /// above them. Those of integrated endpoints are lost: there is no
-    /// Root Complex Event Collector.
-    pub fn route_errors(&mut self) {
+    fn route_errors(&mut self) {
         let mut lost = Vec::new();
         for root in &mut self.roots {
             if let Some(number) = root.number {
@@ -211,56 +326,31 @@ impl<C: Debug + Send + 'static> RootComplex<C> {
         self.roots.iter().flat_map(|r| &r.bus.0)
     }
 
-    pub fn doorbells(&self) -> Vec<Doorbell> {
-        let mut out = Vec::new();
-        self.roots.iter().for_each(|r| r.bus.doorbells(&mut out));
-        out
-    }
-
     /// The buses below each root port whose requests an IOMMU translates.
     pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
         let ports = self.devices().filter(|d| d.iommu());
         ports.filter_map(Node::buses).collect()
     }
 
-    /// The devices on the numbered root buses, by address, whose requests
-    /// an IOMMU translates.
-    fn translating(&self) -> impl Iterator<Item = (Bdf, &Node<C>)> {
-        (self.roots.iter())
-            .filter_map(|r| Some(r.bus.devices(r.number?)))
-            .flatten()
-            .filter(|(_, d)| d.iommu())
-    }
-
     /// The root ports whose requests an IOMMU translates.
     pub fn iommu_ports(&self) -> Vec<Bdf> {
-        self.translating().map(|(at, _)| at).collect()
+        (self.roots.iter())
+            .filter_map(|r| Some((r.number?, &r.bus.0)))
+            .flat_map(|(bus, devices)| {
+                let at = move |i: usize| Bdf::new(bus, i as u8, 0);
+                (devices.iter().enumerate())
+                    .filter(|(_, d)| d.iommu())
+                    .map(move |(i, _)| at(i))
+            })
+            .collect()
     }
 
-    /// The functions whose requests an IOMMU translates.
-    pub fn translated(&self) -> Vec<(Bdf, Arc<Requester>)> {
-        let mut out = Vec::new();
-        for (at, d) in self.translating() {
-            d.device().requesters(at, &mut out);
-        }
-        out
-    }
-
-    /// How requests and completions from below the root ports route.
-    pub fn routing(&self) -> Routing {
-        Routing::new(self.devices().filter_map(Node::routing).collect())
-    }
-
-    /// What every device has counted.
-    pub fn counts(&self) -> Vec<Count> {
-        let mut out = Vec::new();
-        self.roots.iter().for_each(|r| r.bus.counts(&mut out));
-        out.extend(self.translated().iter().map(|(at, requester)| Count {
-            name: "iommu_dma_refused_total",
-            labels: vec![("function", format!("0000:{at}"))],
-            value: Value::Total(requester.refused()),
-        }));
-        out
+    fn routing(&self) -> Routing {
+        let root = |r: &RootBus<C>| Root {
+            number: r.number,
+            devices: r.bus.routing(),
+        };
+        Routing::from_roots(self.roots.iter().map(root).collect())
     }
 
     pub fn ports(&self) -> Vec<Status> {

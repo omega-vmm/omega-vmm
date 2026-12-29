@@ -1,12 +1,11 @@
-use crate::ErrorMessage;
 use metrics::Count;
 use pci::dma::Requester;
 use pci::{Access, Bdf, ConfigRequest, Doorbell};
-use pcie_link::DownstreamPort;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// A device on the downstream end of a link, or on bus 0.
+/// A device on the downstream end of a link, or on bus 0, which answers in
+/// little time.
 pub trait PciDevice: Send + fmt::Debug {
     /// False is an Unsupported Request.
     fn config_request(&mut self, to: ConfigRequest, off: u16, access: Access<'_>) -> bool;
@@ -14,27 +13,35 @@ pub trait PciDevice: Send + fmt::Debug {
     fn memory_request(&mut self, addr: u64, access: Access<'_>) -> bool;
     /// Conventional Reset: power cycle, hot reset or secondary bus reset.
     fn reset(&mut self) {}
-    /// False once the device is gone without being unplugged, as when the
-    /// far end of its link closes.
-    fn present(&self) -> bool {
-        true
-    }
     /// Appends each doorbell that a memory write from the CPU would reach.
     fn doorbells(&self, _out: &mut Vec<Doorbell>) {}
-    /// Appends each function at or below this device, which is at `at`,
-    /// that masters DMA, by its Requester ID.
+    /// Appends each function of this device, which is at `at`, that masters
+    /// DMA, by its Requester ID.
     fn requesters(&self, _at: Bdf, _out: &mut Vec<(Bdf, Arc<Requester>)>) {}
     /// Says whether the ports above forward requests from this device: each
     /// is a bus master.
     fn set_forwarded(&mut self, _forwarded: bool) {}
-    /// The link the device is at the far end of, if it is: requests from
-    /// other links route to it.
-    fn link(&self) -> Option<Arc<DownstreamPort>> {
-        None
-    }
-    /// Routes the Error Messages at or below this device, which is at
-    /// `at`, toward the Root Complex: appends those it sends upstream.
-    fn route_errors(&mut self, _at: Bdf, _out: &mut Vec<ErrorMessage>) {}
-    /// Appends what this device and those below have counted.
+    /// Appends what this device has counted.
     fn counts(&self, _out: &mut Vec<Count>) {}
+}
+
+/// Where a device is, for as long as anything may reach for it: once it is
+/// removed, nothing is there.
+#[derive(Debug)]
+pub struct Slot(Mutex<Option<Box<dyn PciDevice>>>);
+
+impl Slot {
+    pub(crate) fn new(device: Box<dyn PciDevice>) -> Self {
+        Self(Mutex::new(Some(device)))
+    }
+
+    /// One access of the device at a time; None if it has been removed.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut (dyn PciDevice + 'static)) -> R) -> Option<R> {
+        self.0.lock().unwrap().as_deref_mut().map(f)
+    }
+
+    /// Drops the device, once the access of it in progress is done.
+    pub(crate) fn remove(&self) {
+        *self.0.lock().unwrap() = None;
+    }
 }

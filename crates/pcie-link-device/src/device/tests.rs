@@ -1,7 +1,7 @@
 use super::*;
 use pci::dma::{self, Mapping, Translations, Walker};
 use pci::{Bdf, recording_msi_sender};
-use pci_fabric::routing::{AcsViolation, Bridge, Node};
+use pci_fabric::routing::{AcsViolation, Bridge, Node, Routing};
 use pci_spec::acs;
 use pci_spec::aer::Severity;
 use pci_spec::ats::Translation;
@@ -10,7 +10,8 @@ use pcie_link::tlp::DeviceRequest;
 use pcie_link::{Addr, Message, ROOT};
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::RwLock;
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use vm_memory::{Bytes, GuestAddress, Permissions};
@@ -133,15 +134,18 @@ fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below
             windows,
             buses: Some(buses),
             bus_master: true,
+            ari: false,
         },
         acs: 0,
         iommu: false,
         below: Some(Box::new(below)),
+        unlinked: None,
+        errors: Arc::default(),
     }
 }
 
 /// Connects to the device at `addr`, below a root port of its own.
-fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> LinkDevice {
+fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> Arc<LinkDevice> {
     let routing = Arc::default();
     let d = LinkDevice::connect(
         addr,
@@ -152,15 +156,21 @@ fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> Link
         Box::new(|_| ()),
     )
     .unwrap();
-    let below = Node::Link(d.link().unwrap());
-    *routing.write().unwrap() = Routing::new(vec![root_port(1..=1, Vec::new(), below)]);
+    let below = Node::Link(Arc::<LinkDevice>::clone(&d));
+    routing.set(Routing::new(vec![root_port(1..=1, Vec::new(), below)]));
     d
 }
 
-fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, pci::Msis) {
+fn connect(ram: &GuestMemoryMmap) -> (Arc<LinkDevice>, Receiver<Request>, pci::Msis) {
     let (addr, sent) = device();
     let (msi_sender, msis) = recording_msi_sender();
     (link_device(addr, ram, msi_sender), sent, msis)
+}
+
+fn reset(d: &LinkDevice) {
+    d.begin_reset();
+    d.send_reset();
+    d.await_reset();
 }
 
 fn received(sent: &Receiver<Request>, n: usize) -> Vec<Request> {
@@ -169,7 +179,7 @@ fn received(sent: &Receiver<Request>, n: usize) -> Vec<Request> {
 
 #[test]
 fn configuration_requests_name_the_function_and_lanes() {
-    let (mut d, sent, _) = connect(&ram());
+    let (d, sent, _) = connect(&ram());
     let mut b = [0; 2];
     let to = function(3);
     assert!(d.config_request(to, 0x12, Access::Read(&mut b)));
@@ -197,14 +207,14 @@ fn configuration_requests_name_the_function_and_lanes() {
 
 #[test]
 fn an_access_is_one_request() {
-    let (mut d, sent, _) = connect(&ram());
+    let (d, sent, _) = connect(&ram());
     let mut q = [0; 8];
-    assert!(d.memory_request(0x9000_0000, Access::Read(&mut q)));
+    d.memory_request(0x9000_0000, Access::Read(&mut q));
     assert_eq!(
         u64::from_le_bytes(q),
         u64::from(DATA + 1) << 32 | u64::from(DATA)
     );
-    assert!(d.memory_request(0x9000_0003, Access::Write(&[1, 2])));
+    d.memory_request(0x9000_0003, Access::Write(&[1, 2]));
     assert_eq!(
         received(&sent, 2),
         [
@@ -216,9 +226,9 @@ fn an_access_is_one_request() {
 
 #[test]
 fn a_read_completed_in_parts_is_whole() {
-    let (mut d, sent, _) = connect(&ram());
+    let (d, sent, _) = connect(&ram());
     let mut b = [0; 6];
-    assert!(d.memory_request(0x9000_003e, Access::Read(&mut b)));
+    d.memory_request(0x9000_003e, Access::Read(&mut b));
     let want = [DATA.to_le_bytes(), (DATA + 1).to_le_bytes()].concat();
     assert_eq!(b, want[2..]);
     assert_eq!(received(&sent, 1), [Request::read(0x9000_003e, 6)]);
@@ -226,8 +236,8 @@ fn a_read_completed_in_parts_is_whole() {
 
 #[test]
 fn an_access_across_a_page_is_a_request_on_each_side() {
-    let (mut d, sent, _) = connect(&ram());
-    assert!(d.memory_request(0x9000_0ffc, Access::Write(&[1; 8])));
+    let (d, sent, _) = connect(&ram());
+    d.memory_request(0x9000_0ffc, Access::Write(&[1; 8]));
     assert_eq!(
         received(&sent, 2),
         [
@@ -240,8 +250,8 @@ fn an_access_across_a_page_is_a_request_on_each_side() {
 #[test]
 fn device_writes_reach_memory_and_interrupt() {
     let ram = ram();
-    let (mut d, sent, msis) = connect(&ram);
-    assert!(d.memory_request(KICK, Access::Write(&[0; 4])));
+    let (d, sent, msis) = connect(&ram);
+    d.memory_request(KICK, Access::Write(&[0; 4]));
     sent.recv().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while msis.lock().unwrap().is_empty() {
@@ -250,12 +260,12 @@ fn device_writes_reach_memory_and_interrupt() {
     }
     assert_eq!(*msis.lock().unwrap(), [(*MSI.start(), 7)]);
     assert_eq!(ram.read_obj::<u32>(GuestAddress(DMA)).unwrap(), DATA);
-    d.reset();
+    reset(&d);
 }
 
 #[test]
 fn enabled_vfs_are_requesters_of_their_own() {
-    let (mut d, _sent, _) = connect(&ram());
+    let (d, _sent, _) = connect(&ram());
     let functions = |d: &LinkDevice| {
         let mut out = Vec::new();
         d.requesters(EP, &mut out);
@@ -269,13 +279,13 @@ fn enabled_vfs_are_requesters_of_their_own() {
     let mut out = Vec::new();
     d.requesters(EP, &mut out);
     assert!(!Arc::ptr_eq(&out[1].1, &out[2].1), "VFs translate apart");
-    d.reset();
+    reset(&d);
     assert_eq!(functions(&d), [0], "reset disables the VFs");
 }
 
 #[test]
 fn a_pf_is_a_requester_once_the_guest_finds_it() {
-    let (mut d, _sent, _) = connect(&ram());
+    let (d, _sent, _) = connect(&ram());
     let functions = |d: &LinkDevice| {
         let mut out = Vec::new();
         d.requesters(EP, &mut out);
@@ -288,12 +298,12 @@ fn a_pf_is_a_requester_once_the_guest_finds_it() {
     let enable = sriov::VF_ENABLE.to_le_bytes();
     assert!(d.config_request(function(3), ctrl, Access::Write(&enable)));
     assert_eq!(functions(&d), [0, 1, 2, 3, 4, 5], "each PF's VFs follow it");
-    d.reset();
+    reset(&d);
     assert_eq!(functions(&d), [0, 3], "reset keeps the PFs");
 }
 
 /// A link to `addr`, and what it signals.
-fn watched(addr: Addr) -> (LinkDevice, Receiver<Event>) {
+fn watched(addr: Addr) -> (Arc<LinkDevice>, Receiver<Event>) {
     let (tx, events) = mpsc::channel();
     let (msi_sender, _) = recording_msi_sender();
     let send = Box::new(move |e| tx.send(e).unwrap());
@@ -313,13 +323,13 @@ fn a_device_that_closes_its_link_is_gone() {
     let (d, events) = watched(addr);
     let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(event, Event::Gone));
-    assert!(!d.present());
+    assert!(d.is_closed());
 }
 
 #[test]
 fn a_link_the_port_closes_is_not_a_removal() {
     let (d, events) = watched(device().0);
-    assert!(d.present());
+    assert!(!d.is_closed());
     drop(d);
     assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
 }
@@ -375,7 +385,7 @@ fn translations_come_from_the_functions_mappings() {
     requester.set([mapping]);
     let (msi_sender, _) = recording_msi_sender();
     let mut up = Router {
-        link: Arc::default(),
+        device: Arc::default(),
         routing: Arc::default(),
         functions: Arc::new(RwLock::new(BTreeMap::from([(0, mem)]))),
         ram: ram.clone(),
@@ -383,6 +393,8 @@ fn translations_come_from_the_functions_mappings() {
         msi: MSI,
         errors: Arc::default(),
         events: Box::new(|_| ()),
+        serving: Arc::default(),
+        in_flight: None,
     };
     let mut b = [0; 4];
     assert_eq!(up.translate(EP, 0x10_1000, true), None, "no ATS");
@@ -448,9 +460,9 @@ const WAIT: Duration = Duration::from_secs(5);
 
 /// Devices A and B, on links below one switch.
 struct Peers {
-    routing: Arc<RwLock<Routing>>,
-    a: LinkDevice,
-    b: LinkDevice,
+    routing: Arc<Current>,
+    a: Arc<LinkDevice>,
+    b: Arc<LinkDevice>,
     /// What A sends up its link.
     a_send: mpsc::Sender<Vec<u32>>,
     /// What comes down A's link, and B's.
@@ -463,7 +475,7 @@ struct Peers {
 impl Peers {
     fn new(ram: &GuestMemoryMmap) -> Self {
         let ((a_addr, a_send, a_got), (b_addr, _, b_got)) = (peer(), peer());
-        let routing = Arc::new(RwLock::new(Routing::default()));
+        let routing = Arc::<Current>::default();
         let (tx, events) = mpsc::channel();
         let connect = |addr| {
             let (msi_sender, _) = recording_msi_sender();
@@ -487,22 +499,26 @@ impl Peers {
     /// Routes as if the switch's ports had `acs` on, and the root port an
     /// IOMMU if `iommu`.
     fn route(&self, acs: u32, iommu: bool) {
-        let port = |id: &str, bus, window: RangeInclusive<u64>, d: &LinkDevice| Node::Port {
+        let port = |id: &str, bus, window: RangeInclusive<u64>, d: &Arc<LinkDevice>| Node::Port {
             id: id.to_owned(),
             bridge: Bridge {
                 windows: vec![window],
                 buses: Some(bus..=bus),
                 bus_master: true,
+                ari: false,
             },
             acs,
             iommu: false,
-            below: Some(Box::new(Node::Link(d.link().unwrap()))),
+            below: Some(Box::new(Node::Link(Arc::<LinkDevice>::clone(d)))),
+            unlinked: None,
+            errors: Arc::default(),
         };
         let switch = Node::Switch {
             upstream: Bridge {
                 windows: vec![0xc000_0000..=0xc01f_ffff],
                 buses: Some(1..=3),
                 bus_master: true,
+                ari: false,
             },
             ports: vec![
                 port("sw0.0", 2, 0xc000_0000..=0xc00f_ffff, &self.a),
@@ -513,7 +529,7 @@ impl Peers {
         if let Node::Port { iommu: i, .. } = &mut root {
             *i = iommu;
         }
-        *self.routing.write().unwrap() = Routing::new(vec![root]);
+        self.routing.set(Routing::new(vec![root]));
     }
 
     /// Sends `req` up A's link.
@@ -677,7 +693,7 @@ fn a_read_of_no_bytes_flushes_and_one_of_some_gets_them() {
 
 #[test]
 fn error_messages_wait_to_be_routed() {
-    let mut p = Peers::new(&ram());
+    let p = Peers::new(&ram());
     p.route(0, false);
     let severity = Severity::NonFatal;
     p.send(&DeviceRequest::Error {
@@ -687,13 +703,13 @@ fn error_messages_wait_to_be_routed() {
     let event = p.events.recv_timeout(WAIT).unwrap();
     assert!(matches!(event, Event::Error));
     let mut out = Vec::new();
-    p.a.route_errors(A, &mut out);
+    p.a.take_errors(&mut out);
     let message = ErrorMessage {
         severity,
         source: A,
     };
     assert_eq!(out, [message]);
-    p.a.route_errors(A, &mut out);
+    p.a.take_errors(&mut out);
     assert_eq!(out.len(), 1, "routed once");
 }
 
@@ -737,8 +753,8 @@ fn poisoned_read_data_is_not_used() {
             Message::Tlp(cpl.encode()).write(&mut link).unwrap();
         }
     });
-    let mut d = link_device(addr, &ram(), recording_msi_sender().0);
+    let d = link_device(addr, &ram(), recording_msi_sender().0);
     let mut b = [0; 4];
-    assert!(d.memory_request(0x9000_0000, Access::Read(&mut b)));
+    d.memory_request(0x9000_0000, Access::Read(&mut b));
     assert_eq!(b, [0xff; 4]);
 }

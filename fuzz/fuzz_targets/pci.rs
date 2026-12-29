@@ -76,7 +76,7 @@ fn console(ram: &GuestMemoryMmap, msi_sender: &MsiSender) -> Box<dyn PciDevice> 
 fuzz_target!(|ops: Vec<Op>| {
     let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
     let msi_sender = MsiSender::new(|_, _| {});
-    let mut root = RootComplex::new(ECAM..ECAM + 0x1000_0000);
+    let root = RootComplex::new(ECAM..ECAM + 0x1000_0000);
     let mut switch = Switch::new("sw0", 2, 2, &msi_sender);
     switch
         .port_mut("sw0.0")
@@ -84,10 +84,11 @@ fuzz_target!(|ops: Vec<Op>| {
         .insert(console(&ram, &msi_sender), ());
     let mut rp0 = Port::root("rp0", 1, msi_sender.clone(), true);
     rp0.insert(switch, ());
-    root.add(0, rp0).unwrap();
-    root.add(1, Port::root("rp1", 4, msi_sender.clone(), false))
+    root.change().add(0, rp0).unwrap();
+    root.change()
+        .add(1, Port::root("rp1", 4, msi_sender.clone(), false))
         .unwrap();
-    root.number_buses().unwrap();
+    root.change().number_buses().unwrap();
     for op in ops {
         let id = |n: u8| PORTS[usize::from(n) % PORTS.len()];
         match op {
@@ -103,29 +104,30 @@ fuzz_target!(|ops: Vec<Op>| {
             Op::Memory { addr, access } => access.access(|a| root.mmio(addr, a)),
             Op::Io { port, access } => access.access(|a| root.pio(0xcf8 + u16::from(port % 8), a)),
             Op::Plug { port } => {
-                if let Some(port) = root.port_mut(id(port)) {
+                if let Some(port) = root.change().port_mut(id(port)) {
                     port.replace(console(&ram, &msi_sender), ());
                 }
             }
             Op::Unplug { port } => {
-                root.port_mut(id(port)).map(Port::unplug);
+                root.change().port_mut(id(port)).map(Port::unplug);
             }
             Op::Detect { port } => {
-                if let Some(port) = root.port_mut(id(port)) {
+                if let Some(port) = root.change().port_mut(id(port)) {
                     port.detect(Error::BadTlp);
                 }
             }
             Op::Reset => {
                 root.reset();
-                root.number_buses().unwrap();
+                root.change().number_buses().unwrap();
             }
         }
         root.route_errors();
+        let routing = root.routing().get();
         drop((
-            root.doorbells(),
-            root.routing(),
-            root.ports(),
-            root.translated(),
+            routing.doorbells(),
+            routing.translated(),
+            routing.counts(),
+            root.hierarchy().ports(),
         ));
     }
 });

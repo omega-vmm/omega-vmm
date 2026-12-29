@@ -1,18 +1,15 @@
 use crate::port::{Port, Status};
 use crate::{ErrorMessage, Node};
-use metrics::Count;
-use pci::dma::Requester;
-use pci::{Access, Bdf, ConfigRequest, Doorbell};
+use pci::{Access, Bdf, ConfigRequest};
 use std::fmt::Debug;
-use std::sync::Arc;
 
 /// The devices on one bus, device n at index n.
 #[derive(Debug)]
 pub(crate) struct Bus<C>(pub Vec<Node<C>>);
 
 impl<C: Debug + Send + 'static> Bus<C> {
-    /// Routes a request that reached bus `number`: to a device on it, or
-    /// to the bridge whose buses hold `bdf`.
+    /// Routes a request for a bridge that reached bus `number`: to one on it,
+    /// or to that whose buses hold `bdf`.
     pub(crate) fn config_request(
         &mut self,
         number: u8,
@@ -34,13 +31,7 @@ impl<C: Debug + Send + 'static> Bus<C> {
             let node = below.find(|n| n.buses().is_some_and(|b| b.contains(&bdf.bus)));
             (node, ConfigRequest::Type1(bdf))
         };
-        node.is_some_and(|n| n.device_mut().config_request(to, off, access))
-    }
-
-    pub(crate) fn memory_request(&mut self, addr: u64, mut access: Access<'_>) -> bool {
-        self.0
-            .iter_mut()
-            .any(|n| n.device_mut().memory_request(addr, access.reborrow()))
+        node.is_some_and(|n| n.config_request(to, off, access))
     }
 
     /// Numbers the buses below each device on bus `number` in turn, from
@@ -52,8 +43,17 @@ impl<C: Debug + Send + 'static> Bus<C> {
         last
     }
 
+    /// What each device is to the requests that route by it.
+    pub(crate) fn routing(&self) -> Vec<crate::routing::Node> {
+        self.0.iter().map(Node::routing).collect()
+    }
+
+    pub(crate) fn remove(self) {
+        self.0.into_iter().for_each(Node::remove);
+    }
+
     pub(crate) fn reset(&mut self) {
-        self.0.iter_mut().for_each(|n| n.device_mut().reset());
+        self.0.iter_mut().for_each(Node::reset);
     }
 
     pub(crate) fn port(&self, id: &str) -> Option<&Port<C>> {
@@ -64,36 +64,16 @@ impl<C: Debug + Send + 'static> Bus<C> {
         self.0.iter_mut().find_map(|n| n.port_mut(id))
     }
 
-    pub(crate) fn doorbells(&self, out: &mut Vec<Doorbell>) {
-        self.0.iter().for_each(|n| n.device().doorbells(out));
-    }
-
-    /// Each device, with its address on bus `number`.
-    pub(crate) fn devices(&self, number: u8) -> impl Iterator<Item = (Bdf, &Node<C>)> {
-        (self.0.iter().enumerate()).map(move |(i, n)| (Bdf::new(number, i as u8, 0), n))
-    }
-
-    pub(crate) fn requesters(&self, number: u8, out: &mut Vec<(Bdf, Arc<Requester>)>) {
-        for (at, n) in self.devices(number) {
-            n.device().requesters(at, out);
-        }
-    }
-
     pub(crate) fn set_forwarded(&mut self, forwarded: bool) {
         for n in &mut self.0 {
-            n.device_mut().set_forwarded(forwarded);
+            n.set_forwarded(forwarded);
         }
     }
 
     pub(crate) fn route_errors(&mut self, number: u8, out: &mut Vec<ErrorMessage>) {
         for (i, n) in self.0.iter_mut().enumerate() {
-            n.device_mut()
-                .route_errors(Bdf::new(number, i as u8, 0), out);
+            n.route_errors(Bdf::new(number, i as u8, 0), out);
         }
-    }
-
-    pub(crate) fn counts(&self, out: &mut Vec<Count>) {
-        self.0.iter().for_each(|n| n.device().counts(out));
     }
 
     pub(crate) fn ports(&self, number: Option<u8>, out: &mut Vec<Status>) {

@@ -1,13 +1,15 @@
 use super::port::{Port, State};
 use super::root::RootComplex;
 use super::switch::Switch;
-use super::{DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT};
+use super::{DOWNSTREAM_PORT, ErrorMessage, PciDevice, Peer, ROOT_PORT, UPSTREAM_PORT};
 use metrics::Value;
 use pci::config_space::{ConfigSpace, PciId, PortType};
+use pci::dma::Requester;
 use pci::recording_msi_sender;
 use pci::{Access, Bdf, ConfigRequest};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, aer, pcie};
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,18 +75,18 @@ fn ecam(bdf: Bdf, reg: u16) -> u64 {
     ECAM.start | u64::from(bdf.bus) << 20 | u64::from(bdf.devfn) << 12 | u64::from(reg)
 }
 
-fn read(rc: &mut RootComplex, bdf: Bdf, reg: u16) -> u32 {
+fn read(rc: &RootComplex, bdf: Bdf, reg: u16) -> u32 {
     let mut b = [0; 4];
     rc.mmio(ecam(bdf, reg), Access::Read(&mut b));
     u32::from_le_bytes(b)
 }
 
-fn write(rc: &mut RootComplex, bdf: Bdf, reg: u16, value: u32) {
+fn write(rc: &RootComplex, bdf: Bdf, reg: u16, value: u32) {
     rc.mmio(ecam(bdf, reg), Access::Write(&value.to_le_bytes()));
 }
 
 /// Gives a bridge its buses and a 1 MiB memory window at `window`.
-fn open_bridge(rc: &mut RootComplex, bdf: Bdf, secondary: u8, subordinate: u8, window: u32) {
+fn open_bridge(rc: &RootComplex, bdf: Bdf, secondary: u8, subordinate: u8, window: u32) {
     let buses = u32::from(subordinate) << 16 | u32::from(secondary) << 8 | u32::from(bdf.bus);
     write(rc, bdf, spec::BUS_NUMBERS, buses);
     write(rc, bdf, spec::MEM_WINDOW, window | window >> 16);
@@ -103,42 +105,38 @@ fn routes_through_a_switch() {
     sw.port_mut("sw0.1").unwrap().insert(ep, ());
     let mut rp = Port::root("rp0", 3, msi_sender, false);
     rp.insert(sw, ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
 
     let root = Bdf::new(0, 1, 0);
-    assert_eq!(read(&mut rc, root, 0), ids(ROOT_PORT));
-    assert_eq!(
-        read(&mut rc, Bdf::new(1, 0, 0), 0),
-        !0,
-        "no buses assigned yet"
-    );
+    assert_eq!(read(&rc, root, 0), ids(ROOT_PORT));
+    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), !0, "no buses assigned yet");
 
-    open_bridge(&mut rc, root, 1, 4, 0xc000_0000);
+    open_bridge(&rc, root, 1, 4, 0xc000_0000);
     let up = Bdf::new(1, 0, 0);
-    assert_eq!(read(&mut rc, up, 0), ids(UPSTREAM_PORT));
+    assert_eq!(read(&rc, up, 0), ids(UPSTREAM_PORT));
     assert_eq!(
-        read(&mut rc, Bdf::new(1, 1, 0), 0),
+        read(&rc, Bdf::new(1, 1, 0), 0),
         !0,
         "only device 0 is on a link"
     );
-    open_bridge(&mut rc, up, 2, 4, 0xc000_0000);
-    assert_eq!(read(&mut rc, Bdf::new(2, 0, 0), 0), ids(DOWNSTREAM_PORT));
+    open_bridge(&rc, up, 2, 4, 0xc000_0000);
+    assert_eq!(read(&rc, Bdf::new(2, 0, 0), 0), ids(DOWNSTREAM_PORT));
     let down = Bdf::new(2, 1, 0);
-    assert_eq!(read(&mut rc, down, 0), ids(DOWNSTREAM_PORT));
-    assert_eq!(read(&mut rc, Bdf::new(2, 2, 0), 0), !0);
-    open_bridge(&mut rc, down, 3, 3, 0xc000_0000);
+    assert_eq!(read(&rc, down, 0), ids(DOWNSTREAM_PORT));
+    assert_eq!(read(&rc, Bdf::new(2, 2, 0), 0), !0);
+    open_bridge(&rc, down, 3, 3, 0xc000_0000);
 
     let ep = Bdf::new(3, 0, 0);
-    assert_eq!(read(&mut rc, ep, 0), ids(EP));
-    write(&mut rc, ep, spec::BAR0, 0xc000_0000);
-    write(&mut rc, ep, spec::COMMAND, spec::CMD_MEM);
+    assert_eq!(read(&rc, ep, 0), ids(EP));
+    write(&rc, ep, spec::BAR0, 0xc000_0000);
+    write(&rc, ep, spec::COMMAND, spec::CMD_MEM);
     rc.mmio(0xc000_0010, Access::Write(&[1, 2, 3, 4]));
     let mut b = [0; 4];
     rc.mmio(0xc000_0010, Access::Read(&mut b));
     assert_eq!(b, [1, 2, 3, 4]);
 
-    write(&mut rc, Bdf::new(2, 1, 0), spec::COMMAND, 0);
+    write(&rc, Bdf::new(2, 1, 0), spec::COMMAND, 0);
     rc.mmio(0xc000_0010, Access::Read(&mut b));
     assert_eq!(b, [0xff; 4], "the port no longer forwards memory");
 }
@@ -151,65 +149,47 @@ fn firmware_numbers_buses_with_room_for_hot_plug() {
     sw.port_mut("sw0.0").unwrap().insert(ep, ());
     let mut rp0 = Port::root("rp0", 3, msi_sender.clone(), false);
     rp0.insert(sw, ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp0).unwrap();
-    rc.add(0, Port::root("rp1", 4, msi_sender, false)).unwrap();
-    rc.number_buses().unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp0).unwrap();
+    rc.change()
+        .add(0, Port::root("rp1", 4, msi_sender, false))
+        .unwrap();
+    rc.change().number_buses().unwrap();
 
-    let buses = |rc: &mut RootComplex, b: Bdf| read(rc, b, spec::BUS_NUMBERS) & 0xff_ffff;
-    assert_eq!(
-        buses(&mut rc, Bdf::new(0, 1, 0)),
-        0x22_01_00,
-        "rp0: 1 to 34"
-    );
-    assert_eq!(
-        buses(&mut rc, Bdf::new(1, 0, 0)),
-        0x22_02_01,
-        "sw0: 2 to 34"
-    );
-    assert_eq!(
-        buses(&mut rc, Bdf::new(2, 0, 0)),
-        0x12_03_02,
-        "sw0.0: 3 to 18"
-    );
-    assert_eq!(
-        buses(&mut rc, Bdf::new(2, 1, 0)),
-        0x22_13_02,
-        "sw0.1: 19 to 34"
-    );
-    assert_eq!(
-        buses(&mut rc, Bdf::new(0, 2, 0)),
-        0x32_23_00,
-        "rp1: 35 to 50"
-    );
-    assert_eq!(read(&mut rc, Bdf::new(3, 0, 0), 0), ids(EP));
+    let buses = |rc: &RootComplex, b: Bdf| read(rc, b, spec::BUS_NUMBERS) & 0xff_ffff;
+    assert_eq!(buses(&rc, Bdf::new(0, 1, 0)), 0x22_01_00, "rp0: 1 to 34");
+    assert_eq!(buses(&rc, Bdf::new(1, 0, 0)), 0x22_02_01, "sw0: 2 to 34");
+    assert_eq!(buses(&rc, Bdf::new(2, 0, 0)), 0x12_03_02, "sw0.0: 3 to 18");
+    assert_eq!(buses(&rc, Bdf::new(2, 1, 0)), 0x22_13_02, "sw0.1: 19 to 34");
+    assert_eq!(buses(&rc, Bdf::new(0, 2, 0)), 0x32_23_00, "rp1: 35 to 50");
+    assert_eq!(read(&rc, Bdf::new(3, 0, 0), 0), ids(EP));
 }
 
 #[test]
 fn ari_forwarding_reaches_other_device_numbers() {
     let (msi_sender, _) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
+    let rc: RootComplex = RootComplex::new(ECAM);
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     let (ep, _) = Endpoint::boxed();
     rp.insert(ep, ());
-    rc.add(0, rp).unwrap();
+    rc.change().add(0, rp).unwrap();
     let root = Bdf::new(0, 1, 0);
-    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
-    let cap = read(&mut rc, root, spec::CAP_PTR) as u16;
+    open_bridge(&rc, root, 1, 1, 0xc000_0000);
+    let cap = read(&rc, root, spec::CAP_PTR) as u16;
     assert_ne!(
-        read(&mut rc, root, cap + pcie::DEVCAP2) & pcie::ARI_FORWARDING,
+        read(&rc, root, cap + pcie::DEVCAP2) & pcie::ARI_FORWARDING,
         0
     );
-    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
-    assert_eq!(read(&mut rc, Bdf::new(1, 1, 0), 0), !0);
-    write(&mut rc, root, cap + pcie::DEVCTL2, pcie::ARI_FORWARDING);
+    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    assert_eq!(read(&rc, Bdf::new(1, 1, 0), 0), !0);
+    write(&rc, root, cap + pcie::DEVCTL2, pcie::ARI_FORWARDING);
     // Forwarded now; the endpoint itself has no such function.
-    assert_eq!(read(&mut rc, Bdf::new(1, 1, 0), 0), !0);
+    assert_eq!(read(&rc, Bdf::new(1, 1, 0), 0), !0);
 }
 
 #[test]
 fn configuration_mechanism_1() {
-    let mut rc: RootComplex = RootComplex::new(ECAM);
+    let rc: RootComplex = RootComplex::new(ECAM);
     rc.pio(0xcf8, Access::Write(&(1_u32 << 31).to_le_bytes()));
     let mut b = [0; 2];
     rc.pio(0xcfe, Access::Read(&mut b));
@@ -226,75 +206,70 @@ const SLOT_EVENTS: u32 = pcie::SLOT_ABP | pcie::SLOT_PDC | pcie::SLOT_HPIE | pci
 #[test]
 fn hot_plug_and_attention_button_eject() {
     let (msi_sender, msis) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, Port::root("rp0", 7, msi_sender, false)).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change()
+        .add(0, Port::root("rp0", 7, msi_sender, false))
+        .unwrap();
     let root = Bdf::new(0, 1, 0);
-    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
-    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
-    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
+    open_bridge(&rc, root, 1, 1, 0xc000_0000);
+    let pcie = read(&rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&rc, root, pcie) >> 8 & 0xff) as u16;
     let slot = pcie + pcie::SLOTCTL;
-    assert_eq!(read(&mut rc, root, pcie + pcie::SLOTCAP) >> 19, 7);
-    assert_eq!(
-        read(&mut rc, root, slot),
-        pcie::SLOT_POWER_OFF,
-        "empty and off"
-    );
+    assert_eq!(read(&rc, root, pcie + pcie::SLOTCAP) >> 19, 7);
+    assert_eq!(read(&rc, root, slot), pcie::SLOT_POWER_OFF, "empty and off");
 
-    write(&mut rc, root, msi + 4, 0xfee0_0000);
-    write(&mut rc, root, msi + 12, 0x31);
-    write(&mut rc, root, msi, spec::msi::ENABLE);
-    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
+    write(&rc, root, msi + 4, 0xfee0_0000);
+    write(&rc, root, msi + 12, 0x31);
+    write(&rc, root, msi, spec::msi::ENABLE);
+    write(&rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
 
     let (ep, resets) = Endpoint::boxed();
-    rc.port_mut("rp0").unwrap().plug(ep, ()).unwrap();
+    rc.change().port_mut("rp0").unwrap().plug(ep, ()).unwrap();
     assert_eq!(*msis.lock().unwrap(), [(0xfee0_0000, 0x31)]);
-    let status = read(&mut rc, root, slot) >> 16;
+    let status = read(&rc, root, slot) >> 16;
     assert_eq!(
         status, 0x49,
         "presence detected and changed, button pressed"
     );
     assert_eq!(
-        read(&mut rc, Bdf::new(1, 0, 0), 0),
+        read(&rc, Bdf::new(1, 0, 0), 0),
         !0,
         "link down until powered"
     );
 
     write(
-        &mut rc,
+        &rc,
         root,
         slot,
         0x49 << 16 | pcie::SLOT_POWER_OFF | SLOT_EVENTS,
     );
-    assert_eq!(read(&mut rc, root, slot) >> 16, 0x40);
+    assert_eq!(read(&rc, root, slot) >> 16, 0x40);
     assert_eq!(*resets.lock().unwrap(), 0);
-    write(&mut rc, root, slot, SLOT_EVENTS);
-    assert_eq!(read(&mut rc, root, slot) >> 16, 0x140, "link state changed");
-    assert_ne!(
-        read(&mut rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE,
-        0
-    );
+    write(&rc, root, slot, SLOT_EVENTS);
+    assert_eq!(read(&rc, root, slot) >> 16, 0x140, "link state changed");
+    assert_ne!(read(&rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE, 0);
     assert_eq!(*resets.lock().unwrap(), 1);
     assert_eq!(msis.lock().unwrap().len(), 2);
-    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
-    write(&mut rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
+    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    write(&rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
 
-    assert!(rc.port_mut("rp0").unwrap().unplug());
-    assert_eq!(read(&mut rc, root, slot) >> 16, 0x41, "attention button");
+    assert!(rc.change().port_mut("rp0").unwrap().unplug());
+    assert_eq!(read(&rc, root, slot) >> 16, 0x41, "attention button");
     assert_eq!(msis.lock().unwrap().len(), 3);
-    assert!(rc.port_mut("rp0").unwrap().unplug(), "pressed once only");
-    assert_eq!(msis.lock().unwrap().len(), 3);
-    write(&mut rc, root, slot, 0x1 << 16 | SLOT_EVENTS);
-    let state = |rc: &mut RootComplex| rc.port_mut("rp0").unwrap().status(None).state;
-    assert_eq!(state(&mut rc), State::Ejecting);
-    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
-    assert_eq!(state(&mut rc), State::Empty);
-    assert_eq!(
-        read(&mut rc, root, slot) >> 16 & 0x48,
-        0x08,
-        "absent, changed"
-    );
     assert!(
-        rc.port_mut("rp0")
+        rc.change().port_mut("rp0").unwrap().unplug(),
+        "pressed once only"
+    );
+    assert_eq!(msis.lock().unwrap().len(), 3);
+    write(&rc, root, slot, 0x1 << 16 | SLOT_EVENTS);
+    let state = |rc: &RootComplex| rc.change().port_mut("rp0").unwrap().status(None).state;
+    assert_eq!(state(&rc), State::Ejecting);
+    write(&rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
+    assert_eq!(state(&rc), State::Empty);
+    assert_eq!(read(&rc, root, slot) >> 16 & 0x48, 0x08, "absent, changed");
+    assert!(
+        rc.change()
+            .port_mut("rp0")
             .unwrap()
             .plug(Endpoint::boxed().0, ())
             .is_ok(),
@@ -305,58 +280,56 @@ fn hot_plug_and_attention_button_eject() {
 #[test]
 fn replacing_a_device_retrains_its_link() {
     let (msi_sender, msis) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
+    let rc: RootComplex = RootComplex::new(ECAM);
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Endpoint::boxed().0, ());
-    rc.add(0, rp).unwrap();
+    rc.change().add(0, rp).unwrap();
     let root = Bdf::new(0, 1, 0);
-    open_bridge(&mut rc, root, 1, 1, 0xc000_0000);
-    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
-    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
+    open_bridge(&rc, root, 1, 1, 0xc000_0000);
+    let pcie = read(&rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&rc, root, pcie) >> 8 & 0xff) as u16;
     let slot = pcie + pcie::SLOTCTL;
-    write(&mut rc, root, msi + 4, 0xfee0_0000);
-    write(&mut rc, root, msi, spec::msi::ENABLE);
-    write(&mut rc, root, slot, SLOT_EVENTS);
+    write(&rc, root, msi + 4, 0xfee0_0000);
+    write(&rc, root, msi, spec::msi::ENABLE);
+    write(&rc, root, slot, SLOT_EVENTS);
 
     let (ep, resets) = Endpoint::boxed();
-    rc.port_mut("rp0").unwrap().replace(ep, ());
+    rc.change().port_mut("rp0").unwrap().replace(ep, ());
     assert_eq!(msis.lock().unwrap().len(), 1, "one interrupt");
     assert_eq!(
-        read(&mut rc, root, slot) >> 16 & 0x149,
+        read(&rc, root, slot) >> 16 & 0x149,
         0x140,
         "present, its link changed, no button"
     );
-    let link_up =
-        |rc: &mut RootComplex| read(rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE != 0;
-    assert!(!link_up(&mut rc), "down");
-    assert_eq!(
-        read(&mut rc, Bdf::new(1, 0, 0), 0),
-        !0,
-        "the old device gone"
-    );
-    write(&mut rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
-    assert!(!link_up(&mut rc), "down until the slot powers off");
+    let link_up = |rc: &RootComplex| read(rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE != 0;
+    assert!(!link_up(&rc), "down");
+    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), !0, "the old device gone");
+    write(&rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
+    assert!(!link_up(&rc), "down until the slot powers off");
 
-    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
+    write(&rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
     assert_eq!(*resets.lock().unwrap(), 0);
-    write(&mut rc, root, slot, SLOT_EVENTS);
-    assert!(link_up(&mut rc), "up once it powers on");
+    write(&rc, root, slot, SLOT_EVENTS);
+    assert!(link_up(&rc), "up once it powers on");
     assert_eq!(*resets.lock().unwrap(), 1, "the new device reset");
-    assert_eq!(read(&mut rc, Bdf::new(1, 0, 0), 0), ids(EP));
-    assert_eq!(rc.port_mut("rp0").unwrap().status(None).state, State::On);
+    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), ids(EP));
+    assert_eq!(
+        rc.change().port_mut("rp0").unwrap().status(None).state,
+        State::On
+    );
 }
 
 #[test]
 fn secondary_bus_reset_resets_the_link() {
     let (msi_sender, _) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
+    let rc: RootComplex = RootComplex::new(ECAM);
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     let (ep, resets) = Endpoint::boxed();
     rp.insert(ep, ());
-    rc.add(0, rp).unwrap();
+    rc.change().add(0, rp).unwrap();
     let root = Bdf::new(0, 1, 0);
-    write(&mut rc, root, spec::BRIDGE_CONTROL, spec::BRIDGE_SBR);
-    write(&mut rc, root, spec::BRIDGE_CONTROL, 0);
+    write(&rc, root, spec::BRIDGE_CONTROL, spec::BRIDGE_SBR);
+    write(&rc, root, spec::BRIDGE_CONTROL, 0);
     assert_eq!(*resets.lock().unwrap(), 1);
 }
 
@@ -365,12 +338,13 @@ fn unplugging_a_powered_off_slot_empties_it() {
     let (msi_sender, msis) = recording_msi_sender();
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(Endpoint::boxed().0, ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
     let root = Bdf::new(0, 1, 0);
-    let slot = read(&mut rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
-    write(&mut rc, root, slot, pcie::SLOT_POWER_OFF);
-    let port = rc.port_mut("rp0").unwrap();
+    let slot = read(&rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
+    write(&rc, root, slot, pcie::SLOT_POWER_OFF);
+    let mut change = rc.change();
+    let port = change.port_mut("rp0").unwrap();
     assert_eq!(port.status(None).state, State::Off);
     assert!(port.unplug());
     assert_eq!(port.status(None).state, State::Empty);
@@ -387,10 +361,10 @@ fn ports_report_where_they_are() {
         .insert(Endpoint::boxed().0, ());
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(sw, ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
-    rc.number_buses().unwrap();
-    let ports = rc.ports();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
+    rc.change().number_buses().unwrap();
+    let ports = rc.hierarchy().ports();
     let summary: Vec<_> = ports
         .iter()
         .map(|p| {
@@ -421,37 +395,43 @@ fn ports_report_where_they_are() {
 
 #[test]
 fn without_a_port_there_is_one_bus() {
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.number_buses().unwrap();
-    assert_eq!(rc.host_bridges(), [(0, 0..=0)]);
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().number_buses().unwrap();
+    assert_eq!(rc.hierarchy().host_bridges(), [(0, 0..=0)]);
 }
 
 #[test]
 fn a_second_host_bridge_numbers_its_buses_after_the_first() {
     let (msi_sender, _) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, Port::root("rp0", 1, msi_sender.clone(), false))
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change()
+        .add(0, Port::root("rp0", 1, msi_sender.clone(), false))
         .unwrap();
     let mut rp1 = Port::root("rp1", 2, msi_sender, false);
     let (ep, _) = Endpoint::boxed();
     rp1.insert(ep, ());
-    assert_eq!(rc.add(1, rp1).unwrap(), 0);
-    rc.number_buses().unwrap();
+    assert_eq!(rc.change().add(1, rp1).unwrap(), 0);
+    rc.change().number_buses().unwrap();
 
     assert_eq!(
-        rc.host_bridges(),
+        rc.hierarchy().host_bridges(),
         [(0, 0..=16), (1, 17..=33)],
         "rp0 reserves 1 to 16, and rp1 18 to 33"
     );
-    assert_eq!(read(&mut rc, Bdf::new(17, 0, 0), 0), ids(ROOT_PORT));
+    assert_eq!(read(&rc, Bdf::new(17, 0, 0), 0), ids(ROOT_PORT));
     assert_eq!(
-        read(&mut rc, Bdf::new(17, 0, 0), spec::BUS_NUMBERS) & 0xff_ffff,
+        read(&rc, Bdf::new(17, 0, 0), spec::BUS_NUMBERS) & 0xff_ffff,
         0x21_12_11,
         "rp1: 18 to 33"
     );
-    assert_eq!(read(&mut rc, Bdf::new(18, 0, 0), 0), ids(EP));
-    assert_eq!(read(&mut rc, Bdf::new(17, 1, 0), 0), !0);
-    let ports: Vec<_> = rc.ports().into_iter().map(|p| (p.id, p.address)).collect();
+    assert_eq!(read(&rc, Bdf::new(18, 0, 0), 0), ids(EP));
+    assert_eq!(read(&rc, Bdf::new(17, 1, 0), 0), !0);
+    let ports: Vec<_> = rc
+        .hierarchy()
+        .ports()
+        .into_iter()
+        .map(|p| (p.id, p.address))
+        .collect();
     assert_eq!(
         ports,
         [
@@ -461,22 +441,28 @@ fn a_second_host_bridge_numbers_its_buses_after_the_first() {
     );
 }
 
-/// A device that is gone once its flag is set.
+/// A device on a link that is down once its flag is set.
 #[derive(Debug)]
 struct Vanishing(Arc<AtomicBool>);
 
-impl PciDevice for Vanishing {
-    fn config_request(&mut self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
+impl Peer for Vanishing {
+    fn config_request(&self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
         false
     }
-
-    fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
-        false
+    fn memory_request(&self, _: u64, _: Access<'_>) {}
+    fn forward(&self, _: Vec<u32>) -> io::Result<()> {
+        Ok(())
     }
-
-    fn present(&self) -> bool {
-        !self.0.load(Ordering::Relaxed)
+    fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
+    fn close(&self) {}
+    fn begin_reset(&self) {}
+    fn send_reset(&self) {}
+    fn await_reset(&self) {}
+    fn settle(&self) {}
+    fn requesters(&self, _: Bdf, _: &mut Vec<(Bdf, Arc<Requester>)>) {}
+    fn take_errors(&self, _: &mut Vec<ErrorMessage>) {}
 }
 
 #[test]
@@ -484,30 +470,30 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
     let (msi_sender, msis) = recording_msi_sender();
     let gone = Arc::new(AtomicBool::new(false));
     let mut rp = Port::root("rp0", 1, msi_sender, false);
-    rp.insert(Box::new(Vanishing(Arc::clone(&gone))), ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
+    rp.insert(Arc::new(Vanishing(Arc::clone(&gone))), ());
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
     let root = Bdf::new(0, 1, 0);
-    let pcie = read(&mut rc, root, spec::CAP_PTR) as u16;
-    let msi = (read(&mut rc, root, pcie) >> 8 & 0xff) as u16;
-    write(&mut rc, root, msi + 4, 0xfee0_0000);
-    write(&mut rc, root, msi, spec::msi::ENABLE);
-    write(&mut rc, root, pcie + pcie::SLOTCTL, SLOT_EVENTS);
+    let pcie = read(&rc, root, spec::CAP_PTR) as u16;
+    let msi = (read(&rc, root, pcie) >> 8 & 0xff) as u16;
+    write(&rc, root, msi + 4, 0xfee0_0000);
+    write(&rc, root, msi, spec::msi::ENABLE);
+    write(&rc, root, pcie + pcie::SLOTCTL, SLOT_EVENTS);
 
-    rc.port_mut("rp0").unwrap().detect_removal();
+    rc.change().port_mut("rp0").unwrap().detect_removal();
     assert!(msis.lock().unwrap().is_empty(), "still there");
     gone.store(true, Ordering::Relaxed);
-    rc.port_mut("rp0").unwrap().detect_removal();
+    rc.change().port_mut("rp0").unwrap().detect_removal();
     rc.route_errors();
     assert_eq!(msis.lock().unwrap().len(), 1);
-    let errors = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    let errors = read(&rc, root, AER + aer::UNCOR_STATUS);
     assert_eq!(errors, 1 << 5, "Surprise Down");
-    let status = read(&mut rc, root, pcie + pcie::SLOTCTL) >> 16;
+    let status = read(&rc, root, pcie + pcie::SLOTCTL) >> 16;
     assert_eq!(status & 0x148, 0x108, "absent; presence and link changed");
-    let link = read(&mut rc, root, pcie + pcie::LINKCTL);
+    let link = read(&rc, root, pcie + pcie::LINKCTL);
     assert_eq!(link & pcie::LINK_ACTIVE, 0);
-    let port = rc.port_mut("rp0").unwrap();
-    assert_eq!(port.status(None).state, State::Empty);
+    let state = rc.change().port_mut("rp0").unwrap().status(None).state;
+    assert_eq!(state, State::Empty);
     assert_eq!(detected(&rc, "surprise-down-error"), [("rp0".into(), 1)]);
     rc.reset();
     assert_eq!(detected(&rc, "surprise-down-error"), [("rp0".into(), 1)]);
@@ -515,7 +501,7 @@ fn a_device_gone_from_its_slot_is_a_surprise_removal() {
 
 /// The ports that detected `error`, and how often.
 fn detected(rc: &RootComplex, error: &str) -> Vec<(String, u64)> {
-    let counts = rc.counts().into_iter();
+    let counts = rc.routing().get().counts().into_iter();
     counts
         .filter(|c| c.labels[1].1 == error)
         .filter_map(|c| match c.value {
@@ -528,7 +514,7 @@ fn detected(rc: &RootComplex, error: &str) -> Vec<(String, u64)> {
 const AER: u16 = spec::EXT_CAPS;
 
 /// Enables `port`'s MSI and the interrupts of its Root Error Command.
-fn enable_error_interrupts(rc: &mut RootComplex, port: Bdf) {
+fn enable_error_interrupts(rc: &RootComplex, port: Bdf) {
     let pcie = read(rc, port, spec::CAP_PTR) as u16;
     let msi = (read(rc, port, pcie) >> 8 & 0xff) as u16;
     write(rc, port, msi + 4, 0xfee0_0000);
@@ -537,12 +523,12 @@ fn enable_error_interrupts(rc: &mut RootComplex, port: Bdf) {
 }
 
 /// Device Control, and in the upper half Device Status.
-fn devctl(rc: &mut RootComplex, f: Bdf) -> u16 {
+fn devctl(rc: &RootComplex, f: Bdf) -> u16 {
     read(rc, f, spec::CAP_PTR) as u16 + pcie::DEVCTL
 }
 
 /// Sets Device Control's error reporting enables `enables`.
-fn report_errors(rc: &mut RootComplex, f: Bdf, enables: u32) {
+fn report_errors(rc: &RootComplex, f: Bdf, enables: u32) {
     let devctl = devctl(rc, f);
     let value = read(rc, f, devctl) & 0xffff | enables;
     write(rc, f, devctl, value);
@@ -553,78 +539,77 @@ fn errors_cross_a_switch_to_the_root_port() {
     let (msi_sender, msis) = recording_msi_sender();
     let mut rp = Port::root("rp0", 3, msi_sender.clone(), false);
     rp.insert(Switch::new("sw0", 2, 1, &msi_sender), ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
-    rc.number_buses().unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
+    rc.change().number_buses().unwrap();
     let (root, up, down) = (Bdf::new(0, 1, 0), Bdf::new(1, 0, 0), Bdf::new(2, 0, 0));
-    assert_eq!(
-        read(&mut rc, up, AER) & 0xffff,
-        u32::from(spec::EXT_CAP_AER)
-    );
-    enable_error_interrupts(&mut rc, root);
-    let inject = |rc: &mut RootComplex, error| {
-        assert!(rc.port_mut("sw0.0").unwrap().detect(error));
+    assert_eq!(read(&rc, up, AER) & 0xffff, u32::from(spec::EXT_CAP_AER));
+    enable_error_interrupts(&rc, root);
+    let inject = |rc: &RootComplex, error| {
+        assert!(rc.change().port_mut("sw0.0").unwrap().detect(error));
         rc.route_errors();
         read(rc, root, AER + aer::ROOT_STATUS)
     };
 
-    assert_eq!(inject(&mut rc, Error::BadTlp), 0, "reporting disabled");
-    assert_eq!(read(&mut rc, down, AER + aer::COR_STATUS), 1 << 6);
-    let at = devctl(&mut rc, down);
-    let devsta = read(&mut rc, down, at);
+    assert_eq!(inject(&rc, Error::BadTlp), 0, "reporting disabled");
+    assert_eq!(read(&rc, down, AER + aer::COR_STATUS), 1 << 6);
+    let at = devctl(&rc, down);
+    let devsta = read(&rc, down, at);
     assert_eq!(devsta >> 16, 1, "Correctable Error Detected");
-    report_errors(&mut rc, down, pcie::COR_ERR);
+    report_errors(&rc, down, pcie::COR_ERR);
     assert_eq!(
-        inject(&mut rc, Error::ReceiverError),
+        inject(&rc, Error::ReceiverError),
         0,
         "the switch does not forward it"
     );
     for bridge in [up, root] {
-        write(&mut rc, bridge, spec::BRIDGE_CONTROL, spec::BRIDGE_SERR);
+        write(&rc, bridge, spec::BRIDGE_CONTROL, spec::BRIDGE_SERR);
     }
-    assert_eq!(inject(&mut rc, Error::BadDllp), aer::ROOT_COR);
-    assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0200);
+    assert_eq!(inject(&rc, Error::BadDllp), aer::ROOT_COR);
+    assert_eq!(read(&rc, root, AER + aer::SOURCE_ID), 0x0200);
     assert_eq!(msis.lock().unwrap().len(), 1);
     assert_eq!(
-        inject(&mut rc, Error::ReplayTimerTimeout),
+        inject(&rc, Error::ReplayTimerTimeout),
         aer::ROOT_COR | aer::ROOT_MULTIPLE_COR
     );
     assert_eq!(msis.lock().unwrap().len(), 1, "until software clears it");
-    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
-    assert_eq!(inject(&mut rc, Error::BadTlp), aer::ROOT_COR);
+    write(&rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    assert_eq!(inject(&rc, Error::BadTlp), aer::ROOT_COR);
     assert_eq!(msis.lock().unwrap().len(), 2);
 }
 
 #[test]
 fn a_root_port_logs_its_own_uncorrectable_errors() {
     let (msi_sender, msis) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, Port::root("rp0", 1, msi_sender, false)).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change()
+        .add(0, Port::root("rp0", 1, msi_sender, false))
+        .unwrap();
     let root = Bdf::new(0, 1, 0);
-    enable_error_interrupts(&mut rc, root);
-    report_errors(&mut rc, root, pcie::NONFATAL_ERR | pcie::FATAL_ERR);
-    let inject = |rc: &mut RootComplex, error| {
-        assert!(rc.port_mut("rp0").unwrap().detect(error));
+    enable_error_interrupts(&rc, root);
+    report_errors(&rc, root, pcie::NONFATAL_ERR | pcie::FATAL_ERR);
+    let inject = |rc: &RootComplex, error| {
+        assert!(rc.change().port_mut("rp0").unwrap().detect(error));
         rc.route_errors();
         read(rc, root, AER + aer::ROOT_STATUS)
     };
 
     let nonfatal = aer::ROOT_UNCOR | aer::ROOT_NONFATAL;
-    assert_eq!(inject(&mut rc, Error::UnsupportedRequestError), nonfatal);
-    assert_eq!(read(&mut rc, root, AER + aer::SOURCE_ID), 0x0008 << 16);
-    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 20);
+    assert_eq!(inject(&rc, Error::UnsupportedRequestError), nonfatal);
+    assert_eq!(read(&rc, root, AER + aer::SOURCE_ID), 0x0008 << 16);
+    assert_eq!(read(&rc, root, AER + aer::CAP_CTRL) & 0x1f, 20);
     let both = nonfatal | aer::ROOT_MULTIPLE_UNCOR | aer::ROOT_FATAL;
-    assert_eq!(inject(&mut rc, Error::MalformedTlp), both);
+    assert_eq!(inject(&rc, Error::MalformedTlp), both);
     assert_eq!(
-        inject(&mut rc, Error::UncorrectableInternalError),
+        inject(&rc, Error::UncorrectableInternalError),
         both,
         "masked"
     );
-    let errors = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    let errors = read(&rc, root, AER + aer::UNCOR_STATUS);
     assert_eq!(errors, 1 << 22 | 1 << 20 | 1 << 18);
-    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 20, "first");
-    let at = devctl(&mut rc, root);
-    let devsta = read(&mut rc, root, at);
+    assert_eq!(read(&rc, root, AER + aer::CAP_CTRL) & 0x1f, 20, "first");
+    let at = devctl(&rc, root);
+    let devsta = read(&rc, root, at);
     assert_eq!(
         devsta >> 16,
         0b1110,
@@ -636,17 +621,22 @@ fn a_root_port_logs_its_own_uncorrectable_errors() {
 #[test]
 fn an_acs_violation_is_logged_as_section_6_12_5_says() {
     let (msi_sender, _) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, Port::root("rp0", 1, msi_sender, false)).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change()
+        .add(0, Port::root("rp0", 1, msi_sender, false))
+        .unwrap();
     let root = Bdf::new(0, 1, 0);
     let header = [0x0000_0001, 0x0300_07ff, 0xc010_0000, 0];
-    let violate = |rc: &mut RootComplex, completed| {
-        rc.port_mut("rp0").unwrap().acs_violation(header, completed);
+    let violate = |rc: &RootComplex, completed| {
+        rc.change()
+            .port_mut("rp0")
+            .unwrap()
+            .acs_violation(header, completed);
         rc.route_errors();
         read(rc, root, AER + aer::ROOT_STATUS)
     };
-    let at = devctl(&mut rc, root);
-    let status = |rc: &mut RootComplex| {
+    let at = devctl(&rc, root);
+    let status = |rc: &RootComplex| {
         let cor = read(rc, root, AER + aer::COR_STATUS);
         let uncor = read(rc, root, AER + aer::UNCOR_STATUS);
         let devctl = read(rc, root, at);
@@ -655,80 +645,75 @@ fn an_acs_violation_is_logged_as_section_6_12_5_says() {
         write(rc, root, at, devctl);
         (cor, uncor, devctl >> 16)
     };
-    let header_log = |rc: &mut RootComplex| {
+    let header_log = |rc: &RootComplex| {
         (0..4)
             .map(|i| read(rc, root, AER + aer::HEADER_LOG + 4 * i))
             .collect::<Vec<_>>()
     };
     report_errors(
-        &mut rc,
+        &rc,
         root,
         pcie::COR_ERR | pcie::NONFATAL_ERR | pcie::FATAL_ERR,
     );
 
     // Completed with CA, it is an Advisory Non-Fatal Error, masked at reset.
-    assert_eq!(violate(&mut rc, true), 0);
+    assert_eq!(violate(&rc, true), 0);
     assert_eq!(
-        status(&mut rc),
+        status(&rc),
         (1 << 13, 0, 0b0001),
         "Correctable Error Detected"
     );
     let abort = spec::STATUS_SIGNALED_TARGET_ABORT;
-    assert_ne!(read(&mut rc, root, spec::SECONDARY_STATUS) & abort, 0);
-    write(&mut rc, root, spec::SECONDARY_STATUS, abort);
-    assert_eq!(
-        read(&mut rc, root, spec::SECONDARY_STATUS) & abort,
-        0,
-        "RW1C"
-    );
+    assert_ne!(read(&rc, root, spec::SECONDARY_STATUS) & abort, 0);
+    write(&rc, root, spec::SECONDARY_STATUS, abort);
+    assert_eq!(read(&rc, root, spec::SECONDARY_STATUS) & abort, 0, "RW1C");
 
-    write(&mut rc, root, AER + aer::COR_MASK, 1 << 14);
-    assert_eq!(violate(&mut rc, true), aer::ROOT_COR, "ERR_COR");
-    assert_eq!(read(&mut rc, root, AER + aer::CAP_CTRL) & 0x1f, 21);
-    assert_eq!(header_log(&mut rc), header);
-    assert_eq!(status(&mut rc), (1 << 13, 1 << 21, 0b0001));
-    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    write(&rc, root, AER + aer::COR_MASK, 1 << 14);
+    assert_eq!(violate(&rc, true), aer::ROOT_COR, "ERR_COR");
+    assert_eq!(read(&rc, root, AER + aer::CAP_CTRL) & 0x1f, 21);
+    assert_eq!(header_log(&rc), header);
+    assert_eq!(status(&rc), (1 << 13, 1 << 21, 0b0001));
+    write(&rc, root, AER + aer::ROOT_STATUS, 0x7f);
 
     // A posted request is no advisory case: ERR_NONFATAL, or as its
     // severity says.
-    assert_eq!(
-        violate(&mut rc, false),
-        aer::ROOT_UNCOR | aer::ROOT_NONFATAL
-    );
-    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0010));
-    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
-    write(&mut rc, root, AER + aer::UNCOR_SEVERITY, 1 << 21);
+    assert_eq!(violate(&rc, false), aer::ROOT_UNCOR | aer::ROOT_NONFATAL);
+    assert_eq!(status(&rc), (0, 1 << 21, 0b0010));
+    write(&rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    write(&rc, root, AER + aer::UNCOR_SEVERITY, 1 << 21);
     let fatal = aer::ROOT_UNCOR | aer::ROOT_FIRST_FATAL | aer::ROOT_FATAL;
-    assert_eq!(violate(&mut rc, true), fatal, "fatal, so not advisory");
-    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
-    write(&mut rc, root, AER + aer::ROOT_STATUS, 0x7f);
+    assert_eq!(violate(&rc, true), fatal, "fatal, so not advisory");
+    assert_eq!(status(&rc), (0, 1 << 21, 0b0100));
+    write(&rc, root, AER + aer::ROOT_STATUS, 0x7f);
 
     // Masked, it is still logged, and Device Status still says so.
-    write(&mut rc, root, AER + aer::UNCOR_MASK, 1 << 21);
-    assert_eq!(violate(&mut rc, false), 0);
-    assert_eq!(status(&mut rc), (0, 1 << 21, 0b0100));
+    write(&rc, root, AER + aer::UNCOR_MASK, 1 << 21);
+    assert_eq!(violate(&rc, false), 0);
+    assert_eq!(status(&rc), (0, 1 << 21, 0b0100));
 }
 
 #[test]
 fn a_poisoned_tlp_is_logged_where_it_came_in() {
     let (msi_sender, _) = recording_msi_sender();
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, Port::root("rp0", 1, msi_sender, false)).unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change()
+        .add(0, Port::root("rp0", 1, msi_sender, false))
+        .unwrap();
     let root = Bdf::new(0, 1, 0);
-    report_errors(&mut rc, root, pcie::NONFATAL_ERR);
+    report_errors(&rc, root, pcie::NONFATAL_ERR);
     let header = [0x4000_4001, 0x0100_000f, 0x2000, 0];
-    rc.port_mut("rp0").unwrap().poisoned(header);
+    rc.change().port_mut("rp0").unwrap().poisoned(header);
     rc.route_errors();
-    let status = read(&mut rc, root, AER + aer::UNCOR_STATUS);
+    let status = read(&rc, root, AER + aer::UNCOR_STATUS);
     assert_eq!(status, aer::uncor::POISONED_TLP_RECEIVED);
-    let logged = [0, 4, 8, 12].map(|i| read(&mut rc, root, AER + aer::HEADER_LOG + i));
+    let logged = [0, 4, 8, 12].map(|i| read(&rc, root, AER + aer::HEADER_LOG + i));
     assert_eq!(logged, header);
-    let received = read(&mut rc, root, AER + aer::ROOT_STATUS);
+    let received = read(&rc, root, AER + aer::ROOT_STATUS);
     assert_eq!(received, aer::ROOT_UNCOR | aer::ROOT_NONFATAL);
     let parity = spec::STATUS_DETECTED_PARITY_ERROR;
-    assert_ne!(read(&mut rc, root, spec::SECONDARY_STATUS) & parity, 0);
-    write(&mut rc, root, spec::SECONDARY_STATUS, parity);
-    let cleared = read(&mut rc, root, spec::SECONDARY_STATUS);
+    assert_ne!(read(&rc, root, spec::SECONDARY_STATUS) & parity, 0);
+    write(&rc, root, spec::SECONDARY_STATUS, parity);
+    let cleared = read(&rc, root, spec::SECONDARY_STATUS);
     assert_eq!(cleared & parity, 0, "RW1C");
 }
 
@@ -760,18 +745,18 @@ fn requests_are_forwarded_if_every_port_above_is_a_bus_master() {
     sw.port_mut("sw0.0").unwrap().insert(dev, ());
     let mut rp = Port::root("rp0", 1, msi_sender, false);
     rp.insert(sw, ());
-    let mut rc: RootComplex = RootComplex::new(ECAM);
-    rc.add(0, rp).unwrap();
-    rc.number_buses().unwrap();
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
+    rc.change().number_buses().unwrap();
     let ports = [Bdf::new(0, 1, 0), Bdf::new(1, 0, 0), Bdf::new(2, 0, 0)];
     for (n, port) in ports.into_iter().enumerate() {
-        write(&mut rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
+        write(&rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
         assert_eq!(forwarded.load(Ordering::Relaxed), n == 2, "{port} on");
     }
     for port in ports {
-        write(&mut rc, port, spec::COMMAND, 0);
+        write(&rc, port, spec::COMMAND, 0);
         assert!(!forwarded.load(Ordering::Relaxed), "{port} off");
-        write(&mut rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
+        write(&rc, port, spec::COMMAND, spec::CMD_BUS_MASTER);
         assert!(forwarded.load(Ordering::Relaxed));
     }
 }

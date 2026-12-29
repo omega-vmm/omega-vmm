@@ -7,9 +7,9 @@
 
 mod in_flight;
 
-pub use in_flight::InFlight;
+pub use in_flight::{InFlight, Readers};
 
-use in_flight::{AllReaders, Readers};
+use in_flight::AllReaders;
 use log::warn;
 use std::collections::BTreeMap;
 use std::fmt;
