@@ -271,7 +271,9 @@ dependencies = [
  "anyhow",
  "e2e-agent",
  "e2e-protocol",
+ "pci-spec",
  "pci-testing",
+ "pcie-link",
  "serde_json",
 ]
 

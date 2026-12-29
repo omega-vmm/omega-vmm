@@ -13,6 +13,8 @@ test = false
 anyhow.workspace = true
 e2e-agent.workspace = true
 e2e-protocol.workspace = true
+pci-spec.workspace = true
+pcie-link.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

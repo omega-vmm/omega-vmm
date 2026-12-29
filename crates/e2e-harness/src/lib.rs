@@ -10,12 +10,14 @@
 //! printed, which `cargo test` shows of a test that fails, and all of it is
 //! in build/e2e/.
 
+mod endpoint;
 mod peer;
 mod temp;
 mod timeline;
 mod ubuntu;
 mod vm;
 
+pub use endpoint::Endpoint;
 pub use peer::Peer;
 pub use temp::TempFile;
 pub use vm::{Vm, build, vmm};
