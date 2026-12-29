@@ -377,11 +377,14 @@ fn power() -> Result<u8> {
         ];
         if LINUX {
             samples.extend([
-                "kvm_vm_pages_4k ",
                 r#"kvm_vcpu_exits_total{vcpu="0"}"#,
                 r#"kvm_vcpu_exits_total{vcpu="1"}"#,
                 r#"kvm_vcpu_halt_wait_seconds_count{vcpu="0"}"#,
             ]);
+        }
+        if cfg!(target_arch = "x86_64") {
+            // The KVM of arm64 does not count its mappings.
+            samples.push("kvm_vm_pages_4k ");
         }
         missing = missing_metrics(&api, &samples)?;
         remote(&["shutdown"])?;
@@ -510,12 +513,9 @@ fn nested() -> Result<u8> {
         ],
     )?;
     // Only the KVM of x86-64 counts how often a guest ran its own.
-    let nested_runs: &[&str] = if cfg!(target_arch = "x86_64") {
-        &["kvm_vcpu_nested_run_total{"]
-    } else {
-        &[]
-    };
-    let counted = vm.step(Some(NESTED)) && check_metrics(&missing_metrics(&api, nested_runs)?);
+    let counted = vm.step(Some(NESTED))
+        && (cfg!(target_arch = "aarch64")
+            || check_metrics(&missing_metrics(&api, &["kvm_vcpu_nested_run_total{"])?));
     let status = vm.wait()?;
     if !counted {
         return Ok(1);

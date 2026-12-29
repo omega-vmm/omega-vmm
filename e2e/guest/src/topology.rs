@@ -6,7 +6,7 @@
 
 use crate::check::expect;
 use crate::pci;
-use crate::sys::{attr, output};
+use crate::sys::{attr, names, output};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
@@ -29,6 +29,13 @@ fn list(first: u8, len: u8) -> String {
         1 => first.to_string(),
         _ => format!("{first}-{}", first + len - 1),
     }
+}
+
+/// The name of the last cache of `cpu` at `level`, such as index2.
+fn cache(cpu: &Path, level: &str) -> Result<String> {
+    let dir = cpu.join("cache");
+    let at = |name: &String| attr(&dir.join(name), "level").is_ok_and(|l| l == level);
+    (names(&dir).into_iter().rfind(at)).with_context(|| format!("no L{level} cache"))
 }
 
 pub fn run(shape: &Shape, distance: u8) -> Result<()> {
@@ -67,12 +74,14 @@ pub fn run(shape: &Shape, distance: u8) -> Result<()> {
     each("package siblings", "topology/core_siblings_list", &|n| {
         list(first(n, package), package)
     })?;
-    each("L2 sharing", "cache/index2/shared_cpu_list", &|n| {
-        list(first(n, core), core)
-    })?;
-    each("L3 sharing", "cache/index3/shared_cpu_list", &|n| {
-        list(first(n, die), die)
-    })?;
+    for (level, name, of) in [("2", "L2 sharing", core), ("3", "L3 sharing", die)] {
+        // KVM gives an arm64 guest an L1 without a data cache, so the index
+        // of a level is not the same everywhere.
+        let index = cache(&cpus.join("cpu0"), level)?;
+        each(name, &format!("cache/{index}/shared_cpu_list"), &|n| {
+            list(first(n, of), of)
+        })?;
+    }
 
     // `_OSC` grants what the root ports have, of all that Linux asks for.
     let log = output("busybox", &["dmesg"])?;
