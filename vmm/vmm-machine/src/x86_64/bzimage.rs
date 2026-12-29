@@ -57,7 +57,7 @@ impl<'a> BzImage<'a> {
         image.kernel = file
             .get((sectors + 1) * SECTOR..)
             .ok_or_else(|| refused("Underflow occurred during an arithmetic operation"))?;
-        image.start = image.u32_at(CODE32_START).into();
+        image.start = u32_at(&image.header, CODE32_START).into();
         ensure!(
             image.start >= lowest,
             "Kernel Loader: invalid kernel start address"
@@ -68,15 +68,19 @@ impl<'a> BzImage<'a> {
         Ok(image)
     }
 
-    pub(super) fn u32_at(&self, at: usize) -> u32 {
-        u32::from_le_bytes(self.field(at))
-    }
-
     /// The field of the header at `at`, one of the constants above.
     fn field<const N: usize>(&self, at: usize) -> [u8; N] {
-        let at = at - HEADER.start;
-        self.header[at..at + N].try_into().unwrap()
+        field(&self.header, at)
     }
+}
+
+pub(super) fn u32_at(header: &[u8; HEADER.end - HEADER.start], at: usize) -> u32 {
+    u32::from_le_bytes(field(header, at))
+}
+
+fn field<const N: usize>(header: &[u8; HEADER.end - HEADER.start], at: usize) -> [u8; N] {
+    let at = at - HEADER.start;
+    header[at..at + N].try_into().unwrap()
 }
 
 pub(super) fn refused(why: &str) -> Error {
