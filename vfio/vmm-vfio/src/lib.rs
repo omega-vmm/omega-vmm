@@ -6,6 +6,8 @@
 //! vfio-user PF given VF sockets gets SR-IOV and ARI capabilities, and each
 //! VF socket serves one VF.
 
+#![cfg(target_os = "linux")]
+
 mod function;
 mod host;
 mod user;

@@ -6,6 +6,7 @@
 //! SR-IOV capabilities, DMA mappings of memory shared as a file, and
 //! interrupts signalled on eventfds it does not own.
 
+#![cfg(target_os = "linux")]
 #![deny(missing_docs)]
 
 mod caps;

@@ -1,5 +1,7 @@
 //! Tap interfaces: Ethernet frames to and from the host's network stack.
+//! Empty but on Linux.
 
+#![cfg(target_os = "linux")]
 #![deny(missing_docs)]
 
 use std::fs::{File, OpenOptions};
