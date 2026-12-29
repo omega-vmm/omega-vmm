@@ -140,22 +140,17 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Starts a thread. The system says only "try again" when there are as many
-/// as it allows, which helps nobody.
-pub(crate) fn start<T: Send + 'static>(
-    name: String,
-    run: impl FnOnce() -> T + Send + 'static,
-) -> io::Result<JoinHandle<T>> {
-    thread::Builder::new().name(name).spawn(run).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
-            io::Error::new(
-                e.kind(),
-                "no more threads: the host limits them; fewer queues need fewer",
-            )
-        } else {
-            e
-        }
-    })
+/// Why a thread, or a ring, did not start. The system says only "try again"
+/// when there are as many threads as it allows, which helps nobody.
+pub(crate) fn explain(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(
+            e.kind(),
+            "no more threads: the host limits them; fewer queues need fewer",
+        )
+    } else {
+        e
+    }
 }
 
 impl Worker {
@@ -172,14 +167,16 @@ impl Worker {
         let (ctl, rx) = mpsc::channel();
         let woken = wake.try_clone()?;
         let (confined, result) = mpsc::channel();
-        let thread = start(name, move || {
+        let builder = thread::Builder::new().name(name);
+        let body = move || {
             let ok = seccomp.confine(work);
             let failed = ok.is_err();
             drop(confined.send(ok));
             if !failed && (!paused || resumed(&rx)) {
                 run(&mut handler, &poll, &woken, &rx);
             }
-        })?;
+        };
+        let thread = builder.spawn(body).map_err(explain)?;
         result.recv().map_err(io::Error::other)??;
         Ok(Self {
             ctl,

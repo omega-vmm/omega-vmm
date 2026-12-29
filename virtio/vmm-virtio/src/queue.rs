@@ -510,20 +510,10 @@ pub(crate) struct IoVecs(Vec<libc::iovec>);
 // VM lives, longer than any worker.
 unsafe impl Send for IoVecs {}
 
-#[cfg(test)]
-impl From<&mut [u8]> for IoVecs {
-    fn from(buf: &mut [u8]) -> Self {
-        Self(vec![libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        }])
-    }
-}
-
 impl IoVecs {
     /// For a request that reads or writes them later.
-    pub(crate) const fn raw(&self) -> (*const libc::iovec, u32) {
-        (self.0.as_ptr(), self.0.len() as u32)
+    pub(crate) const fn as_slice(&self) -> &[libc::iovec] {
+        self.0.as_slice()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -542,7 +532,7 @@ impl IoVecs {
     /// of them, and macOS fails, where Linux does less, with 2 GiB or more.
     pub(crate) fn fit_one_call(&self) -> bool {
         let len = self.0.iter().map(|v| v.iov_len as u64).sum::<u64>();
-        self.0.len() <= IOV_MAX && (cfg!(target_os = "linux") || i32::try_from(len).is_ok())
+        self.0.len() <= IOV_MAX && len <= host_io::LEN_MAX
     }
 
     /// Has `out` be these but for their first `skip` bytes.

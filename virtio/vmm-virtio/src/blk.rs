@@ -2,27 +2,19 @@
 //! `Ring` of its own that reads and writes guest memory in place, many
 //! requests at a time: an `io_uring` on Linux, threads on macOS.
 
-#[cfg(target_os = "macos")]
-mod threads;
-#[cfg(target_os = "linux")]
-mod uring;
-
+use super::worker::explain;
 use super::{
     Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
     pieces, read,
 };
 use event::epoll::EventSet;
+use host_io::{Op, Ring};
 use log::warn;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(target_os = "macos")]
-use threads as host;
-#[cfg(target_os = "linux")]
-use uring as host;
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
     VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
@@ -38,7 +30,7 @@ use vmm_seccomp::Thread;
 
 pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
-const SECTOR: u64 = 512;
+const SECTOR: u64 = host_io::SECTOR as u64;
 const HEADER: u64 = 16;
 /// Requests started before those done complete, so that the driver has some to
 /// go on with.
@@ -64,7 +56,7 @@ pub struct Blk {
     config: BlkConfig,
     disk: Disk,
     /// Each queue's.
-    rings: Vec<Arc<Mutex<host::Ring>>>,
+    rings: Vec<Arc<Mutex<Ring>>>,
     queue_max_sizes: Vec<u16>,
     /// Each queue's, kept as the device resets.
     counts: Vec<Arc<RequestCounts>>,
@@ -120,14 +112,7 @@ impl Blk {
     pub fn new(config: BlkConfig) -> io::Result<Self> {
         let path = config.path.clone();
         let failed = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(!config.readonly)
-            .custom_flags(if config.direct { host::O_DIRECT } else { 0 })
-            .open(&path)
-            .map_err(failed)?;
-        #[cfg(target_os = "macos")]
-        host::check(&file).map_err(failed)?;
+        let mut file = host_io::open(&path, config.readonly, config.direct).map_err(failed)?;
         // A block device's metadata has no length.
         let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
         Self::with(config, file, len).map_err(failed)
@@ -140,9 +125,9 @@ impl Blk {
         let n = id.len().min(serial.len());
         serial[..n].copy_from_slice(&id[..n]);
         let block = if config.direct {
-            host::direct_block(&file)?
+            host_io::direct_block(&file)?
         } else {
-            SECTOR as u32
+            host_io::SECTOR
         };
         let disk = Disk {
             bytes: len / u64::from(block) * u64::from(block),
@@ -152,7 +137,10 @@ impl Blk {
             serial,
         };
         let rings: Vec<_> = (0..config.queues)
-            .map(|_| host::Ring::new().map(Mutex::new).map(Arc::new))
+            .map(|_| {
+                let ring = Ring::new(QUEUE_SIZE).map_err(explain)?;
+                Ok(Arc::new(Mutex::new(ring)))
+            })
             .collect::<io::Result<_>>()?;
         Ok(Self {
             disk,
@@ -261,13 +249,6 @@ impl VirtioDevice for Blk {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Op {
-    Read(u64),
-    Write(u64),
-    Flush,
-}
-
 /// A request the ring is working on.
 #[derive(Debug)]
 struct Slot {
@@ -289,7 +270,7 @@ struct Requests {
     disk: Disk,
     /// Every write is on the disk itself once it completes.
     durable: bool,
-    ring: Arc<Mutex<host::Ring>>,
+    ring: Arc<Mutex<Ring>>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     moderation: Moderation,
@@ -386,9 +367,10 @@ impl Requests {
                 slots.push(None);
             }
             let slot = slots[at].insert(slot);
-            // SAFETY: the slot keeps the iovecs, and the guest memory they
-            // point to stays mapped, until the request completes.
-            unsafe { ring.push(at, &disk.file, slot.op, &slot.iovecs, *durable) };
+            // SAFETY: the disk keeps its file and the slot the iovecs, and
+            // the guest memory they point to stays mapped, until the request
+            // completes.
+            unsafe { ring.push(at, &disk.file, slot.op, slot.iovecs.as_slice(), *durable) };
             Ok(())
         });
         if any {

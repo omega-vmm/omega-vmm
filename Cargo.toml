@@ -11,6 +11,7 @@ publish = false
 e2e-protocol = { path = "e2e/protocol" }
 event = { path = "sys/event" }
 guest-ram = { path = "sys/guest-ram" }
+host-io = { path = "sys/host-io" }
 nvme-spec = { path = "nvme/nvme-spec" }
 pci-host = { path = "pci/pci-host" }
 pci-irq = { path = "pci/pci-irq" }

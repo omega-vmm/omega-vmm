@@ -93,7 +93,7 @@ scripts for SR-IOV, hot-plug and VMs described in JSON.
 | [`vfio/`](vfio) | Passthrough by VFIO and vfio-user |
 | [`iommu/`](iommu) | Intel VT-d |
 | [`nvme/`](nvme) | NVMe definitions |
-| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, seccomp filters |
+| [`sys/`](sys) | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, disk I/O, seccomp filters |
 | [`e2e/`](e2e), [`fuzz/`](fuzz) | End-to-end tests and fuzz targets |
 
 ## Contributing

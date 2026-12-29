@@ -1,0 +1,18 @@
+[package]
+name = "host-io"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+event.workspace = true
+
+[lints]
+workspace = true

@@ -1,24 +1,27 @@
 //! Threads that each do one request at a time, for want of an `io_uring`.
 
-use super::{IoVecs, Op, SECTOR};
-use crate::worker::start;
+use crate::{Op, SECTOR};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
+use libc::iovec;
 use log::warn;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 
 /// As many requests of a queue as the disk works on at once.
 const THREADS: usize = 4;
 
+/// The most bytes to ask of one system call, which fails with more.
+pub const LEN_MAX: u64 = i32::MAX as u64;
+
 /// What opens a file for direct I/O: `direct_block` asks for it once open.
-pub(super) const O_DIRECT: i32 = 0;
+pub(crate) const O_DIRECT: i32 = 0;
 
 /// Fails unless the host can serve `file`.
-pub(super) fn check(file: &File) -> io::Result<()> {
+pub(crate) fn check(file: &File) -> io::Result<()> {
     // A device has its length and its flush by other means.
     if file.metadata()?.is_file() {
         Ok(())
@@ -32,12 +35,12 @@ pub(super) fn check(file: &File) -> io::Result<()> {
 
 /// Keeps the I/O on `file` out of the host's page cache; the block it is in
 /// multiples of. The host copies what is not aligned.
-pub(super) fn direct_block(file: &File) -> io::Result<u32> {
+pub fn direct_block(file: &File) -> io::Result<u32> {
     // SAFETY: F_NOCACHE takes an int.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(SECTOR as u32)
+    Ok(SECTOR)
 }
 
 /// A request, and the memory it is for.
@@ -46,7 +49,7 @@ struct Job {
     at: usize,
     file: Arc<File>,
     op: Op,
-    iovecs: *const libc::iovec,
+    iovecs: *const iovec,
     len: libc::c_int,
     durable: bool,
 }
@@ -75,15 +78,17 @@ struct Shared {
     signal: EventFd,
 }
 
+/// The requests of one queue of a disk, each known by a number.
 #[derive(Debug)]
-pub(super) struct Ring {
+pub struct Ring {
     shared: Arc<Shared>,
     pushed: Vec<Job>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Ring {
-    pub(super) fn new() -> io::Result<Self> {
+    /// With room for any number of requests, whatever `_entries` is.
+    pub fn new(_entries: u16) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             work: Condvar::new(),
@@ -97,7 +102,8 @@ impl Ring {
         };
         for _ in 0..THREADS {
             let shared = Arc::clone(&ring.shared);
-            let thread = start("disk".into(), move || shared.run())?;
+            let builder = thread::Builder::new().name("disk".into());
+            let thread = builder.spawn(move || shared.run())?;
             ring.threads.push(thread);
         }
         Ok(ring)
@@ -107,28 +113,28 @@ impl Ring {
     ///
     /// # Safety
     ///
-    /// `iovecs` and the memory they point to must outlive the request,
-    /// which `completion` says is done.
-    pub(super) unsafe fn push(
+    /// Until `completion` says the request is done, `file` must stay open,
+    /// `iovecs` where they are, and the memory they point to valid for `op`.
+    pub unsafe fn push(
         &mut self,
         at: usize,
         file: &Arc<File>,
         op: Op,
-        iovecs: &IoVecs,
+        iovecs: &[iovec],
         durable: bool,
     ) {
-        let (iovecs, len) = iovecs.raw();
         self.pushed.push(Job {
             at,
             file: Arc::clone(file),
             op,
-            iovecs,
-            len: len.cast_signed(),
+            iovecs: iovecs.as_ptr(),
+            len: (iovecs.len() as u32).cast_signed(),
             durable,
         });
     }
 
-    pub(super) fn submit(&mut self) {
+    /// Starts the requests queued.
+    pub fn submit(&mut self) {
         let n = self.pushed.len();
         let mut state = self.shared.state.lock().unwrap();
         state.waiting.extend(self.pushed.drain(..));
@@ -139,8 +145,7 @@ impl Ring {
     }
 
     /// Waits until a request is done.
-    #[expect(clippy::unnecessary_wraps, reason = "an io_uring may fail")]
-    pub(super) fn wait(&self) -> io::Result<()> {
+    pub fn wait(&self) -> io::Result<()> {
         let state = self.shared.state.lock().unwrap();
         let finished = &self.shared.finished;
         drop(finished.wait_while(state, |s| s.done.is_empty()).unwrap());
@@ -149,8 +154,7 @@ impl Ring {
 
     /// The requests done, each with how many bytes it moved or the error,
     /// negative.
-    #[expect(clippy::needless_pass_by_ref_mut, reason = "as an io_uring's")]
-    pub(super) fn completion(&mut self) -> impl Iterator<Item = (usize, i32)> + use<> {
+    pub fn completion(&mut self) -> impl Iterator<Item = (usize, i32)> + use<> {
         let mut state = self.shared.state.lock().unwrap();
         if !state.done.is_empty() {
             drop(self.shared.signal.read());
@@ -206,9 +210,9 @@ impl Shared {
 impl Job {
     fn run(&self) -> io::Result<usize> {
         match self.op {
-            Op::Read(offset) => self.transfer(libc::preadv, offset),
+            Op::Read(offset) => self.transfer(libc::preadv, libc::readv, offset),
             Op::Write(offset) => {
-                let n = self.transfer(libc::pwritev, offset)?;
+                let n = self.transfer(libc::pwritev, libc::writev, offset)?;
                 if self.durable {
                     flush(&self.file)?;
                 }
@@ -218,23 +222,22 @@ impl Job {
         }
     }
 
-    fn transfer(&self, call: Transfer, offset: u64) -> io::Result<usize> {
+    fn transfer(&self, at: TransferAt, stream: Transfer, offset: u64) -> io::Result<usize> {
         let fd = self.file.as_raw_fd();
         let offset = i64::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
         loop {
             // SAFETY: whoever pushed the job keeps the iovecs, and the memory
             // they point to, until it is done.
-            let n = unsafe { call(fd, self.iovecs, self.len, offset) };
+            let mut n = unsafe { at(fd, self.iovecs, self.len, offset) };
+            let mut e = io::Error::last_os_error();
+            if n < 0 && e.raw_os_error() == Some(libc::ESPIPE) {
+                // A pipe has no offsets, and an io_uring does without.
+                // SAFETY: as above.
+                n = unsafe { stream(fd, self.iovecs, self.len) };
+                e = io::Error::last_os_error();
+            }
             if let Ok(n) = usize::try_from(n) {
                 return Ok(n);
-            }
-            let e = io::Error::last_os_error();
-            #[cfg(test)]
-            if e.raw_os_error() == Some(libc::ESPIPE) {
-                // An io_uring reads the pipe that stands in for a slow disk.
-                // SAFETY: as above.
-                let n = unsafe { libc::readv(fd, self.iovecs, self.len) };
-                return usize::try_from(n).map_err(|_| io::Error::last_os_error());
             }
             if e.kind() != io::ErrorKind::Interrupted {
                 return Err(e);
@@ -243,12 +246,9 @@ impl Job {
     }
 }
 
-type Transfer = unsafe extern "C" fn(
-    libc::c_int,
-    *const libc::iovec,
-    libc::c_int,
-    libc::off_t,
-) -> libc::ssize_t;
+type Transfer = unsafe extern "C" fn(libc::c_int, *const iovec, libc::c_int) -> libc::ssize_t;
+type TransferAt =
+    unsafe extern "C" fn(libc::c_int, *const iovec, libc::c_int, libc::off_t) -> libc::ssize_t;
 
 /// Has the disk itself keep what was written: `fsync` leaves it in the
 /// disk's cache, but is all that some file systems have.
@@ -276,10 +276,13 @@ fn flush(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, Write};
-    use std::thread;
+    use std::os::fd::OwnedFd;
 
-    fn iovecs(buf: &mut [u8]) -> IoVecs {
-        IoVecs::from(buf)
+    const fn iovecs(buf: &mut [u8]) -> [iovec; 1] {
+        [iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        }]
     }
 
     fn file(len: u64) -> Arc<File> {
@@ -310,7 +313,7 @@ mod tests {
     #[test]
     fn many_requests_each_complete_once() {
         const N: usize = 128;
-        let mut ring = Ring::new().unwrap();
+        let mut ring = Ring::new(128).unwrap();
         let file = file((N * 512) as u64);
         for round in 0..200_u8 {
             let mut data: Vec<[u8; 512]> = (0..N).map(|i| [i as u8 ^ round; 512]).collect();
@@ -339,16 +342,16 @@ mod tests {
 
     #[test]
     fn a_durable_write_a_flush_and_a_read_past_the_end() {
-        let mut ring = Ring::new().unwrap();
+        let mut ring = Ring::new(128).unwrap();
         let mut file = file(100);
         let mut buf = [7; 512];
-        let (data, none) = (iovecs(&mut buf), IoVecs::default());
+        let data = iovecs(&mut buf);
         // SAFETY: the buffer outlives the requests.
         unsafe { ring.push(0, &file, Op::Write(0), &data, true) };
         ring.submit();
         assert_eq!(results(&mut ring, 1), [512]);
         // SAFETY: as above.
-        unsafe { ring.push(0, &file, Op::Flush, &none, false) };
+        unsafe { ring.push(0, &file, Op::Flush, &[], false) };
         ring.submit();
         assert_eq!(results(&mut ring, 1), [0]);
         // SAFETY: as above.
@@ -362,8 +365,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_has_no_offsets() {
+        let mut ring = Ring::new(1).unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        let reader = Arc::new(File::from(OwnedFd::from(reader)));
+        let writer = Arc::new(File::from(OwnedFd::from(writer)));
+        let (mut from, mut to) = ([5; 512], [0; 512]);
+        let (data, back) = (iovecs(&mut from), iovecs(&mut to));
+        // SAFETY: the buffers and files outlive the requests.
+        unsafe { ring.push(0, &writer, Op::Write(512), &data, false) };
+        // SAFETY: as above.
+        unsafe { ring.push(1, &reader, Op::Read(1024), &back, false) };
+        ring.submit();
+        assert_eq!(results(&mut ring, 2), [512; 2]);
+        assert_eq!(from, to);
+    }
+
+    #[test]
     fn an_error_is_the_requests() {
-        let mut ring = Ring::new().unwrap();
+        let mut ring = Ring::new(128).unwrap();
         let read_only = Arc::new(File::open("/dev/null").unwrap());
         let mut buf = [0; 512];
         let data = iovecs(&mut buf);
@@ -383,7 +403,7 @@ mod tests {
     fn direct_io_need_not_be_aligned() {
         let file = file(1 << 16);
         assert_eq!(direct_block(&file).unwrap(), 512);
-        let mut ring = Ring::new().unwrap();
+        let mut ring = Ring::new(128).unwrap();
         let mut buf = [9; 1025];
         let data = iovecs(&mut buf[1..]);
         for op in [Op::Write(512), Op::Read(512)] {

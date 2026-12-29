@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 event.workspace = true
+host-io.workspace = true
 libc.workspace = true
 log.workspace = true
 pcie-link.workspace = true
@@ -19,9 +20,6 @@ virtio-spec.workspace = true
 vm-memory.workspace = true
 vmm-pci.workspace = true
 vmm-seccomp.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-io-uring.workspace = true
 
 [dev-dependencies]
 guest-ram.workspace = true
