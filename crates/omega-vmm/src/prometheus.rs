@@ -3,7 +3,7 @@
 
 use crate::vcpu_exits::{self, ExitDurations};
 use machine::Labels;
-use pci_fabric::{Count, Counter, Durations, Value};
+use metrics::{Count, Counter, Durations, Value};
 use std::fmt::{Debug, Display, Write};
 use std::sync::{Arc, Mutex};
 

@@ -2,7 +2,7 @@ use super::{Interrupt, QueueCounts, readable};
 use event::eventfd::EventFd;
 use libc::c_int;
 use log::warn;
-use pci_fabric::dma::{InFlight, Memory, View};
+use pci::dma::{InFlight, Memory, View};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd};

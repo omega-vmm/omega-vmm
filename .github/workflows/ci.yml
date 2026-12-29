@@ -79,4 +79,4 @@ jobs:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       - run: cargo install kani-verifier --version 0.69.0 --locked && cargo kani setup
-      - run: cargo kani -p pcie-link -p pci-fabric
+      - run: cargo kani -p pci -p pci-spec -p pcie-link

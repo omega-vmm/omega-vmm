@@ -9,7 +9,7 @@ use crate::hypervisor::Arch;
 use anyhow::{Result, ensure};
 use machine::Topology as _;
 use seccomp::Seccomp;
-use vmm_api::config::{Device, Iommu, Vm, Wire};
+use vm_config::{Device, Iommu, Vm, Wire};
 
 pub(crate) const NO_VFIO: &str = "vfio-user and VFIO devices need Linux";
 

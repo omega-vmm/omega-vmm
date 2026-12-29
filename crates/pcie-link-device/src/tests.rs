@@ -1,6 +1,6 @@
 use super::*;
-use pci_fabric::dma::{Mapping, Translations, Walker};
-use pci_fabric::recording_irq;
+use pci::dma::{Mapping, Translations, Walker};
+use pci::recording_irq;
 use pci_fabric::routing::{AcsViolation, Bridge, Node};
 use pci_spec::acs;
 use pcie_link::{Addr, Message, ROOT};
@@ -144,7 +144,7 @@ fn link_device(addr: Addr, ram: &GuestMemoryMmap, irq: Irq) -> LinkDevice {
     d
 }
 
-fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, pci_fabric::Msis) {
+fn connect(ram: &GuestMemoryMmap) -> (LinkDevice, Receiver<Request>, pci::Msis) {
     let (addr, sent) = device();
     let (irq, msis) = recording_irq();
     (link_device(addr, ram, irq), sent, msis)

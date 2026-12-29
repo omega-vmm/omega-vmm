@@ -1,3 +1,5 @@
+//! Configuration space, and the capabilities in it.
+
 use super::Access;
 use pci_spec::{
     BAR_64, BRIDGE_CONTROL, BUS_NUMBERS, CAP_MSI, CAP_MSIX, CAP_PCIE, CAP_PTR, CLASS, CMD_MEM,
@@ -10,21 +12,32 @@ const DWS: usize = 1024;
 
 const CMD_RW: u32 = 0x0546;
 
+/// Device/Port Type in the PCI Express Capabilities Register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PortType {
+    /// An endpoint below a port.
     Endpoint = 0,
+    /// A Root Port.
     RootPort = 4,
+    /// A switch's Upstream Port.
     Upstream = 5,
+    /// A switch's Downstream Port.
     Downstream = 6,
+    /// An endpoint on a root bus.
     Integrated = 9,
 }
 
+/// What a function says it is.
 #[derive(Clone, Copy, Debug)]
 pub struct PciId {
+    /// Vendor ID.
     pub vendor: u16,
+    /// Device ID.
     pub device: u16,
+    /// Class code: base class, subclass and programming interface.
     pub class: u32,
+    /// Revision ID.
     pub revision: u8,
 }
 
@@ -83,6 +96,7 @@ impl ConfigSpace {
         c
     }
 
+    /// A type 0 header.
     pub fn endpoint(id: PciId, subsystem_vendor: u16, subsystem: u16) -> Self {
         let mut c = Self::new(id, 0);
         let subsystem = u32::from(subsystem) << 16 | u32::from(subsystem_vendor);
@@ -91,6 +105,7 @@ impl ConfigSpace {
         c
     }
 
+    /// A type 1 header.
     pub fn bridge(id: PciId) -> Self {
         let mut c = Self::new(id, 1);
         c.reg(BUS_NUMBERS, 0, 0x00ff_ffff);
@@ -121,10 +136,12 @@ impl ConfigSpace {
         self.rw[usize::from(off / 4)] = rw;
     }
 
-    pub(crate) fn w1c(&mut self, off: u16, mask: u32) {
+    /// Has writing a one to a bit of `mask` clear it.
+    pub fn w1c(&mut self, off: u16, mask: u32) {
         self.w1c[usize::from(off / 4)] = mask;
     }
 
+    /// Gives each register its value after reset.
     pub fn reset(&mut self) {
         *self.value = *self.reset;
     }
@@ -146,6 +163,7 @@ impl ConfigSpace {
         self.value[dw] = (self.value[dw] & !rw | value & rw) & !clear;
     }
 
+    /// Reads or writes bytes within one DW, as software may.
     pub fn access(&mut self, off: u16, access: Access<'_>) {
         match access {
             Access::Read(data) => self.read(off, data),
@@ -158,15 +176,19 @@ impl ConfigSpace {
         self.value.get(usize::from(off / 4)).copied().unwrap_or(0)
     }
 
+    /// Sets the DW at `off`, whatever software may write of it.
     pub fn set_u32(&mut self, off: u16, value: u32) {
         self.value[usize::from(off / 4)] = value;
     }
 
-    pub(crate) fn update(&mut self, off: u16, mask: u32, on: bool) {
+    /// Sets the bits of `mask` if `on`, or clears them.
+    pub fn update(&mut self, off: u16, mask: u32, on: bool) {
         let v = self.u32(off);
         self.set_u32(off, if on { v | mask } else { v & !mask });
     }
 
+    /// Adds a capability of `len` bytes, its header included; returns its
+    /// offset.
     pub fn cap(&mut self, id: u8, len: u16) -> u16 {
         let off = self.next_cap;
         assert!(off + len <= EXT_CAPS, "standard capabilities overflow");
@@ -182,10 +204,13 @@ impl ConfigSpace {
         off
     }
 
+    /// Whether it has any extended capability.
     pub const fn has_ext_caps(&self) -> bool {
         self.last_ext.is_some()
     }
 
+    /// Adds an extended capability of `len` bytes, its header included; returns
+    /// its offset.
     pub fn ext_cap(&mut self, id: u16, version: u32, len: u16) -> u16 {
         let off = self.next_ext;
         self.reg(off, u32::from(id) | version << 16, 0);
@@ -207,6 +232,7 @@ impl ConfigSpace {
         }
     }
 
+    /// Where software put the BAR at `off`.
     pub fn bar_address(&self, off: u16) -> u64 {
         let lo = self.u32(off);
         let hi = if lo & BAR_64 != 0 {
@@ -217,6 +243,7 @@ impl ConfigSpace {
         u64::from(hi) << 32 | u64::from(lo & !0xf)
     }
 
+    /// Whether the function answers memory requests.
     pub fn mem_enabled(&self) -> bool {
         self.u32(COMMAND) & CMD_MEM != 0
     }
@@ -282,7 +309,9 @@ impl ConfigSpace {
         off
     }
 
-    pub(crate) fn msi_message(&self, cap: u16) -> Option<(u64, u32)> {
+    /// The address and data the guest gave the MSI capability at `cap`; None
+    /// if it is not enabled.
+    pub fn msi_message(&self, cap: u16) -> Option<(u64, u32)> {
         if self.u32(cap) & msi::ENABLE == 0 {
             return None;
         }

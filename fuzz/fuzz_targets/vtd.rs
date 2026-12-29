@@ -5,8 +5,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use pci_fabric::dma;
-use pci_fabric::{Bdf, Irq};
+use pci::dma;
+use pci::{Bdf, Irq};
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestAddress};
 use vtd::RemappingUnit;

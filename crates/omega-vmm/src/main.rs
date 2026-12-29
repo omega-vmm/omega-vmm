@@ -5,10 +5,10 @@ use omega_vmm::OnReset;
 use seccomp::Seccomp;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vmm_api::config::{
+use vm_config::flags::{self, Devices};
+use vm_config::{
     self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Node, Size,
 };
-use vmm_api::flags::{self, Devices};
 
 /// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
 /// or bound to vfio-pci on this host, and the VMM's own virtio-net, virtio-blk
@@ -122,16 +122,16 @@ struct Args {
 }
 
 impl Args {
-    fn vm(self) -> Result<config::Vm> {
+    fn vm(self) -> Result<vm_config::Vm> {
         if let Some(path) = &self.config {
-            return config::Vm::load(path);
+            return vm_config::Vm::load(path);
         }
         let memory = if self.numa.is_empty() {
             self.memory
         } else {
             Size(self.numa.iter().map(|n| n.memory.0).sum())
         };
-        Ok(config::Vm {
+        Ok(vm_config::Vm {
             kernel: self.kernel.context("--kernel is required")?,
             initramfs: self.initramfs,
             cmdline: self.cmdline,

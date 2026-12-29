@@ -1,6 +1,22 @@
-//! Address Translation Services (PCI Express Base 6.0, chapter 10): the
-//! translations a Translation Agent gives, and the size encoding its
-//! Translation Completions and Invalidate Requests share.
+//! Address Translation Services (PCI Express Base 6.0, chapter 10).
+//!
+//! The Extended Capability, the translations that a Translation Agent gives,
+//! and the size encoding that its Translation Completions and Invalidate
+//! Requests share.
+
+/// ATS Capability, and in its upper half ATS Control.
+pub const CAP: u16 = 0x04;
+/// The capability's length.
+pub const LEN: u16 = 0x08;
+
+/// ATS Capability: Invalidate Queue Depth.
+pub const INVALIDATE_QUEUE_DEPTH: u32 = 0x1f;
+/// ATS Capability: Page Aligned Request.
+pub const PAGE_ALIGNED_REQUEST: u32 = 1 << 5;
+/// ATS Control: Smallest Translation Unit.
+pub const STU: u32 = 0x1f << 16;
+/// ATS Control: Enable.
+pub const ENABLE: u32 = 1 << 31;
 
 /// S: the range is larger than 4 KiB, its size in the low address bits.
 const S: u64 = 1 << 11;

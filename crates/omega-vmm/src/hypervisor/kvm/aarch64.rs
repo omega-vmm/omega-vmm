@@ -19,7 +19,7 @@ pub(super) use machine::aarch64::Aarch64 as Arch;
 use machine::aarch64::layout::{FDT, GICD, GICR, IRQS, MSI_IRQS};
 use machine::aarch64::{Conduit, Firmware, MSI_DOORBELL, Topology, msi_frame};
 use machine::{Bus, Device, Exit, Topology as _};
-use pci_fabric::Irq;
+use pci::Irq;
 use std::mem;
 
 /// Linux 6.16's `KVM_CAP_ARM_EL2`, which `kvm_bindings` has not.

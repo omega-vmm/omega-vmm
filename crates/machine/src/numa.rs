@@ -5,7 +5,7 @@
 use crate::Topology;
 use anyhow::{Result, bail, ensure};
 use std::ops::Range;
-use vmm_api::config::{Device, Vm};
+use vm_config::{Device, Vm};
 
 /// The distance from a node to itself, and the default to another.
 const LOCAL: u8 = 10;
@@ -116,8 +116,8 @@ pub fn nodes<T: Topology>(vm: &Vm, topology: T, ram: &[Range<u64>]) -> Result<Ve
 mod tests {
     use super::*;
     use crate::{aarch64, x86_64};
-    use vmm_api::config::{self, Size};
-    use vmm_api::flags;
+    use vm_config::flags;
+    use vm_config::{self as config, Size};
 
     /// Between two pieces of RAM, for devices.
     const HOLE: Range<u64> = 3 << 30..4 << 30;

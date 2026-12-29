@@ -89,14 +89,17 @@ The crates are in [`crates/`](crates), each in a directory of its name:
 
 | Crates | Contents |
 | --- | --- |
-| `omega-vmm`, `vmm-api` | The VMM, and its configuration and command-line client |
+| `omega-vmm`, `omega-remote` | The VMM, and its command-line client |
+| `vm-config` | A VM as JSON or flags describe it |
 | `machine` | The machines of both architectures: address maps, ACPI and how Linux boots |
-| `pci-*`, `pcie-*` | PCI Express hierarchy, links and interrupts |
+| `pci` | What PCI devices are made of: configuration space, interrupts and DMA |
+| `pci-*`, `pcie-*` | PCI Express hierarchy and links |
 | `virtio-*` | Virtio devices, and a driver and conformance suite to test them |
 | `vfio-*` | Passthrough by VFIO and vfio-user |
 | `vtd` | Intel VT-d |
 | `nvme-spec` | NVMe definitions |
-| `event`, `tap`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, guest RAM, disk I/O, seccomp filters |
+| `metrics` | Counters and histograms |
+| `event`, `tap`, `unix-socket`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, sockets, guest RAM, disk I/O, seccomp filters |
 | `e2e-*` | End-to-end tests |
 
 A crate's suffix is its role: `-spec` has a standard's definitions, `-device` a

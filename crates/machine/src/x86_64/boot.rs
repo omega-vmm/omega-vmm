@@ -16,8 +16,8 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
+use vm_config::Vm;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_api::config::Vm;
 
 const E820_RAM: u32 = 1;
 const E820_RESERVED: u32 = 2;

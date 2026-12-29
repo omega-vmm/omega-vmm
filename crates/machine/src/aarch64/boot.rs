@@ -12,9 +12,9 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::Path;
+use vm_config::Vm;
 use vm_fdt::FdtWriter;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
-use vmm_api::config::Vm;
 
 /// Linux's `COMMAND_LINE_SIZE`, which has room for a NUL.
 const CMDLINE_MAX: usize = 2048;
@@ -151,7 +151,7 @@ mod tests {
     use super::super::layout::{self, RAM};
     use super::*;
     use std::path::PathBuf;
-    use vmm_api::config::{Cpus, Iommu, Size};
+    use vm_config::{Cpus, Iommu, Size};
 
     const TABLES: efi::Tables = efi::Tables {
         system_table: 0x1234,

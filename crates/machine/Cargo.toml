@@ -12,12 +12,12 @@ event.workspace = true
 flate2 = { version = "1.2.0", default-features = false, features = ["sirocco", "runtime_detection"] }
 linux-loader = { version = "0.14.0", default-features = false }
 log.workspace = true
-pci-fabric.workspace = true
+pci.workspace = true
+vm-config.workspace = true
 vm-device = "0.1.0"
 vm-fdt = "0.3.0"
 vm-memory.workspace = true
 vm-superio = "0.8.2"
-vmm-api.workspace = true
 vtd.workspace = true
 
 [lints]

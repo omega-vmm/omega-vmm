@@ -4,13 +4,14 @@
 //! and Invalidate Requests. Requests for a peer's BAR route to it.
 
 use log::warn;
-use pci_fabric::config_space::{copy_lanes, lanes};
-use pci_fabric::dma::{self, DeviceTlb, Requester};
+use pci::config_space::{copy_lanes, lanes};
+use pci::dma::{self, DeviceTlb, Requester};
+use pci::{Access, Bdf, ConfigRequest, Irq};
 use pci_fabric::routing::{self, AcsViolation, Destination, Routing};
-use pci_fabric::{Access, Bdf, ConfigRequest, ErrorMessage, Irq, PciDevice};
+use pci_fabric::{ErrorMessage, PciDevice};
 use pci_spec::aer::Severity;
+use pci_spec::ats::Translation;
 use pci_spec::{self as spec, sriov};
-use pcie_link::ats::Translation;
 use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest, Request};
 use pcie_link::{Addr, DownstreamPort, Host, Route};
 use std::collections::{BTreeMap, BTreeSet};

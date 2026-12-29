@@ -1,6 +1,6 @@
-use crate::metrics::Text;
+use crate::prometheus::Text;
 use machine::{Bus, Labels, Place};
-use pci_fabric::{Durations, Histogram};
+use metrics::{Durations, Histogram};
 use std::sync::Arc;
 use std::time::Duration;
 

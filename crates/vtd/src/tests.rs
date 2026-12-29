@@ -1,8 +1,8 @@
 mod model;
 
 use super::*;
-use pci_fabric::dma;
-use pci_fabric::{Msis, recording_irq};
+use pci::dma;
+use pci::{Msis, recording_irq};
 use std::sync::Mutex;
 use vm_memory::Permissions;
 

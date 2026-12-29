@@ -23,9 +23,11 @@ iommufd-ioctls = "0.5.0"
 libc = "0.2.191"
 log = "0.4.35"
 machine = { path = "crates/machine" }
+metrics = { path = "crates/metrics" }
 nvme-spec = { path = "crates/nvme-spec" }
+omega-remote = { path = "crates/omega-remote" }
+pci = { path = "crates/pci" }
 pci-fabric = { path = "crates/pci-fabric" }
-pci-irq = { path = "crates/pci-irq" }
 pci-spec = { path = "crates/pci-spec" }
 pci-testing = { path = "crates/pci-testing" }
 pcie-link = { path = "crates/pcie-link" }
@@ -35,6 +37,7 @@ seccomp = { path = "crates/seccomp" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tap = { path = "crates/tap" }
+unix-socket = { path = "crates/unix-socket" }
 vfio-bindings = "0.7.0"
 vfio-device = { path = "crates/vfio-device" }
 vfio-function = { path = "crates/vfio-function" }
@@ -44,8 +47,8 @@ virtio-bindings = "0.2.7"
 virtio-device = { path = "crates/virtio-device" }
 virtio-spec = { path = "crates/virtio-spec" }
 virtio-testing = { path = "crates/virtio-testing" }
+vm-config = { path = "crates/vm-config" }
 vm-memory = { version = "0.18.0", features = ["backend-mmap", "iommu"] }
-vmm-api = { path = "crates/vmm-api" }
 vmm-sys-util = "0.15.0"
 vtd = { path = "crates/vtd" }
 

@@ -10,8 +10,8 @@ use super::{
 use disk_io::{Op, Ring};
 use event::epoll::EventSet;
 use log::warn;
-use pci_fabric::dma::InFlight;
-use pci_fabric::{Count, Counter, Durations, Histogram, Value};
+use metrics::{Count, Counter, Durations, Histogram, Value};
+use pci::dma::InFlight;
 use seccomp::Thread;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};

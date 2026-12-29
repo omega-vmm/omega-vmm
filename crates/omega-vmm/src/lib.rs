@@ -7,7 +7,7 @@ mod api;
 mod device_manager;
 mod host;
 mod hypervisor;
-mod metrics;
+mod prometheus;
 mod signals;
 mod terminal;
 mod vcpu_exits;
@@ -19,7 +19,7 @@ use log::{info, warn};
 use machine::{
     Arch as _, Bus, Exit, Machine, Parts, SerialDevice, SerialInput, Topology as _, acpi, numa,
 };
-use metrics::Metrics;
+use prometheus::Metrics;
 use seccomp::Seccomp;
 use std::fs::File;
 use std::io::Write;
@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
 use virtio_device::Console;
-use vmm_api::config::{ConsoleOutput, Device, Vm};
+use vm_config::{ConsoleOutput, Device, Vm};
 
 /// Where the guest's serial port and virtio console go.
 #[derive(Debug)]

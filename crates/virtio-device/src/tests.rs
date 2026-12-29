@@ -5,10 +5,12 @@ use super::{
     VirtioPci, Vsock, blk::FEATURES as BLK, blk::QUEUE_SIZE, iommu::FEATURES as IOMMU,
     net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES, vsock::FEATURES as VSOCK,
 };
-use pci_fabric::Bdf;
-use pci_fabric::config_space::PortType;
-use pci_fabric::dma::{Mapping, Requester};
-use pci_fabric::{Access, ConfigRequest, Msis, PciDevice, Value, recording_irq};
+use metrics::Value;
+use pci::Bdf;
+use pci::config_space::PortType;
+use pci::dma::{Mapping, Requester};
+use pci::{Access, ConfigRequest, Msis, recording_irq};
+use pci_fabric::PciDevice;
 use pci_spec::{CMD_MEM, COMMAND};
 use pci_testing::{Function, HOST, HOST_SIZE, IOVA, MSI_WINDOW, PAGE, Wire, iova};
 use seccomp::Seccomp;

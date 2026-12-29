@@ -1,5 +1,5 @@
 [package]
-name = "pci-irq"
+name = "pci"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -8,6 +8,10 @@ publish.workspace = true
 event.workspace = true
 log.workspace = true
 pci-spec.workspace = true
+vm-memory.workspace = true
+
+[dev-dependencies]
+guest-ram.workspace = true
 
 [lints]
 workspace = true

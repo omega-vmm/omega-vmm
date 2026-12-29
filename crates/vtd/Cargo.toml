@@ -6,8 +6,8 @@ publish.workspace = true
 
 [dependencies]
 log.workspace = true
-pci-fabric.workspace = true
-pcie-link.workspace = true
+pci.workspace = true
+pci-spec.workspace = true
 vm-memory.workspace = true
 
 [dev-dependencies]

@@ -15,7 +15,7 @@ pub(super) use machine::x86_64::X86_64 as Arch;
 use machine::x86_64::boot::registers;
 use machine::x86_64::{Firmware, Topology};
 use machine::{Bus, Device, Exit, Topology as _};
-use pci_fabric::Irq;
+use pci::Irq;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
 const IA32_MISC_ENABLE: u32 = 0x1a0;

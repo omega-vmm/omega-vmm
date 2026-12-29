@@ -1,12 +1,8 @@
 [package]
-name = "vmm-api"
+name = "vm-config"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-[[bin]]
-name = "omega-remote"
-path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true

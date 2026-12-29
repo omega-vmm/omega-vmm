@@ -12,7 +12,6 @@ use super::{Broken, DescriptorChain, Handler, IoVecs, Poll, VirtioDevice, Virtqu
 use super::{pieces, read, readable};
 use event::epoll::EventSet;
 use log::{debug, warn};
-use pcie_link::remove_stale_socket;
 use seccomp::Thread;
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use std::borrow::Cow;
@@ -77,7 +76,7 @@ impl Vsock {
             let e = format!("CID {cid}: 0 to 2 and {} are reserved", u32::MAX);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
         }
-        remove_stale_socket(&socket)?;
+        unix_socket::remove_stale(&socket)?;
         let listener = UnixListener::bind(&socket)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
         listener.set_nonblocking(true)?;

@@ -8,7 +8,6 @@
 
 #![deny(missing_docs)]
 
-pub mod ats;
 mod downstream_port;
 mod host;
 #[cfg(target_os = "macos")]
@@ -23,9 +22,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 /// The root complex's Requester and Completer ID.
@@ -148,7 +146,7 @@ impl Addr {
     pub fn listen(&self) -> io::Result<Listener> {
         Ok(match self {
             Self::Unix(path) => {
-                remove_stale_socket(path)?;
+                unix_socket::remove_stale(path)?;
                 Listener::Unix(UnixListener::bind(path)?)
             }
             Self::Tcp(addr) => Listener::Tcp(TcpListener::bind(addr)?),
@@ -165,19 +163,6 @@ impl Addr {
                 Stream::Tcp(s)
             }
         })
-    }
-}
-
-/// Fails if something other than a socket is at `path`.
-pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} exists and is not a socket", path.display()),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
     }
 }
 

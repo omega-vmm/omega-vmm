@@ -1,6 +1,8 @@
 use super::port::{Port, Status};
-use super::{Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, PciDevice};
-use crate::dma::Requester;
+use super::{ErrorMessage, PciDevice};
+use metrics::Count;
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use std::sync::Arc;
 
 /// The devices on one bus, device n at index n.

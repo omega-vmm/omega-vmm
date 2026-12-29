@@ -1,7 +1,7 @@
 use super::*;
-use pci_fabric::config_space::{ConfigSpace, PciId, PortType};
-use pci_fabric::dma::{Mapper, Mapping};
-use pci_fabric::{Msis, recording_irq};
+use pci::config_space::{ConfigSpace, PciId, PortType};
+use pci::dma::{Mapper, Mapping};
+use pci::{Msis, recording_irq};
 use pci_spec::BAR0;
 use std::collections::BTreeMap;
 use std::fs::File;

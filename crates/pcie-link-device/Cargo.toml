@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 log.workspace = true
+pci.workspace = true
 pci-fabric.workspace = true
 pci-spec.workspace = true
 pcie-link.workspace = true

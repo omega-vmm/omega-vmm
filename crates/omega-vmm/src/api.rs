@@ -20,7 +20,7 @@
 //! Errors are `{"error": "<why>"}`.
 
 use crate::device_manager::{DeviceManager, Error};
-use crate::metrics::Metrics;
+use crate::prometheus::Metrics;
 use anyhow::{Result, anyhow};
 use log::{info, warn};
 use machine::Line;
@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
-use vmm_api::config::{Device, PortError, Vm};
+use vm_config::{Device, PortError, Vm};
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;
@@ -48,7 +48,7 @@ pub(crate) struct Vmm {
 }
 
 pub(crate) fn serve(path: &Path, vmm: Vmm) -> Result<()> {
-    pcie_link::remove_stale_socket(path)?;
+    unix_socket::remove_stale(path)?;
     let server = Server::http_unix(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     info!("API on {}", path.display());
     let content = |of: &str| Header::from_bytes("Content-Type", of).unwrap();
@@ -172,15 +172,15 @@ mod tests {
     use crate::host::{self, Host};
     use crate::hypervisor::Arch;
     use machine::Arch as _;
-    use pci_fabric::{IoEvents, recording_irq};
+    use omega_remote::request;
+    use pci::{IoEvents, recording_irq};
     use seccomp::Seccomp;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use std::time::Duration;
+    use vm_config::{Iommu, RootPort, Size, State};
     use vm_memory::GuestAddress;
-    use vmm_api::config::{Iommu, RootPort, Size, State};
-    use vmm_api::request;
 
     fn setup() -> Vmm {
         setup_on(host::HERE)
@@ -351,7 +351,8 @@ mod tests {
     #[test]
     fn a_client_that_stalls_holds_up_no_other() {
         let vmm = setup();
-        let socket = std::env::temp_dir().join(format!("vmm-api-{}.sock", std::process::id()));
+        let socket =
+            std::env::temp_dir().join(format!("omega-vmm-api-{}.sock", std::process::id()));
         serve(&socket, vmm).unwrap();
         let put = "PUT /v1/ports/rp0/device HTTP/1.1\r\nHost: vmm\r\n";
         let mut stalled = UnixStream::connect(&socket).unwrap();
@@ -380,7 +381,7 @@ mod tests {
     #[test]
     fn requests_over_the_socket() {
         let vmm = setup();
-        let dir = std::env::temp_dir().join(format!("vmm-api-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omega-vmm-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("api.sock");
         serve(&socket, vmm).unwrap();

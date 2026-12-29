@@ -4,9 +4,10 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use pci_fabric::config_space::PortType;
-use pci_fabric::dma;
-use pci_fabric::{Access, Bdf, ConfigRequest, Irq, PciDevice};
+use pci::config_space::PortType;
+use pci::dma;
+use pci::{Access, Bdf, ConfigRequest, Irq};
+use pci_fabric::PciDevice;
 use seccomp::Seccomp;
 use std::fs::File;
 use std::io;

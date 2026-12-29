@@ -7,13 +7,13 @@ use machine::{
     Aarch64, Arch, Bus, Device, Labels, Line, Machine, Parts, Place, Region, SerialDevice,
     Topology as _, X86_64,
 };
-use pci_fabric::{IoEvents, recording_irq};
+use pci::{IoEvents, recording_irq};
 use seccomp::Seccomp;
 use std::ops::RangeInclusive;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use vm_config::{self as config, Iommu, RootPort};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
-use vmm_api::config::{self, Iommu, RootPort};
 
 const GIB: u64 = 1 << 30;
 

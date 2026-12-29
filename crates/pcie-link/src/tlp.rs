@@ -1,9 +1,9 @@
 //! Transaction Layer Packets (PCI Express Base 6.0, chapter 2), as DWs:
 //! the requests the root complex and a device make, and their completions.
 
-use crate::ats::{self, Translation};
 use pci_spec::Bdf;
 use pci_spec::aer::Severity;
+use pci_spec::ats::{self, Translation};
 use std::fmt;
 use std::ops::Range;
 

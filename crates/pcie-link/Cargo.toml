@@ -8,6 +8,7 @@ publish.workspace = true
 log.workspace = true
 pci-spec.workspace = true
 serde.workspace = true
+unix-socket.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

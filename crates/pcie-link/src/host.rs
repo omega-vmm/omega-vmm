@@ -1,9 +1,9 @@
 use crate::ROOT;
-use crate::ats::Translation;
 use crate::tlp::{self, Completion, CplStatus, DecodeError, DeviceRequest};
 use log::{debug, warn};
 use pci_spec::Bdf;
 use pci_spec::aer::Severity;
+use pci_spec::ats::Translation;
 
 /// Where the hierarchy above a link sends a memory request from below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

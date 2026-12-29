@@ -4,11 +4,12 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use pci_fabric::config_space::PortType;
+use pci::config_space::PortType;
+use pci::{Access, Irq};
+use pci_fabric::PciDevice;
 use pci_fabric::port::Port;
 use pci_fabric::root::RootComplex;
 use pci_fabric::switch::Switch;
-use pci_fabric::{Access, Irq, PciDevice};
 use pci_spec::aer::Error;
 use seccomp::Seccomp;
 use std::io;
