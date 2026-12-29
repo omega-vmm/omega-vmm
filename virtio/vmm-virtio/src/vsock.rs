@@ -10,6 +10,7 @@
 
 use super::{Broken, DescriptorChain, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers};
 use super::{pieces, read, readable};
+use event::epoll::EventSet;
 use log::{debug, warn};
 use pcie_link::remove_stale_socket;
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -30,7 +31,6 @@ use virtio_spec::vsock::{
 };
 use vm_memory::Permissions;
 use vmm_seccomp::Thread;
-use vmm_sys_util::epoll::EventSet;
 
 const QUEUE_SIZES: [u16; 3] = [256; 3];
 pub(super) const FEATURES: u64 = bit(F_STREAM);

@@ -5,6 +5,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+event.workspace = true
 io-uring.workspace = true
 libc.workspace = true
 log.workspace = true
@@ -19,7 +20,6 @@ virtio-spec.workspace = true
 vm-memory.workspace = true
 vmm-pci.workspace = true
 vmm-seccomp.workspace = true
-vmm-sys-util.workspace = true
 
 [dev-dependencies]
 pci-host.workspace = true

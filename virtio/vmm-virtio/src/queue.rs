@@ -1,4 +1,5 @@
 use super::{Interrupt, QueueCounts, readable};
+use event::eventfd::EventFd;
 use libc::c_int;
 use log::warn;
 use std::io;
@@ -10,7 +11,6 @@ use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, Permissions};
 use vmm_pci::dma::{InFlight, Memory, View};
-use vmm_sys_util::eventfd::EventFd;
 
 /// Where the available and used rings keep their index, and their entries
 /// after it.

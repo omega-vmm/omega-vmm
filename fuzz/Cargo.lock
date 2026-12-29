@@ -149,6 +149,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "event"
+version = "0.0.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -246,9 +255,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "pci-irq"
 version = "0.0.0"
 dependencies = [
+ "event",
  "log",
  "pci-spec",
- "vmm-sys-util",
 ]
 
 [[package]]
@@ -448,13 +457,13 @@ dependencies = [
 name = "vmm-pci"
 version = "0.0.0"
 dependencies = [
+ "event",
  "libc",
  "log",
  "pci-irq",
  "pci-spec",
  "pcie-link",
  "vm-memory",
- "vmm-sys-util",
 ]
 
 [[package]]
@@ -480,6 +489,7 @@ dependencies = [
 name = "vmm-virtio"
 version = "0.0.0"
 dependencies = [
+ "event",
  "io-uring",
  "libc",
  "log",
@@ -494,7 +504,6 @@ dependencies = [
  "vm-memory",
  "vmm-pci",
  "vmm-seccomp",
- "vmm-sys-util",
 ]
 
 [[package]]

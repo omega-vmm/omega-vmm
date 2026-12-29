@@ -8,6 +8,8 @@ use super::{
     Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
     pieces, read, readable,
 };
+use event::epoll::EventSet;
+use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
 use std::fs::File;
 use std::io;
@@ -29,8 +31,6 @@ use vm_memory::Permissions;
 use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter, Value};
 use vmm_seccomp::Thread;
-use vmm_sys_util::epoll::EventSet;
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 const QUEUE_SIZE: u16 = 256;
 const CTRL_QUEUE_SIZE: u16 = 64;

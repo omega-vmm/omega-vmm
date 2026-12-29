@@ -1,10 +1,10 @@
+use event::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::warn;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::thread;
-use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// An eventfd for each of a device's MSI or MSI-X vectors, and a thread
 /// that calls `fire` with a vector's number each time its eventfd is

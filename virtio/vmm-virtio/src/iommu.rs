@@ -3,6 +3,7 @@
 //! guest; the fabric keeps `Endpoints` told which functions those are.
 
 use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, read};
+use event::epoll::EventSet;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -20,7 +21,6 @@ use vm_memory::Permissions;
 use vmm_pci::Bdf;
 use vmm_pci::dma::{Mapping, Requester};
 use vmm_seccomp::Thread;
-use vmm_sys_util::epoll::EventSet;
 
 /// The request queue, and the event queue, where the device reports no
 /// faults.

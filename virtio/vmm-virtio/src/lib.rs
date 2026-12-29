@@ -21,6 +21,7 @@ pub use vsock::Vsock;
 pub use worker::Workers;
 pub(crate) use worker::{Handler, Poll, readable};
 
+use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
 use pci_irq::msix::{Location, Msix};
 use pci_spec as spec;
@@ -46,7 +47,6 @@ use vmm_pci::config_space::{ConfigSpace, PciId, PortType};
 use vmm_pci::dma::{self, Requester};
 use vmm_pci::{Access, Bdf, ConfigRequest, Count, Counter, Doorbell, Irq, PciDevice, Value};
 use vmm_seccomp::Seccomp;
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// What every device offers: the features the platform requires, and the
 /// ring features `Virtqueue` implements.

@@ -1,3 +1,5 @@
+use event::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::warn;
 use std::hint;
 use std::io;
@@ -6,8 +8,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vmm_seccomp::{Seccomp, Thread};
-use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// What a worker thread does with the file descriptors it watches.
 pub(crate) trait Handler: Send + 'static {

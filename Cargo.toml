@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "net/*", "nvme/*", "vmm/*", "e2e/*"]
+members = ["pci/*", "virtio/*", "vfio/*", "iommu/*", "net/*", "nvme/*", "vmm/*", "e2e/*", "sys/*"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 e2e-protocol = { path = "e2e/protocol" }
+event = { path = "sys/event" }
 nvme-spec = { path = "nvme/nvme-spec" }
 pci-host = { path = "pci/pci-host" }
 pci-irq = { path = "pci/pci-irq" }

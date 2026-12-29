@@ -21,12 +21,12 @@ pub use pci_irq::{Access, Irq, Msis, recording_irq};
 
 use crate::dma::Requester;
 use config_space::PciId;
+use event::eventfd::EventFd;
 pub use pci_spec::Bdf;
 use port::{Port, Status};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use vmm_sys_util::eventfd::EventFd;
 
 const VENDOR: u16 = 0x1234;
 pub(crate) const HOST_BRIDGE: PciId = PciId {

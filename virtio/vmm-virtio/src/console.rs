@@ -2,6 +2,7 @@
 //! transmit queue written to an output.
 
 use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, readable};
+use event::epoll::EventSet;
 use log::warn;
 use std::fmt;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
@@ -9,7 +10,6 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_ids::VIRTIO_ID_CONSOLE;
 use vmm_seccomp::Thread;
-use vmm_sys_util::epoll::EventSet;
 
 const QUEUE_SIZES: [u16; 2] = [256; 2];
 const RX: u64 = 0;

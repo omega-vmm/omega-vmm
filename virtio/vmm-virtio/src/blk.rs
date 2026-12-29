@@ -7,6 +7,7 @@ use super::{
     Broken, DescriptorChain, DeviceConfig, Handler, IoVecs, Poll, VirtioDevice, Virtqueue, Workers,
     pieces, read,
 };
+use event::epoll::EventSet;
 use io_uring::register::Restriction;
 use io_uring::{IoUring, opcode, types};
 use log::warn;
@@ -31,7 +32,6 @@ use vm_memory::{Address, Bytes, GuestAddress, Permissions};
 use vmm_pci::dma::InFlight;
 use vmm_pci::{Count, Counter, Durations, Histogram, Value};
 use vmm_seccomp::Thread;
-use vmm_sys_util::epoll::EventSet;
 
 pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
