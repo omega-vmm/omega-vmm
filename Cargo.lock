@@ -221,6 +221,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "e2e-agent"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "e2e-guest"
 version = "0.0.0"
 dependencies = [
@@ -238,6 +248,15 @@ dependencies = [
  "virtio-bindings",
  "virtio-spec",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "e2e-harness"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "e2e-agent",
+ "serde_json",
 ]
 
 [[package]]

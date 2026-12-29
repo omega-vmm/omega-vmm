@@ -41,10 +41,11 @@ enum Task {
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
     /// Boot guests to test the VMM: `e2e TEST`, or without TEST each of
-    /// topology, virtio, clock, power, reboot, stop and refuse.
+    /// topology, virtio, clock, power, reboot, stop, refuse and vm.
     E2e {
         /// Another TEST is nested, ubuntu or bench; what follows is its own,
-        /// as `e2e help` of target/release has it.
+        /// as `e2e help` of target/release has it. The tests of
+        /// e2e/harness are vm; what follows chooses among them.
         #[arg(
             value_name = "TEST",
             trailing_var_arg = true,
@@ -90,7 +91,8 @@ fn lint() -> Result<()> {
 
 fn clippy(target: Option<&str>) -> Result<()> {
     let mut command = at_top("cargo");
-    command.args(["clippy", "--all-targets"]);
+    // The tests that boot guests are no target unless named.
+    command.args(["clippy", "--all-targets", "--test", "vm"]);
     if let Some(target) = target {
         command.args(["--target", target]);
     }
@@ -144,8 +146,13 @@ fn e2e(test: &[OsString]) -> Result<()> {
     vmm()?;
     let Some(name) = test.first() else {
         guest()?;
-        return E2E.iter().try_for_each(|test| run(runner().arg(test)));
+        E2E.iter().try_for_each(|test| run(runner().arg(test)))?;
+        return vm_tests(&[]);
     };
+    if name == "vm" {
+        guest()?;
+        return vm_tests(&test[1..]);
+    }
     let mut command = runner();
     command.args(test);
     if name == "ubuntu" {
@@ -161,6 +168,13 @@ fn e2e(test: &[OsString]) -> Result<()> {
         command.env("TMPDIR", "/dev/shm");
     }
     run(&mut command)
+}
+
+/// Runs the tests of e2e/harness that `args`, those of a test program, choose.
+fn vm_tests(args: &[OsString]) -> Result<()> {
+    run(at_top("cargo")
+        .args(["test", "-p", "e2e-harness", "--test", "vm", "--"])
+        .args(args))
 }
 
 /// The e2e runner, in the caller's directory, to which the paths it is given
