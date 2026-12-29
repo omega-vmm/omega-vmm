@@ -67,6 +67,8 @@ pub(crate) fn tables(p: &Platform<'_>) -> Vec<Vec<u8>> {
 }
 
 fn madt(p: &Platform<'_>) -> Vec<u8> {
+    /// ACPI 6.5's, whose GICC structure of 82 bytes `acpi_tables` has.
+    const REVISION: u8 = 6;
     let mut madt = MADT::new(OEM, TABLE, 1, LocalInterruptController::Address(0));
     for n in 0..p.topology.count() {
         let mut gicc = Gicc::new(EnabledStatus::Enabled)
@@ -83,6 +85,7 @@ fn madt(p: &Platform<'_>) -> Vec<u8> {
     madt.add_structure(Gicr::new(GICR.start, len));
     let mut madt = bytes(&madt);
     madt.extend(msi_frame());
+    madt[8] = REVISION;
     finish(madt)
 }
 
@@ -293,6 +296,7 @@ mod tests {
     #[test]
     fn the_madt_has_the_gic_and_every_cpu() {
         let table = madt(&platform("cores=17", Conduit::Hvc));
+        assert_eq!(table[8], 6, "the revision that has GICCs of 82 bytes");
         let found = structures(&table, 44);
         let kinds: Vec<u8> = found.iter().map(|(_, s)| s[0]).collect();
         assert_eq!(kinds[..17], [0xb; 17]);
