@@ -1,6 +1,7 @@
 //! Threads that each do one request at a time, for want of an `io_uring`.
 
 use super::{IoVecs, Op, SECTOR};
+use crate::worker::start;
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::warn;
 use std::collections::VecDeque;
@@ -8,7 +9,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
 /// As many requests of a queue as the disk works on at once.
 const THREADS: usize = 4;
@@ -96,8 +97,8 @@ impl Ring {
         };
         for _ in 0..THREADS {
             let shared = Arc::clone(&ring.shared);
-            let thread = thread::Builder::new().name("disk".into());
-            ring.threads.push(thread.spawn(move || shared.run())?);
+            let thread = start("disk".into(), move || shared.run())?;
+            ring.threads.push(thread);
         }
         Ok(ring)
     }
@@ -275,6 +276,7 @@ fn flush(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, Write};
+    use std::thread;
 
     fn iovecs(buf: &mut [u8]) -> IoVecs {
         IoVecs::from(buf)

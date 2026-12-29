@@ -140,6 +140,24 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Starts a thread. The system says only "try again" when there are as many
+/// as it allows, which helps nobody.
+pub(crate) fn start<T: Send + 'static>(
+    name: String,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<JoinHandle<T>> {
+    thread::Builder::new().name(name).spawn(run).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                e.kind(),
+                "no more threads: the host limits them; fewer queues need fewer",
+            )
+        } else {
+            e
+        }
+    })
+}
+
 impl Worker {
     fn spawn(
         seccomp: Seccomp,
@@ -154,7 +172,7 @@ impl Worker {
         let (ctl, rx) = mpsc::channel();
         let woken = wake.try_clone()?;
         let (confined, result) = mpsc::channel();
-        let thread = thread::Builder::new().name(name).spawn(move || {
+        let thread = start(name, move || {
             let ok = seccomp.confine(work);
             let failed = ok.is_err();
             drop(confined.send(ok));
