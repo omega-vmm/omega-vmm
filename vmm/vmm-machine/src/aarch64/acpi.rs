@@ -4,8 +4,8 @@
 use super::layout::{COM1_IRQ, GICD, GICR, MSI_FRAME, MSI_IRQS, SERIAL};
 use super::topology::{Topology, mpidr};
 use crate::Topology as _;
-use crate::acpi::{OEM, TABLE, bytes};
-use acpi_tables::aml::{self, Memory32Fixed};
+use crate::acpi::{OEM, Raw, TABLE, bytes};
+use acpi_tables::aml;
 use acpi_tables::fadt::FADTBuilder;
 use acpi_tables::gas::{AccessSize, AddressSpace, GAS};
 use acpi_tables::madt::{
@@ -210,11 +210,6 @@ pub(super) fn cpu_affinity(cpu: u8, domain: u32) -> Vec<u8> {
     gicc
 }
 
-pub(super) fn serial_registers() -> Memory32Fixed {
-    let len = (SERIAL.end - SERIAL.start) as u32;
-    Memory32Fixed::new(true, SERIAL.start as u32, len)
-}
-
 /// The CPUs in their sockets, by the numbers they have in the MADT and PPTT.
 pub(super) fn sockets(topology: Topology) -> Vec<u8> {
     let per_socket = topology.cores() * topology.threads();
@@ -238,15 +233,6 @@ pub(super) fn sockets(topology: Topology) -> Vec<u8> {
         ));
     }
     out
-}
-
-/// AML as it is.
-struct Raw(Vec<u8>);
-
-impl acpi_tables::Aml for Raw {
-    fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
-        sink.vec(&self.0);
-    }
 }
 
 #[cfg(test)]

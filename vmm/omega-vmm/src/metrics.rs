@@ -4,6 +4,7 @@
 use crate::vcpu_exits::{self, ExitDurations};
 use std::fmt::{Debug, Display, Write};
 use std::sync::{Arc, Mutex};
+use vmm_machine::Labels;
 use vmm_pci::{Count, Counter, Durations, Value};
 
 #[derive(Debug, Default)]
@@ -15,6 +16,8 @@ pub(crate) struct Metrics {
 /// The metrics of the VM while it runs.
 #[derive(Debug)]
 pub(crate) struct Running {
+    /// What the exits may be to.
+    pub labels: Vec<Labels>,
     /// Each vCPU's.
     pub exits: Vec<Arc<ExitDurations>>,
     /// The VM's, and its vCPUs', where the hypervisor has some.
@@ -67,7 +70,7 @@ impl Metrics {
             }
         }
         if let Some(running) = &*self.running.lock().unwrap() {
-            vcpu_exits::write(&running.exits, &mut out);
+            vcpu_exits::write(&running.labels, &running.exits, &mut out);
             running
                 .hypervisor
                 .iter()

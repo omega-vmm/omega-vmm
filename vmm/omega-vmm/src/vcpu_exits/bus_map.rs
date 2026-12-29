@@ -1,32 +1,27 @@
 //! Where a guest reaches each device, and what metrics call its exits.
 
-use super::Device;
 use crate::device_manager::DeviceManager;
-use crate::devices::line::Line;
-use crate::devices::serial::SerialDevice;
-use crate::hypervisor::Arch;
-use crate::platform;
-use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use vm_device::bus::MmioAddress;
-use vm_device::device_manager::{IoManager, MmioManager};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 use vmm_api::config::{self, Iommu, RootPort};
-use vmm_machine::Arch as _;
+use vmm_machine::aarch64::msi_frame;
+use vmm_machine::{
+    Aarch64, Arch, Bus, Device, Labels, Line, Machine, Parts, Place, Region, SerialDevice,
+    Topology as _, X86_64,
+};
 use vmm_pci::{IoEvents, recording_irq};
 use vmm_seccomp::Seccomp;
 
 const GIB: u64 = 1 << 30;
-/// As `mmio64` has it for 46 bits of physical address.
-const MMIO64: Range<u64> = 0x400_0000_0000..0x800_0000_0000;
 
-/// The buses of a VM with a serial port and `iommu`, but for the
-/// hypervisor's own devices.
-fn buses(iommu: Iommu) -> IoManager {
+/// The devices of a VM with a serial port and `iommu`, but for the
+/// hypervisor's own, and 46 bits of physical address.
+fn devices<A: Arch>(iommu: Iommu) -> Vec<Device> {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let (irq, io_events) = (recording_irq().0, IoEvents::new(|_, _| {}));
-    let device_manager = DeviceManager::new(Arch::MAP, irq, mem, io_events, Seccomp::On, false, 1);
+    let device_manager = DeviceManager::new(A::MAP, irq, mem, io_events, Seccomp::On, false, 1);
     let port = config::Device::RootPort(RootPort {
         id: "rp0".into(),
         iommu: true,
@@ -34,52 +29,68 @@ fn buses(iommu: Iommu) -> IoManager {
         device: None,
     });
     device_manager.boot(vec![port], iommu).unwrap();
-    let mut io = IoManager::new();
-    platform::register_serial(&mut io, Arc::new(Mutex::new(serial()))).unwrap();
-    platform::register(&mut io, mpsc::channel().0).unwrap();
-    platform::register_pci(&mut io, &device_manager, &MMIO64).unwrap();
-    io
+    let parts = Parts {
+        serial: Some(Arc::new(Mutex::new(serial()))),
+        vtd: device_manager.remapping_unit(),
+        pci: device_manager,
+        exit: mpsc::channel().0,
+    };
+    let topology = A::Topology::new("1".parse().unwrap()).unwrap();
+    let mmio64 = vmm_machine::mmio64(46);
+    Machine::<A>::new(topology, Vec::new(), mmio64, parts).devices
 }
 
 fn serial() -> SerialDevice {
     SerialDevice::new(Line::new(|| ()), Box::new(std::io::sink())).unwrap()
 }
 
-/// Every range of addresses that a device takes, with the labels its exits
-/// have: those with the first byte of a 64 KiB page or, from 4 GiB to
-/// 16 TiB, of a GiB.
-fn memory(io: &IoManager) -> Vec<String> {
-    let low = (0..4 * GIB).step_by(1 << 16);
-    let high = (4 * GIB..16384 * GIB).step_by(1 << 30);
-    let mut found: Vec<_> = (low.chain(high))
-        .filter_map(|addr| io.mmio_device(MmioAddress(addr)))
-        .map(|(range, _)| (range.base().0, range.last().0))
-        .collect();
-    found.dedup();
-    let line = |(start, last)| {
-        let device = Device::at_address(start, true);
-        assert_eq!(device, Device::at_address(last, true), "one at {start:#x}");
-        let (reason, name) = device.names();
-        format!("{start:#x}..={last:#x} {reason} {name}")
-    };
-    found.into_iter().map(line).collect()
+fn names(bus: &Bus, place: Place) -> (&'static str, &'static str) {
+    let Labels { reason, device } = bus.labels()[place.index()];
+    (reason, device)
 }
 
-#[cfg(target_arch = "x86_64")]
+/// Every range of addresses that a device takes, with the labels its exits
+/// have. The bus has no other: none with the first byte of a 64 KiB page or,
+/// from 4 GiB to 16 TiB, of a GiB.
+fn memory(devices: &[Device]) -> Vec<String> {
+    let bus = Bus::new(devices).unwrap();
+    let mut ranges: Vec<RangeInclusive<u64>> = (devices.iter())
+        .filter_map(|d| match &d.at {
+            Some(Region::Mmio(range, _)) => Some(range.start..=range.end - 1),
+            Some(Region::Ports(..)) | None => None,
+        })
+        .collect();
+    ranges.sort_by_key(|r| *r.start());
+    let low = (0..4 * GIB).step_by(1 << 16);
+    let high = (4 * GIB..16384 * GIB).step_by(1 << 30);
+    for addr in low.chain(high) {
+        let taken = ranges.iter().any(|r| r.contains(&addr));
+        assert_eq!(bus.at(addr) != Place::NO_MEMORY, taken, "{addr:#x}");
+    }
+    let line = |range: RangeInclusive<u64>| {
+        let (start, last) = range.into_inner();
+        let place = bus.at(start);
+        assert_eq!(place, bus.at(last), "one at {start:#x}");
+        let (reason, name) = names(&bus, place);
+        format!("{start:#x}..={last:#x} {reason} {name}")
+    };
+    ranges.into_iter().map(line).collect()
+}
+
 #[test]
 fn x86_64() {
-    use vm_device::bus::PioAddress;
-    use vm_device::device_manager::PioManager;
-
-    let io = buses(Iommu::Virtio);
+    let devices = [Iommu::Virtio, Iommu::Intel].map(devices::<X86_64>);
+    let [bus, with_vtd] = devices.each_ref().map(|d| Bus::new(d).unwrap());
+    // Read, which none of them minds.
     let ports: Vec<_> = (0..=u16::MAX)
-        .filter(|port| io.pio_device(PioAddress(*port)).is_some())
-        .map(|port| (port, Device::at_port(port, true).names()))
+        .map(|port| (port, bus.read_port(port, &mut [0])))
+        .filter(|(_, place)| *place != Place::NO_PORT)
         .collect();
     let ports: Vec<_> = (ports.chunk_by(|a, b| a.0 + 1 == b.0 && a.1 == b.1))
         .map(|range| {
-            let (start, (reason, name)) = range[0];
+            let (start, place) = range[0];
             let last = range[range.len() - 1].0;
+            let (reason, name) = names(&bus, place);
             format!("{start:#x}..={last:#x} {reason} {name}")
         })
         .collect();
@@ -89,7 +100,7 @@ fn x86_64() {
         "0xcf8..=0xcff io pci_config",
     ];
     assert_eq!(ports, expected);
-    assert_eq!(Device::at_port(0x80, false).names(), ("io", "none"));
+    assert_eq!(names(&bus, bus.read_port(0x80, &mut [0])), ("io", "none"));
 
     let expected = [
         "0xc0000000..=0xdfffffff mmio pci_memory",
@@ -97,16 +108,16 @@ fn x86_64() {
         "0xfed90000..=0xfed90fff mmio vtd",
         "0x40000000000..=0x7ffffffffff mmio pci_memory",
     ];
-    assert_eq!(memory(&buses(Iommu::Intel)), expected);
+    assert_eq!(memory(&devices[1]), expected);
     let [pci, ecam, _, high] = expected;
-    assert_eq!(memory(&io), [pci, ecam, high]);
-    let none = Device::at_address(0xfed9_0000, false);
-    assert_eq!(none.names(), ("mmio", "none"));
+    assert_eq!(memory(&devices[0]), [pci, ecam, high]);
+    assert_eq!(names(&bus, bus.at(0xfed9_0000)), ("mmio", "none"));
+    assert_eq!(names(&with_vtd, with_vtd.at(0xfed9_0000)), ("mmio", "vtd"));
 }
 
-#[cfg(target_arch = "aarch64")]
 #[test]
 fn aarch64() {
+    let mut devices = devices::<Aarch64>(Iommu::Virtio);
     let expected = [
         "0xc000000..=0xc000007 mmio serial",
         "0xc010000..=0xc01ffff mmio clock",
@@ -114,11 +125,12 @@ fn aarch64() {
         "0x70000000..=0x7fffffff mmio pci_config",
         "0x40000000000..=0x7ffffffffff mmio pci_memory",
     ];
-    assert_eq!(memory(&buses(Iommu::Virtio)), expected);
-    // The hypervisor's own, or KVM's stand-in for it.
-    let frame = Device::at_address(0x0802_0000, true);
-    assert_eq!(frame, Device::at_address(0x0802_ffff, true));
-    assert_eq!(frame.names(), ("mmio", "msi_frame"));
-    let none = Device::at_address(0x0802_0000, false);
-    assert_eq!(none.names(), ("mmio", "none"));
+    assert_eq!(memory(&devices), expected);
+    let bus = Bus::new(&devices).unwrap();
+    assert_eq!(names(&bus, bus.at(0x0802_0000)), ("mmio", "none"));
+    // KVM's stand-in for what is the hypervisor's own.
+    devices.push(msi_frame(recording_irq().0));
+    let with_frame = memory(&devices);
+    assert_eq!(with_frame[0], "0x8020000..=0x802ffff mmio msi_frame");
+    assert_eq!(with_frame[1..], expected);
 }

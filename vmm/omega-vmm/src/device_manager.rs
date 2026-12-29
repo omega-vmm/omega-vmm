@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
-use vm_device::DeviceMmio;
-use vm_device::bus::{MmioAddress, MmioAddressOffset};
+use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
+use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_api::config::{self, Device, Mac, PortError, State, Status, Wire};
 use vmm_machine::{Map, acpi};
@@ -298,7 +298,7 @@ impl DeviceManager {
     }
 
     /// A configuration write can change what the bridges forward.
-    pub(crate) fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
+    fn access(&self, config_write: bool, f: impl FnOnce(&mut RootComplex)) {
         let mut root = self.root.lock().unwrap();
         f(&mut root);
         if config_write {
@@ -574,5 +574,19 @@ impl DeviceMmio for DeviceManager {
         let addr = base.0 + offset;
         let config_write = self.map.ecam.contains(&addr);
         self.access(config_write, |root| root.mmio(addr, Access::Write(data)));
+    }
+}
+
+/// `CONFIG_ADDRESS`, and then `CONFIG_DATA`.
+impl DevicePio for DeviceManager {
+    fn pio_read(&self, base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
+        let port = base.0 + offset;
+        self.access(false, |root| root.pio(port, Access::Read(data)));
+    }
+
+    fn pio_write(&self, base: PioAddress, offset: PioAddressOffset, data: &[u8]) {
+        let port = base.0 + offset;
+        let config_write = offset >= 4;
+        self.access(config_write, |root| root.pio(port, Access::Write(data)));
     }
 }

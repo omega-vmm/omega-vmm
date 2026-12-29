@@ -7,15 +7,15 @@ pub mod layout;
 mod power;
 mod topology;
 
-pub use power::AcpiShutdownDevice;
 pub use topology::{Leaf, Topology};
 
-use crate::acpi::Platform;
-use crate::{Arch, Map};
-use acpi_tables::Aml;
+use crate::{Arch, Device, Exit, Map, OnPorts, Region, SerialDevice};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
+use power::AcpiShutdownDevice;
 use std::ops::Range;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config::Vm;
 
@@ -33,7 +33,8 @@ impl Arch for X86_64 {
         ecam: layout::ECAM,
         msi: layout::MSI,
         vtd: Some(layout::VTD),
-        com1_irq: layout::COM1_IRQ,
+        pci_config_io: Some(layout::PCI_CONFIG_IO),
+        serial_irq: layout::COM1_IRQ,
         power_button_irq: layout::POWER_BUTTON_IRQ,
     };
 
@@ -50,27 +51,34 @@ impl Arch for X86_64 {
 
     const SAY_COHERENT: bool = false;
 
-    fn fadt(fadt: &mut FADTBuilder, _: &Platform<'_, Self>) {
+    fn fadt(fadt: &mut FADTBuilder, Firmware: Firmware) {
         acpi::fadt(fadt);
     }
 
-    fn tables(p: &Platform<'_, Self>) -> Vec<Vec<u8>> {
-        vec![acpi::madt(p.topology)]
+    fn tables(topology: Topology, _: Firmware) -> Vec<Vec<u8>> {
+        vec![acpi::madt(topology)]
     }
 
     fn cpu_affinity(topology: Topology, cpu: u8, domain: u32) -> Vec<u8> {
         acpi::cpu_affinity(topology, cpu, domain)
     }
 
-    fn host_bridge_ports() -> Option<Box<dyn Aml>> {
-        Some(Box::new(acpi::host_bridge_ports()))
+    /// The MADT has them.
+    fn cpus(_: Topology) -> Vec<u8> {
+        Vec::new()
     }
 
-    fn serial_registers() -> Box<dyn Aml> {
-        Box::new(acpi::serial_registers())
+    fn serial(serial: Option<Arc<Mutex<SerialDevice>>>) -> Region {
+        Region::Ports(layout::COM1, serial.map(|s| -> OnPorts { s }))
     }
 
-    fn devices(_: Topology) -> Vec<u8> {
-        acpi::soft_off()
+    fn devices(exit: Sender<Result<Exit>>) -> Vec<Device> {
+        let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit)));
+        vec![Device {
+            name: "acpi_shutdown",
+            at: Some(Region::Ports(layout::ACPI_SHUTDOWN, Some(shutdown))),
+            irq: None,
+            aml: Some(acpi::soft_off),
+        }]
     }
 }

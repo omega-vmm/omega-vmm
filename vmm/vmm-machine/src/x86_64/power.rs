@@ -13,12 +13,12 @@ const RESET: PioAddressOffset = 2;
 /// The sleep control, sleep status and reset registers of hardware-reduced
 /// ACPI: entering S5 powers the VM off.
 #[derive(Debug)]
-pub struct AcpiShutdownDevice {
+pub(super) struct AcpiShutdownDevice {
     exit: Sender<anyhow::Result<Exit>>,
 }
 
 impl AcpiShutdownDevice {
-    pub const fn new(exit: Sender<anyhow::Result<Exit>>) -> Self {
+    pub(super) const fn new(exit: Sender<anyhow::Result<Exit>>) -> Self {
         Self { exit }
     }
 }

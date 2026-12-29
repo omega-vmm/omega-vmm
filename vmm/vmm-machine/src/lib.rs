@@ -1,27 +1,38 @@
 //! The machines that guests find themselves in: for each architecture its
-//! address map, how its CPUs are numbered and firmware describes them, and
-//! how Linux starts. All of it is of the guest's architecture alone, and
-//! builds and is tested on a host of any; what runs a guest is not here.
+//! address map and the devices in it, how its CPUs are numbered and firmware
+//! describes them, and how Linux starts.
+//!
+//! All of it is of the guest's architecture alone, and builds and is tested
+//! on a host of any; what runs a guest is not here.
 
 pub mod aarch64;
 pub mod acpi;
+mod bus;
+mod device;
 #[cfg(test)]
 mod golden;
 mod initramfs;
+mod line;
 pub mod numa;
+mod serial;
 mod vtd;
 pub mod x86_64;
 
 pub use aarch64::Aarch64;
-pub use vtd::Vtd;
+pub use bus::{Bus, Labels, Place};
+pub use device::{Device, OnMmio, OnPorts, Parts, Region};
+pub use line::Line;
+pub use serial::{SerialDevice, SerialInput};
 pub use x86_64::X86_64;
 
-use acpi::Platform;
-use acpi_tables::Aml;
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
+use numa::Node;
 use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config::{Cpus, Vm};
 
@@ -46,21 +57,23 @@ pub trait Arch: Debug + Sized + 'static {
     const SAY_COHERENT: bool;
 
     /// How the guest powers off, and what else the FADT has of its own.
-    fn fadt(fadt: &mut FADTBuilder, p: &Platform<'_, Self>);
+    fn fadt(fadt: &mut FADTBuilder, firmware: Self::Firmware);
 
     /// The tables of this architecture alone.
-    fn tables(p: &Platform<'_, Self>) -> Vec<Vec<u8>>;
+    fn tables(topology: Self::Topology, firmware: Self::Firmware) -> Vec<Vec<u8>>;
 
     /// The SRAT's structure that has vCPU `cpu` in `domain`.
     fn cpu_affinity(topology: Self::Topology, cpu: u8, domain: u32) -> Vec<u8>;
 
-    /// The first host bridge's I/O ports, for PCI configuration.
-    fn host_bridge_ports() -> Option<Box<dyn Aml>>;
+    /// The CPUs in the DSDT, if they are to be.
+    fn cpus(topology: Self::Topology) -> Vec<u8>;
 
-    fn serial_registers() -> Box<dyn Aml>;
+    /// Where the serial port is.
+    fn serial(serial: Option<Arc<Mutex<SerialDevice>>>) -> Region;
 
-    /// What the DSDT has of this architecture alone.
-    fn devices(topology: Self::Topology) -> Vec<u8>;
+    /// The devices of this architecture alone, one of which may tell `exit`
+    /// that the guest powers off or resets.
+    fn devices(exit: Sender<Result<Exit>>) -> Vec<Device>;
 }
 
 /// Where a machine's devices are, and the interrupts they have.
@@ -75,8 +88,49 @@ pub struct Map {
     /// The registers of a VT-d remapping unit, for an architecture that has
     /// them.
     pub vtd: Option<Range<u64>>,
-    pub com1_irq: u32,
+    /// The I/O ports of PCI configuration, where there are any.
+    pub pci_config_io: Option<Range<u16>>,
+    pub serial_irq: u32,
     pub power_button_irq: u32,
+}
+
+/// A machine as its guest finds it, but for what is on its PCI Express
+/// hierarchy.
+#[derive(Debug)]
+pub struct Machine<A: Arch> {
+    pub topology: A::Topology,
+    /// None for a VM without NUMA nodes.
+    pub numa: Vec<Node>,
+    /// The window of 64-bit MMIO.
+    pub mmio64: Range<u64>,
+    /// In the order that the DSDT has them.
+    pub devices: Vec<Device>,
+}
+
+impl<A: Arch> Machine<A> {
+    pub fn new<P>(
+        topology: A::Topology,
+        numa: Vec<Node>,
+        mmio64: Range<u64>,
+        parts: Parts<P>,
+    ) -> Self
+    where
+        P: DeviceMmio + DevicePio + Send + Sync + 'static,
+    {
+        Self {
+            topology,
+            numa,
+            devices: device::devices::<A, P>(&mmio64, parts),
+            mmio64,
+        }
+    }
+
+    /// Writes ACPI's tables and loads `vm`'s kernel, as each time it boots;
+    /// returns where the boot CPU is to enter it.
+    pub fn load(&self, mem: &GuestMemoryMmap, vm: &Vm, boot: acpi::Boot<A>) -> Result<u64> {
+        let rsdp = acpi::write(mem, self, boot)?;
+        A::load(mem, vm, rsdp)
+    }
 }
 
 /// Where each vCPU is among sockets, dies, cores and threads.

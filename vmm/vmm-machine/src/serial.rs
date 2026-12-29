@@ -1,8 +1,11 @@
-use super::line::Line;
+use crate::Line;
 use event::eventfd::EventFd;
 use std::convert::Infallible;
+use std::fmt;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
+use vm_device::{MutDeviceMmio, MutDevicePio};
 use vm_superio::serial::SerialEvents;
 use vm_superio::{Serial, Trigger};
 
@@ -14,29 +17,29 @@ const MCR_OUT2: u8 = 0x08;
 const SCR: u8 = 7;
 
 /// A 16550A UART.
-pub(crate) struct SerialDevice(Serial<LineTrigger, InputEvents, Box<dyn Write + Send>>);
+pub struct SerialDevice(Serial<LineTrigger, InputEvents, Box<dyn Write + Send>>);
 
 impl SerialDevice {
-    pub(crate) fn new(line: Line, out: Box<dyn Write + Send>) -> io::Result<Self> {
+    pub fn new(line: Line, out: Box<dyn Write + Send>) -> io::Result<Self> {
         let events = InputEvents(Arc::new(EventFd::new(0)?));
         Ok(Self(Serial::with_events(LineTrigger(line), events, out)))
     }
 
     /// Each register is a byte.
-    pub(crate) fn read(&mut self, register: u8, data: &mut [u8]) {
+    fn read(&mut self, register: u8, data: &mut [u8]) {
         if let [byte] = data {
             *byte = self.0.read(register);
         }
     }
 
-    pub(crate) fn write(&mut self, register: u8, data: &[u8]) {
+    fn write(&mut self, register: u8, data: &[u8]) {
         if let &[byte] = data {
             drop(self.0.write(register, byte));
         }
     }
 
     /// Sets the registers back, as at power on; input waits for the guest.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         const REGISTERS: [(u8, u8); 4] = [(LCR, LCR_8N1), (IER, 0), (MCR, MCR_OUT2), (SCR, 0)];
         for (register, value) in REGISTERS {
             // Only sending a byte can fail.
@@ -45,8 +48,34 @@ impl SerialDevice {
     }
 }
 
+impl fmt::Debug for SerialDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SerialDevice").finish_non_exhaustive()
+    }
+}
+
+impl MutDevicePio for SerialDevice {
+    fn pio_read(&mut self, _: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
+        self.read(offset as u8, data);
+    }
+
+    fn pio_write(&mut self, _: PioAddress, offset: PioAddressOffset, data: &[u8]) {
+        self.write(offset as u8, data);
+    }
+}
+
+impl MutDeviceMmio for SerialDevice {
+    fn mmio_read(&mut self, _: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {
+        self.read(offset as u8, data);
+    }
+
+    fn mmio_write(&mut self, _: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
+        self.write(offset as u8, data);
+    }
+}
+
 #[derive(Debug)]
-pub(crate) struct LineTrigger(Line);
+struct LineTrigger(Line);
 
 impl Trigger for LineTrigger {
     type E = Infallible;
@@ -59,7 +88,7 @@ impl Trigger for LineTrigger {
 
 /// Signals when the receive FIFO empties.
 #[derive(Debug)]
-pub(crate) struct InputEvents(Arc<EventFd>);
+struct InputEvents(Arc<EventFd>);
 
 impl SerialEvents for InputEvents {
     fn buffer_read(&self) {}
@@ -71,7 +100,8 @@ impl SerialEvents for InputEvents {
 }
 
 /// Feeds the receive FIFO, waiting while it is full.
-pub(crate) struct SerialInput(pub Arc<Mutex<SerialDevice>>);
+#[derive(Debug)]
+pub struct SerialInput(pub Arc<Mutex<SerialDevice>>);
 
 impl Write for SerialInput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

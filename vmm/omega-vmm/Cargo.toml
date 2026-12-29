@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 tiny_http = "0.12.0"
 vm-device = "0.1.0"
-vm-superio = "0.8.2"
 vm-memory.workspace = true
 vmm-machine.workspace = true
 vmm-pci.workspace = true

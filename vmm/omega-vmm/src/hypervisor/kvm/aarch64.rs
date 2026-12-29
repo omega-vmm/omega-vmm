@@ -2,7 +2,6 @@
 //! devices' messages into its SPIs, and CPUs that PSCI starts and stops.
 
 use super::{Handled, Ran};
-use crate::devices::mmio;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kvm_bindings::{
     KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_HAS_EL2, KVM_ARM_VCPU_POWER_OFF,
@@ -17,13 +16,10 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 use log::warn;
 use std::mem;
-use vm_device::DeviceMmio;
-use vm_device::bus::{MmioAddress, MmioAddressOffset};
-use vm_device::device_manager::IoManager;
 pub(super) use vmm_machine::aarch64::Aarch64 as Arch;
-use vmm_machine::aarch64::layout::{FDT, GICD, GICR, IRQS, MSI_FRAME, MSI_IRQS};
-use vmm_machine::aarch64::{Conduit, Firmware, Topology};
-use vmm_machine::{Exit, Topology as _};
+use vmm_machine::aarch64::layout::{FDT, GICD, GICR, IRQS, MSI_IRQS};
+use vmm_machine::aarch64::{Conduit, Firmware, MSI_DOORBELL, Topology, msi_frame};
+use vmm_machine::{Bus, Device, Exit, Topology as _};
 use vmm_pci::Irq;
 
 /// Linux 6.16's `KVM_CAP_ARM_EL2`, which `kvm_bindings` has not.
@@ -37,10 +33,6 @@ const PC: u64 = X0 + 256 / 4;
 /// Its `CLIDR_EL1`, which is op0 to op2 of 3, 1, 0, 0 and 1.
 const CLIDR: u64 =
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM64_SYSREG as u64 | 3 << 14 | 1 << 11 | 1;
-
-/// The `GICv2m` frame's registers.
-const MSI_TYPER: u64 = 0x008;
-const MSI_SETSPI_NS: u64 = 0x040;
 
 /// What vCPUs have.
 #[derive(Debug)]
@@ -196,7 +188,7 @@ pub(super) fn start(
 /// the SPI in `data`.
 pub(super) fn signal_msi(vm: &VmFd, addr: u64, data: u32) -> Result<()> {
     ensure!(
-        addr == MSI_FRAME.start + MSI_SETSPI_NS && MSI_IRQS.contains(&data),
+        addr == MSI_DOORBELL && MSI_IRQS.contains(&data),
         "not of the GIC's MSI frame"
     );
     // The guest has the SPI edge triggered: no need to lower it.
@@ -209,39 +201,16 @@ pub(super) const fn gsi(irq: u32) -> u32 {
     irq - FIRST_SPI
 }
 
-/// Has `io` reach what KVM leaves of the interrupt controller to the VMM.
-pub(super) fn register(io: &mut IoManager, irq: Irq) -> Result<()> {
-    Ok(io.register_mmio_resources(std::sync::Arc::new(MsiFrame(irq)), &[mmio(&MSI_FRAME)])?)
-}
-
-/// The `GICv2m` frame, for the guest's driver: devices' writes come as
-/// messages.
-struct MsiFrame(Irq);
-
-impl DeviceMmio for MsiFrame {
-    fn mmio_read(&self, _: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {
-        let value = match offset {
-            MSI_TYPER => MSI_IRQS.start << 16 | (MSI_IRQS.end - MSI_IRQS.start),
-            _ => 0,
-        };
-        data.fill(0);
-        for (to, from) in data.iter_mut().zip(value.to_le_bytes()) {
-            *to = from;
-        }
-    }
-
-    fn mmio_write(&self, base: MmioAddress, offset: MmioAddressOffset, data: &[u8]) {
-        if let (MSI_SETSPI_NS, Ok(data)) = (offset, data.try_into()) {
-            self.0.msi(base.0 + offset, u32::from_le_bytes(data));
-        }
-    }
+/// The GIC has no MSI frame.
+pub(super) fn devices(irq: Irq) -> Vec<Device> {
+    vec![msi_frame(irq)]
 }
 
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "KVM has exits of every architecture"
 )]
-pub(super) fn handle(exit: VcpuExit<'_>, _: &IoManager) -> Result<Handled> {
+pub(super) fn handle(exit: VcpuExit<'_>, _: &Bus) -> Result<Handled> {
     Ok(match exit {
         VcpuExit::SystemEvent(KVM_SYSTEM_EVENT_SHUTDOWN, _) => {
             Handled::Ran(Ran::Stop(Exit::Shutdown))
@@ -264,7 +233,6 @@ fn abort(vcpu: &VcpuFd) -> Result<()> {
 mod tests {
     use super::*;
     use vmm_machine::aarch64::layout::{COM1_IRQ, POWER_BUTTON_IRQ};
-    use vmm_pci::recording_irq;
 
     // KVM takes this many interrupts, as vgic_set_common_attr has it with
     // VGIC_MAX_RESERVED, and ours are among them.
@@ -279,19 +247,5 @@ mod tests {
         // Of instructions alone, above a unified L2; and one of each.
         assert!(!unified_l1(0x0200_0021));
         assert!(!unified_l1(0x0920_0003));
-    }
-
-    #[test]
-    fn the_msi_frame_says_which_are_msis() {
-        let (irq, sent) = recording_irq();
-        let frame = MsiFrame(irq);
-        let base = MmioAddress(MSI_FRAME.start);
-        let mut typer = [0; 4];
-        frame.mmio_read(base, MSI_TYPER, &mut typer);
-        assert_eq!(u32::from_le_bytes(typer), 0x40_03a0);
-        frame.mmio_write(base, MSI_SETSPI_NS, &70_u32.to_le_bytes());
-        frame.mmio_write(base, MSI_SETSPI_NS, &[70]);
-        frame.mmio_write(base, MSI_TYPER, &70_u32.to_le_bytes());
-        assert_eq!(*sent.lock().unwrap(), [(MSI_FRAME.start + 0x40, 70)]);
     }
 }

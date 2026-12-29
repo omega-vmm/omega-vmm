@@ -13,7 +13,6 @@ mod syndrome;
 mod vcpu;
 
 use super::{Failures, Memory};
-use crate::devices::line::Line;
 use anyhow::{Result, bail, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
@@ -24,9 +23,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use vcpu::{Seed, Shared, Vcpu};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_api::config::{self, Device};
-use vmm_machine::Topology as _;
 use vmm_machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use vmm_machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
+use vmm_machine::{Line, Topology as _};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 

@@ -3,8 +3,11 @@
 
 use super::*;
 use crate::golden::{check, hex};
-use crate::{Aarch64, Topology as _, X86_64};
+use crate::{Aarch64, Parts, Topology as _, X86_64};
 use std::fmt::Write;
+use std::sync::{Arc, mpsc};
+use vm_device::bus::{MmioAddress, MmioAddressOffset, PioAddress, PioAddressOffset};
+use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::Bytes;
 
 /// As `mmio64` has it for 46 bits of physical address.
@@ -26,16 +29,50 @@ fn numa([a, b, c, d]: [Range<u64>; 4]) -> [Node; 3] {
     ]
 }
 
+/// A VM to be written of, with its name in the golden.
+type Case<A> = (&'static str, Machine<A>, Boot<A>);
+
 /// A VM of `cpus`, and no more than each has.
-fn plain<A: Arch>(cpus: &str, firmware: A::Firmware) -> Platform<'static, A> {
-    Platform {
-        topology: A::Topology::new(cpus.parse().unwrap()).unwrap(),
-        numa: &[],
+fn plain<A: Arch>(name: &'static str, cpus: &str, firmware: A::Firmware) -> Case<A> {
+    let topology = A::Topology::new(cpus.parse().unwrap()).unwrap();
+    let parts = Parts {
+        serial: None,
+        pci: Arc::new(Nothing),
+        vtd: None,
+        exit: mpsc::channel().0,
+    };
+    let boot = Boot {
         host_bridges: vec![(0, 0..=255)],
-        mmio64: MMIO64,
         iommu: None,
         firmware,
-    }
+    };
+    let machine = Machine::new(topology, Vec::new(), MMIO64, parts);
+    (name, machine, boot)
+}
+
+/// `case` with NUMA nodes, the second with a host bridge of its own.
+fn with_numa<A: Arch>((name, mut machine, mut boot): Case<A>, numa: [Node; 3]) -> Case<A> {
+    machine.numa = numa.into();
+    boot.host_bridges = vec![(0, 0..=63), (1, 64..=255)];
+    (name, machine, boot)
+}
+
+fn with_iommu<A: Arch>((name, machine, mut boot): Case<A>, iommu: Iommu) -> Case<A> {
+    boot.iommu = Some(iommu);
+    (name, machine, boot)
+}
+
+/// Stands in for the PCI Express hierarchy, which no one reads.
+struct Nothing;
+
+impl DeviceMmio for Nothing {
+    fn mmio_read(&self, _: MmioAddress, _: MmioAddressOffset, _: &mut [u8]) {}
+    fn mmio_write(&self, _: MmioAddress, _: MmioAddressOffset, _: &[u8]) {}
+}
+
+impl DevicePio for Nothing {
+    fn pio_read(&self, _: PioAddress, _: PioAddressOffset, _: &mut [u8]) {}
+    fn pio_write(&self, _: PioAddress, _: PioAddressOffset, _: &[u8]) {}
 }
 
 /// The virtio-iommu at 00:03.0, for what is below two root ports.
@@ -47,103 +84,52 @@ fn virtio_iommu() -> Iommu {
 fn x86_64() {
     use crate::x86_64::Firmware;
 
+    let plain = |name, cpus| plain::<X86_64>(name, cpus, Firmware);
     let at = |start: u64, end: u64| start * GIB..end * GIB;
     let numa = numa([at(0, 2), at(2, 3), at(4, 5), at(5, 6)]);
+    let vtd = Iommu::Intel(0xfed9_0000, vec![Bdf::new(0, 1, 0), Bdf::new(64, 2, 0)]);
     let vms = [
-        ("one CPU", plain("1", Firmware)),
-        (
-            "topology",
-            plain("sockets=2,dies=2,cores=3,threads=2", Firmware),
-        ),
-        (
-            "NUMA",
-            Platform {
-                numa: &numa,
-                host_bridges: vec![(0, 0..=63), (1, 64..=255)],
-                ..plain("sockets=2,cores=2", Firmware)
-            },
-        ),
-        (
-            "virtio-iommu",
-            Platform {
-                iommu: Some(virtio_iommu()),
-                ..plain("1", Firmware)
-            },
-        ),
-        (
-            "VT-d",
-            Platform {
-                iommu: Some(Iommu::Intel(
-                    0xfed9_0000,
-                    vec![Bdf::new(0, 1, 0), Bdf::new(64, 2, 0)],
-                )),
-                ..plain("1", Firmware)
-            },
-        ),
+        plain("one CPU", "1"),
+        plain("topology", "sockets=2,dies=2,cores=3,threads=2"),
+        with_numa(plain("NUMA", "sockets=2,cores=2"), numa),
+        with_iommu(plain("virtio-iommu", "1"), virtio_iommu()),
+        with_iommu(plain("VT-d", "1"), vtd),
     ];
-    check(
-        include_str!("../golden/acpi-x86_64.txt"),
-        &tables::<X86_64, _>(vms),
-    );
+    check(include_str!("../golden/acpi-x86_64.txt"), &tables(vms));
 }
 
 #[test]
 fn aarch64() {
     use crate::aarch64::{Conduit, Firmware};
 
-    let firmware = |conduit, unified_l1| Firmware {
-        conduit,
-        unified_l1,
+    let with = |name, cpus, conduit, unified_l1| {
+        let firmware = Firmware {
+            conduit,
+            unified_l1,
+        };
+        plain::<Aarch64>(name, cpus, firmware)
     };
-    let plain = |cpus| plain(cpus, firmware(Conduit::Hvc, false));
+    let plain = |name, cpus| with(name, cpus, Conduit::Hvc, false);
     let at = |start: u64, end: u64| start * GIB..end * GIB;
     let numa = numa([at(2, 4), at(4, 5), at(5, 6), at(6, 7)]);
     let vms = [
-        ("one CPU", plain("1")),
-        ("topology", plain("sockets=2,cores=2,threads=2")),
-        (
-            "SMC",
-            Platform {
-                firmware: firmware(Conduit::Smc, false),
-                ..plain("1")
-            },
-        ),
-        (
-            "one L1",
-            Platform {
-                firmware: firmware(Conduit::Hvc, true),
-                ..plain("1")
-            },
-        ),
-        (
-            "NUMA",
-            Platform {
-                numa: &numa,
-                host_bridges: vec![(0, 0..=63), (1, 64..=255)],
-                ..plain("sockets=2,cores=2")
-            },
-        ),
-        (
-            "virtio-iommu",
-            Platform {
-                iommu: Some(virtio_iommu()),
-                ..plain("1")
-            },
-        ),
+        plain("one CPU", "1"),
+        plain("topology", "sockets=2,cores=2,threads=2"),
+        with("SMC", "1", Conduit::Smc, false),
+        with("one L1", "1", Conduit::Hvc, true),
+        with_numa(plain("NUMA", "sockets=2,cores=2"), numa),
+        with_iommu(plain("virtio-iommu", "1"), virtio_iommu()),
     ];
-    check(
-        include_str!("../golden/acpi-aarch64.txt"),
-        &tables::<Aarch64, _>(vms),
-    );
+    check(include_str!("../golden/acpi-aarch64.txt"), &tables(vms));
 }
 
 /// Each table of each of `vms`, found as a guest does; one that an earlier
 /// VM has too is not repeated.
-fn tables<A: Arch, const N: usize>(vms: [(&str, Platform<'_, A>); N]) -> Vec<(String, String)> {
+fn tables<A: Arch, const N: usize>(vms: [Case<A>; N]) -> Vec<(String, String)> {
     let mut seen: Vec<(Vec<u8>, String)> = Vec::new();
     let mut out = Vec::new();
-    for (vm, platform) in vms {
-        for (at, table) in written(platform) {
+    for (vm, machine, boot) in vms {
+        for (at, table) in written(&machine, boot) {
             let kind = String::from_utf8(table[..4].to_vec()).unwrap();
             let kind = kind.replace("RSD ", "RSDP");
             let mut text = format!("at {at:#x}, {} bytes\n", table.len());
@@ -159,13 +145,13 @@ fn tables<A: Arch, const N: usize>(vms: [(&str, Platform<'_, A>); N]) -> Vec<(St
     out
 }
 
-/// The tables written for `platform`, by address. Nothing else is written
+/// The tables written for `machine`, by address. Nothing else is written
 /// to where they go.
-fn written<A: Arch>(platform: Platform<'_, A>) -> Vec<(u64, Vec<u8>)> {
+fn written<A: Arch>(machine: &Machine<A>, boot: Boot<A>) -> Vec<(u64, Vec<u8>)> {
     let acpi = A::MAP.acpi;
     let len = (acpi.end - acpi.start) as usize;
     let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(acpi.start), len)]).unwrap();
-    let rsdp = write(&mem, platform).unwrap();
+    let rsdp = write(&mem, machine, boot).unwrap();
     let mut all = vec![0; len];
     mem.read_slice(&mut all, GuestAddress(acpi.start)).unwrap();
 

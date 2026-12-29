@@ -13,9 +13,8 @@ pub(crate) use hvf::Vm as Hypervisor;
 #[cfg(target_os = "linux")]
 pub(crate) use kvm::Vm as Hypervisor;
 
-use crate::devices::line::Line;
 use crate::metrics::{Metrics, Statistics};
-use crate::vcpu_exits::{Access, Device};
+use crate::vcpu_exits::Access;
 use anyhow::{Result, ensure};
 use log::{debug, warn};
 use std::fmt;
@@ -24,11 +23,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
-use vm_device::bus::MmioAddress;
-use vm_device::device_manager::{IoManager, MmioManager};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config;
-use vmm_machine::{Exit, mmio64};
+use vmm_machine::{Bus, Device, Exit, Line, Place, mmio64};
 use vmm_pci::{IoEvents, Irq};
 use vmm_seccomp::Seccomp;
 
@@ -72,9 +69,9 @@ pub(crate) trait Vm: Sized {
     /// of the devices.
     fn io_events(&self) -> IoEvents;
 
-    /// Has `io` reach what devices the hypervisor leaves to the VMM.
-    fn register(&self, _io: &mut IoManager) -> Result<()> {
-        Ok(())
+    /// What the hypervisor leaves to the VMM of the devices that are its own.
+    fn devices(&self) -> Vec<Device> {
+        Vec::new()
     }
 
     /// What makes each vCPU, once for each start of the VM. vCPU 0, the boot
@@ -91,14 +88,14 @@ pub(crate) trait Vm: Sized {
     fn run(
         &self,
         entry: u64,
-        io: &Arc<IoManager>,
+        bus: &Arc<Bus>,
         exits: &Exits,
         seccomp: Seccomp,
         metrics: Option<&Metrics>,
     ) -> Result<Exit> {
         let seeds = self.vcpus(entry)?;
         let statistics = metrics.map_or_else(Vec::new, |_| self.statistics(&seeds));
-        run::run::<Self::Vcpu>(seeds, io, exits, seccomp, metrics, statistics)
+        run::run::<Self::Vcpu>(seeds, bus, exits, seccomp, metrics, statistics)
     }
 
     /// Resets all but the RAM, once the vCPUs have stopped and the devices
@@ -120,8 +117,8 @@ pub(crate) trait Vcpu: Sized {
     fn kicker(&self) -> Self::Kicker;
 
     /// Runs the guest until it exits, if only for a kick; calls `exited`, and
-    /// then does what the exit is for, which may be an access to `io`.
-    fn run(&mut self, io: &IoManager, exited: impl FnOnce()) -> Result<Ran>;
+    /// then does what the exit is for, which may be an access to `bus`.
+    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran>;
 
     /// Has `run` return on `thread`, the vCPU's, as the VM stops. It may be
     /// lost on one that is yet to enter the guest.
@@ -132,7 +129,7 @@ pub(crate) trait Vcpu: Sized {
 #[derive(Debug)]
 pub(crate) enum Ran {
     /// An access to a device, or to none.
-    Access(Device, Access),
+    Access(Place, Access),
     Nothing,
     Stop(Exit),
 }
@@ -181,24 +178,6 @@ impl Failures {
     fn first(&self) -> bool {
         !self.0.swap(true, Ordering::Relaxed)
     }
-}
-
-/// A vCPU's read of `addr`, all ones if there is no device.
-fn mmio_read(io: &IoManager, addr: u64, data: &mut [u8]) -> Device {
-    let claimed = io.mmio_read(MmioAddress(addr), data).is_ok();
-    if !claimed {
-        data.fill(0xff);
-    }
-    Device::at_address(addr, claimed)
-}
-
-/// A vCPU's write to `addr`.
-fn mmio_write(io: &IoManager, addr: u64, data: &[u8]) -> Device {
-    let claimed = io.mmio_write(MmioAddress(addr), data).is_ok();
-    if !claimed {
-        debug!("unhandled write {addr:#x} {data:x?}");
-    }
-    Device::at_address(addr, claimed)
 }
 
 #[cfg(test)]

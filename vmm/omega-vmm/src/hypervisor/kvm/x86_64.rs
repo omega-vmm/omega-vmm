@@ -7,17 +7,14 @@ mod boot;
 mod cpuid;
 
 use super::{Handled, Ran};
-use crate::vcpu_exits::{Access, Device};
+use crate::vcpu_exits::Access;
 use anyhow::{Result, bail};
 use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, kvm_msi, kvm_pit_config};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
-use log::debug;
-use vm_device::bus::PioAddress;
-use vm_device::device_manager::{IoManager, PioManager};
 pub(super) use vmm_machine::x86_64::X86_64 as Arch;
 use vmm_machine::x86_64::boot::registers;
 use vmm_machine::x86_64::{Firmware, Topology};
-use vmm_machine::{Exit, Topology as _};
+use vmm_machine::{Bus, Device, Exit, Topology as _};
 use vmm_pci::Irq;
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
@@ -98,32 +95,19 @@ pub(super) const fn gsi(irq: u32) -> u32 {
     irq
 }
 
-/// All of its devices are KVM's own.
-#[expect(clippy::unnecessary_wraps, reason = "other architectures can fail")]
-pub(super) fn register(_: &mut IoManager, _: Irq) -> Result<()> {
-    Ok(())
+/// None are left to the VMM.
+pub(super) fn devices(_: Irq) -> Vec<Device> {
+    Vec::new()
 }
 
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "KVM has exits of every architecture"
 )]
-pub(super) fn handle(exit: VcpuExit<'_>, io: &IoManager) -> Result<Handled> {
+pub(super) fn handle(exit: VcpuExit<'_>, bus: &Bus) -> Result<Handled> {
     Ok(Handled::Ran(match exit {
-        VcpuExit::IoIn(port, data) => {
-            let claimed = io.pio_read(PioAddress(port), data).is_ok();
-            if !claimed {
-                data.fill(0xff);
-            }
-            Ran::Access(Device::at_port(port, claimed), Access::Read)
-        }
-        VcpuExit::IoOut(port, data) => {
-            let claimed = io.pio_write(PioAddress(port), data).is_ok();
-            if !claimed {
-                debug!("unhandled out {port:#x} {data:x?}");
-            }
-            Ran::Access(Device::at_port(port, claimed), Access::Write)
-        }
+        VcpuExit::IoIn(port, data) => Ran::Access(bus.read_port(port, data), Access::Read),
+        VcpuExit::IoOut(port, data) => Ran::Access(bus.write_port(port, data), Access::Write),
         VcpuExit::Shutdown => Ran::Stop(Exit::Reset),
         exit => bail!("unhandled vCPU exit {exit:?}"),
     }))

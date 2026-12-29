@@ -7,18 +7,20 @@ mod clock;
 mod efi;
 mod image;
 pub mod layout;
+mod msi_frame;
 mod topology;
 
 pub use acpi::{Conduit, Firmware};
-pub use clock::Clock;
+pub use msi_frame::{MSI_DOORBELL, msi_frame};
 pub use topology::{Topology, mpidr};
 
-use crate::acpi::Platform;
-use crate::{Arch, Map};
-use acpi_tables::Aml;
+use crate::{Arch, Device, Exit, Map, OnMmio, Region, SerialDevice};
 use acpi_tables::fadt::FADTBuilder;
 use anyhow::Result;
+use clock::Clock;
 use std::ops::Range;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use vm_memory::GuestMemoryMmap;
 use vmm_api::config::Vm;
 
@@ -32,7 +34,8 @@ impl Arch for Aarch64 {
         ecam: layout::ECAM,
         msi: layout::MSI,
         vtd: None,
-        com1_irq: layout::COM1_IRQ,
+        pci_config_io: None,
+        serial_irq: layout::COM1_IRQ,
         power_button_irq: layout::POWER_BUTTON_IRQ,
     };
 
@@ -50,28 +53,34 @@ impl Arch for Aarch64 {
 
     const SAY_COHERENT: bool = true;
 
-    fn fadt(fadt: &mut FADTBuilder, p: &Platform<'_, Self>) {
-        acpi::fadt(fadt, p.firmware);
+    fn fadt(fadt: &mut FADTBuilder, firmware: Firmware) {
+        acpi::fadt(fadt, firmware);
     }
 
-    fn tables(p: &Platform<'_, Self>) -> Vec<Vec<u8>> {
-        acpi::tables(p.topology, p.firmware)
+    fn tables(topology: Topology, firmware: Firmware) -> Vec<Vec<u8>> {
+        acpi::tables(topology, firmware)
     }
 
     fn cpu_affinity(_: Topology, cpu: u8, domain: u32) -> Vec<u8> {
         acpi::cpu_affinity(cpu, domain)
     }
 
-    /// PCI configuration is by ECAM alone.
-    fn host_bridge_ports() -> Option<Box<dyn Aml>> {
-        None
-    }
-
-    fn serial_registers() -> Box<dyn Aml> {
-        Box::new(acpi::serial_registers())
-    }
-
-    fn devices(topology: Topology) -> Vec<u8> {
+    fn cpus(topology: Topology) -> Vec<u8> {
         acpi::sockets(topology)
+    }
+
+    fn serial(serial: Option<Arc<Mutex<SerialDevice>>>) -> Region {
+        Region::Mmio(layout::SERIAL, serial.map(|s| -> OnMmio { s }))
+    }
+
+    /// The guest powers off and resets by PSCI, which the hypervisor handles.
+    fn devices(_: Sender<Result<Exit>>) -> Vec<Device> {
+        vec![Device {
+            name: "clock",
+            at: Some(Region::Mmio(layout::CLOCK, Some(Arc::new(Clock)))),
+            // EFI's memory map has it.
+            irq: None,
+            aml: None,
+        }]
     }
 }

@@ -7,7 +7,7 @@ use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
 
 #[derive(Clone, Copy, Debug)]
-pub struct Clock;
+pub(super) struct Clock;
 
 impl DeviceMmio for Clock {
     /// UTC as the first half of an `EFI_TIME`. It ends at the second, and

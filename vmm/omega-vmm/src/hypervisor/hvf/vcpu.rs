@@ -5,16 +5,16 @@ use super::Doorbells;
 use super::ffi::{self, Exit as RawExit, REG_CPSR, REG_PC, check};
 use super::power::{Outcome, Power, Start};
 use super::syndrome::{self, Abort, Class, Owner, SysReg};
-use crate::hypervisor::{self, Ran, mmio_read, mmio_write};
-use crate::vcpu_exits::{Access, Device};
+use crate::hypervisor::{self, Ran};
+use crate::vcpu_exits::Access;
 use anyhow::{Result, bail};
 use log::{debug, warn};
 use std::collections::BTreeSet;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use vm_device::device_manager::IoManager;
 use vmm_machine::aarch64::mpidr;
+use vmm_machine::{Bus, Place};
 
 const MPIDR_EL1: u16 = 0xc005;
 const ID_AA64PFR1_EL1: u16 = 0xc021;
@@ -154,7 +154,7 @@ impl hypervisor::Vcpu for Vcpu {
         Kicker(self.id, Arc::clone(&self.shared))
     }
 
-    fn run(&mut self, io: &IoManager, exited: impl FnOnce()) -> Result<Ran> {
+    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran> {
         if self.off {
             let Some(start) = self.shared.power.wait(self.n) else {
                 return Ok(Ran::Nothing);
@@ -164,7 +164,7 @@ impl hypervisor::Vcpu for Vcpu {
         }
         let exit = self.enter()?;
         exited();
-        self.handle(&exit, io)
+        self.handle(&exit, bus)
     }
 
     fn kick(Kicker(id, shared): &Kicker, _: &JoinHandle<()>) {
@@ -197,14 +197,14 @@ impl Vcpu {
         Ok(unsafe { self.exit.read() })
     }
 
-    fn handle(&mut self, exit: &RawExit, io: &IoManager) -> Result<Ran> {
+    fn handle(&mut self, exit: &RawExit, bus: &Bus) -> Result<Ran> {
         match exit.reason {
             ffi::EXIT_CANCELED => return Ok(Ran::Nothing),
             ffi::EXIT_EXCEPTION => {}
             reason => bail!("unhandled vCPU exit {reason}"),
         }
         match syndrome::decode(exit.syndrome) {
-            Class::Access(access) => self.access(exit.physical_address, access, io),
+            Class::Access(access) => self.access(exit.physical_address, access, bus),
             Class::Abort(abort) => {
                 if abort == Abort::CacheMaintenance {
                     self.advance()?;
@@ -250,17 +250,17 @@ impl Vcpu {
     }
 
     /// A load or store of a device's.
-    fn access(&self, addr: u64, access: syndrome::Access, io: &IoManager) -> Result<Ran> {
+    fn access(&self, addr: u64, access: syndrome::Access, bus: &Bus) -> Result<Ran> {
         let mut data = [0; 8];
         let data = &mut data[..access.size];
         let ran = if access.write {
             let value = self.general(access.reg)?.to_le_bytes();
             data.copy_from_slice(&value[..access.size]);
-            Ran::Access(self.write(io, addr, data), Access::Write)
+            Ran::Access(self.write(bus, addr, data), Access::Write)
         } else {
-            let device = mmio_read(io, addr, data);
+            let place = bus.read(addr, data);
             self.set_general(access.reg, access.extend(data))?;
-            Ran::Access(device, Access::Read)
+            Ran::Access(place, Access::Read)
         };
         self.advance()?;
         Ok(ran)
@@ -268,15 +268,15 @@ impl Vcpu {
 
     /// A write of a device's, or of a doorbell, which wants no lock of the
     /// devices.
-    fn write(&self, io: &IoManager, addr: u64, data: &[u8]) -> Device {
+    fn write(&self, bus: &Bus, addr: u64, data: &[u8]) -> Place {
         let doorbells = self.shared.doorbells.read().unwrap();
         if let Some(fd) = doorbells.get(&addr) {
             // It fails only when it has more to say than it can count.
             drop(fd.write(1));
-            return Device::at_address(addr, true);
+            return bus.at(addr);
         }
         drop(doorbells);
-        mmio_write(io, addr, data)
+        bus.write(addr, data)
     }
 
     fn call(&mut self) -> Result<Ran> {

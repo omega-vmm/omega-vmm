@@ -5,17 +5,14 @@
 
 mod api;
 mod device_manager;
-mod devices;
 mod hypervisor;
 mod metrics;
-mod platform;
 mod signals;
 mod terminal;
 mod vcpu_exits;
 
 use anyhow::{Context, Result, ensure};
 use device_manager::DeviceManager;
-use devices::serial::{SerialDevice, SerialInput};
 use hypervisor::{Arch, Hypervisor, Memory, Vm as _};
 use log::{info, warn};
 use metrics::Metrics;
@@ -24,9 +21,10 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use terminal::Stdin;
-use vm_device::device_manager::IoManager;
-use vmm_api::config::{ConsoleOutput, Device, Vm};
-use vmm_machine::{Arch as _, Exit, Topology as _, acpi, numa};
+use vmm_api::config::{ConsoleOutput, Device, Iommu, Vm};
+use vmm_machine::{
+    Arch as _, Bus, Exit, Machine, Parts, SerialDevice, SerialInput, Topology as _, acpi, numa,
+};
 use vmm_seccomp::Seccomp;
 use vmm_virtio::Console;
 
@@ -60,7 +58,10 @@ pub fn run(
         !(consoles.serial == ConsoleOutput::Tty && consoles.console == ConsoleOutput::Tty),
         "only one of the serial port and the console can be on the terminal"
     );
-    platform::check(config)?;
+    ensure!(
+        config.iommu != Iommu::Intel || Arch::MAP.vtd.is_some(),
+        "--iommu intel is for x86-64 guests; use --iommu virtio"
+    );
     Hypervisor::check_host(config, seccomp)?;
     let exit = mpsc::channel();
     signals::stop_vm(exit.0.clone())?;
@@ -79,15 +80,13 @@ pub fn run(
         topology.count(),
     );
     let _devices = Devices(Arc::clone(&device_manager));
-    let mut io = IoManager::new();
     let mut input: Option<Box<dyn Write + Send>> = None;
     let mut uart = None;
 
     if let Some((out, tty)) = output(&consoles.serial)? {
-        let serial = SerialDevice::new(vm.line(Arch::MAP.com1_irq)?, out)?;
+        let serial = SerialDevice::new(vm.line(Arch::MAP.serial_irq)?, out)?;
         let serial = Arc::new(Mutex::new(serial));
         uart = Some(Arc::clone(&serial));
-        platform::register_serial(&mut io, Arc::clone(&serial))?;
         if tty {
             input = Some(Box::new(SerialInput(serial)));
         }
@@ -111,23 +110,23 @@ pub fn run(
         api::serve(path, vmm)?;
     }
 
-    vm.register(&mut io)?;
-    platform::register(&mut io, exit.0.clone())?;
-    platform::register_pci(&mut io, &device_manager, mmio64)?;
-
-    let io = Arc::new(io);
+    let parts = Parts {
+        serial: uart.clone(),
+        pci: Arc::clone(&device_manager),
+        vtd: device_manager.remapping_unit(),
+        exit: exit.0.clone(),
+    };
+    let mut machine = Machine::<Arch>::new(topology, nodes, mmio64.clone(), parts);
+    machine.devices.extend(vm.devices());
+    let bus = Arc::new(Bus::new(&machine.devices)?);
     let boot = || {
-        let platform = acpi::Platform::<'_, Arch> {
-            topology,
-            numa: &nodes,
+        let now = acpi::Boot {
             host_bridges: device_manager.host_bridges(),
-            mmio64: mmio64.clone(),
             iommu: device_manager.iommu(),
             firmware: vm.firmware(),
         };
-        let rsdp = acpi::write(ram, platform)?;
-        let entry = Arch::load(ram, config, rsdp)?;
-        vm.run(entry, &io, &exit, seccomp, metrics.as_deref())
+        let entry = machine.load(ram, config, now)?;
+        vm.run(entry, &bus, &exit, seccomp, metrics.as_deref())
     };
     let stdin = input
         .map(|input| Stdin::start(input, exit.0.clone()))

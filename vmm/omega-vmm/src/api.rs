@@ -20,7 +20,6 @@
 //! Errors are `{"error": "<why>"}`.
 
 use crate::device_manager::{DeviceManager, Error};
-use crate::devices::line::Line;
 use crate::metrics::Metrics;
 use anyhow::{Result, anyhow};
 use log::{info, warn};
@@ -32,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
 use vmm_api::config::{Device, PortError, Vm};
+use vmm_machine::Line;
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;

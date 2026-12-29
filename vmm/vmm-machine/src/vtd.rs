@@ -5,7 +5,7 @@ use vmm_vtd::RemappingUnit;
 
 /// The registers of a VT-d remapping unit.
 #[derive(Debug)]
-pub struct Vtd(pub Arc<RemappingUnit>);
+pub(crate) struct Vtd(pub Arc<RemappingUnit>);
 
 impl DeviceMmio for Vtd {
     fn mmio_read(&self, _: MmioAddress, offset: MmioAddressOffset, data: &mut [u8]) {

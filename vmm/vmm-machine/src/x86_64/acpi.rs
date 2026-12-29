@@ -1,11 +1,11 @@
 //! ACPI's part for x86-64: the local APICs and IO-APIC, and the sleep and
 //! reset registers at I/O ports.
 
-use super::layout::{ACPI_SHUTDOWN, COM1, IOAPIC, LAPIC};
+use super::layout::{ACPI_SHUTDOWN, IOAPIC, LAPIC};
 use super::power::{RESET_VALUE, S5};
 use super::topology::Topology;
-use crate::Topology as _;
 use crate::acpi::{OEM, TABLE, bytes};
+use crate::{Device, Topology as _};
 use acpi_tables::aml;
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
@@ -57,17 +57,8 @@ pub(super) fn cpu_affinity(topology: Topology, cpu: u8, domain: u32) -> Vec<u8> 
     apic
 }
 
-/// The first host bridge's, for PCI configuration.
-pub(super) fn host_bridge_ports() -> aml::IO {
-    aml::IO::new(0xcf8, 0xcf8, 1, 8)
-}
-
-pub(super) fn serial_registers() -> aml::IO {
-    aml::IO::new(COM1.start, COM1.start, 1, (COM1.end - COM1.start) as u8)
-}
-
 /// The soft-off state.
-pub(super) fn soft_off() -> Vec<u8> {
+pub(super) fn soft_off(_: &Device) -> Vec<u8> {
     let s5 = S5;
     bytes(&aml::Name::new(
         "_S5_".into(),

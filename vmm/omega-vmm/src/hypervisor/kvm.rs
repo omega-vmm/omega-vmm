@@ -9,10 +9,9 @@ mod arch;
 mod arch;
 mod stats;
 
-use super::{Failures, Memory, Ran, mmio_read, mmio_write};
-use crate::devices::line::Line;
+use super::{Failures, Memory, Ran};
 use crate::metrics::Statistics;
-use crate::vcpu_exits::{Access, Device};
+use crate::vcpu_exits::Access;
 use anyhow::{Context, Result, anyhow};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use kvm_bindings::kvm_userspace_memory_region;
@@ -23,8 +22,8 @@ use stats::KvmStats;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use vm_device::device_manager::IoManager;
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vmm_machine::{Bus, Device, Line, Place};
 use vmm_pci::{IoEvents, Irq};
 use vmm_sys_util::signal::{Killable, SIGRTMIN};
 
@@ -107,8 +106,8 @@ impl super::Vm for Vm {
         })
     }
 
-    fn register(&self, io: &mut IoManager) -> Result<()> {
-        arch::register(io, self.irq())
+    fn devices(&self) -> Vec<Device> {
+        arch::devices(self.irq())
     }
 
     /// As ioeventfds: a write signals one without leaving the kernel.
@@ -222,21 +221,19 @@ impl super::Vcpu for Vcpu {
 
     fn kicker(&self) {}
 
-    fn run(&mut self, io: &IoManager, exited: impl FnOnce()) -> Result<Ran> {
+    fn run(&mut self, bus: &Bus, exited: impl FnOnce()) -> Result<Ran> {
         let exit = self.0.run();
         exited();
         Ok(match exit {
-            Ok(VcpuExit::MmioRead(addr, data)) => {
-                Ran::Access(mmio_read(io, addr, data), Access::Read)
-            }
+            Ok(VcpuExit::MmioRead(addr, data)) => Ran::Access(bus.read(addr, data), Access::Read),
             Ok(VcpuExit::MmioWrite(addr, data)) => {
-                Ran::Access(mmio_write(io, addr, data), Access::Write)
+                Ran::Access(bus.write(addr, data), Access::Write)
             }
-            Ok(exit) => match arch::handle(exit, io)? {
+            Ok(exit) => match arch::handle(exit, bus)? {
                 Handled::Ran(ran) => ran,
                 Handled::Inject(inject) => {
                     inject(&self.0)?;
-                    Ran::Access(Device::NoMmio, Access::Read)
+                    Ran::Access(Place::NO_MEMORY, Access::Read)
                 }
             },
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Ran::Nothing,

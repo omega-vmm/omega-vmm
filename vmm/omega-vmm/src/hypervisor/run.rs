@@ -10,15 +10,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use vm_device::device_manager::IoManager;
-use vmm_machine::Exit;
+use vmm_machine::{Bus, Exit};
 use vmm_seccomp::{Seccomp, Thread};
 
 /// Runs a vCPU of each of `seeds` until one fails or something sends on
 /// `exit`, and stops them all. The metrics have `statistics` meanwhile.
 pub(super) fn run<C: Vcpu>(
     seeds: Vec<C::Seed>,
-    io: &Arc<IoManager>,
+    bus: &Arc<Bus>,
     (tx, rx): &Exits,
     seccomp: Seccomp,
     metrics: Option<&Metrics>,
@@ -26,8 +25,9 @@ pub(super) fn run<C: Vcpu>(
 ) -> Result<Exit> {
     let mut exits = Vec::new();
     if let Some(metrics) = metrics {
-        exits.resize_with(seeds.len(), Arc::<ExitDurations>::default);
+        exits.resize_with(seeds.len(), || Arc::new(ExitDurations::new(bus)));
         metrics.set(Some(Running {
+            labels: bus.labels().to_vec(),
             exits: exits.clone(),
             hypervisor: statistics,
         }));
@@ -37,11 +37,11 @@ pub(super) fn run<C: Vcpu>(
         threads: Vec::new(),
     };
     for (n, seed) in seeds.into_iter().enumerate() {
-        let (tx, io, control) = (tx.clone(), Arc::clone(io), Arc::clone(&vcpus.control));
+        let (tx, bus, control) = (tx.clone(), Arc::clone(bus), Arc::clone(&vcpus.control));
         let exits = exits.get(n).map(Arc::clone);
         let (made, kicker) = mpsc::channel();
         let run = move || {
-            let exit = run_vcpu::<C>(seed, &made, &io, &control, seccomp, exits.as_deref());
+            let exit = run_vcpu::<C>(seed, &made, &bus, &control, seccomp, exits.as_deref());
             if let Some(exit) = exit.transpose() {
                 drop(tx.send(exit));
             }
@@ -127,7 +127,7 @@ impl<C: Vcpu> Drop for Vcpus<C> {
 fn run_vcpu<C: Vcpu>(
     seed: C::Seed,
     made: &Sender<C::Kicker>,
-    io: &IoManager,
+    bus: &Bus,
     control: &Control,
     seccomp: Seccomp,
     exits: Option<&ExitDurations>,
@@ -138,11 +138,11 @@ fn run_vcpu<C: Vcpu>(
     seccomp.confine(Thread::Vcpu)?;
     while !control.stop.load(Ordering::Relaxed) {
         let mut exited = None;
-        let ran = vcpu.run(io, || exited = exits.map(|_| Instant::now()))?;
+        let ran = vcpu.run(bus, || exited = exits.map(|_| Instant::now()))?;
         match ran {
-            Ran::Access(device, access) => {
+            Ran::Access(place, access) => {
                 if let (Some(exits), Some(exited)) = (exits, exited) {
-                    exits.record(device, access, exited.elapsed());
+                    exits.record(place, access, exited.elapsed());
                 }
             }
             Ran::Nothing => {}
@@ -155,10 +155,10 @@ fn run_vcpu<C: Vcpu>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vcpu_exits::{Access, Device};
+    use crate::vcpu_exits::Access;
     use anyhow::{anyhow, bail};
     use std::sync::Mutex;
-    use vmm_seccomp::Seccomp;
+    use vmm_machine::Place;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Did {
@@ -176,7 +176,7 @@ mod tests {
         Stop(Exit),
         /// Is in the guest until kicked, the first few of which are lost.
         Guest,
-        /// Is in the guest for a while, and then reads the serial port.
+        /// Is in the guest for a while, and then reads where no device is.
         Read,
         /// Keeps the text of the metrics.
         Metrics,
@@ -225,7 +225,7 @@ mod tests {
             (self.0.0, Arc::clone(&self.0.2))
         }
 
-        fn run(&mut self, _: &IoManager, exited: impl FnOnce()) -> Result<Ran> {
+        fn run(&mut self, _: &Bus, exited: impl FnOnce()) -> Result<Ran> {
             let (n, does, log) = &mut self.0;
             log.did(Did::Run(*n));
             let now = does[0];
@@ -243,7 +243,7 @@ mod tests {
             }
             exited();
             Ok(match now {
-                Does::Read => Ran::Access(Device::Serial, Access::Read),
+                Does::Read => Ran::Access(Place::NO_MEMORY, Access::Read),
                 Does::Stop(exit) => Ran::Stop(exit),
                 Does::Metrics => {
                     *log.text.lock().unwrap() = log.metrics.text(Vec::new());
@@ -273,7 +273,7 @@ mod tests {
             .collect();
         let exit = run::<Fake>(
             seeds,
-            &Arc::new(IoManager::new()),
+            &Arc::new(Bus::new(&[]).unwrap()),
             &mpsc::channel(),
             Seccomp::Off,
             Some(&log.metrics),
