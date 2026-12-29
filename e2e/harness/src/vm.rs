@@ -43,6 +43,8 @@ pub struct Vm {
     listener: UnixListener,
     /// Whether the guest failed to answer, which it then never will.
     lost: Cell<bool>,
+    /// How long the guest may take to answer.
+    patience: Duration,
     timeline: Timeline,
     /// They add to `timeline` what omega-vmm writes.
     readers: Vec<JoinHandle<()>>,
@@ -102,6 +104,7 @@ impl Vm {
                     agent: agent.into(),
                     listener,
                     lost: Cell::new(false),
+                    patience: PATIENCE,
                     timeline,
                     readers,
                     dir,
@@ -148,6 +151,12 @@ impl Vm {
     /// The socket through which the host connects to the guest's vsock.
     pub fn vsock(&self) -> PathBuf {
         self.dir.0.join("vsock")
+    }
+
+    /// Gives the guest until `patience` to answer each request from now on,
+    /// rather than 2 minutes.
+    pub const fn set_patience(&mut self, patience: Duration) {
+        self.patience = patience;
     }
 
     /// omega-vmm's process ID.
@@ -275,7 +284,7 @@ impl Vm {
     fn answer(&self, request: &Request) -> Result<Reply> {
         let mut agent = self.agent.borrow_mut();
         let sent = writeln!(agent.get_mut(), "{}", serde_json::to_string(request)?);
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + self.patience;
         let mut line = Vec::new();
         while sent.is_ok() && !line.ends_with(b"\n") {
             match agent.read_until(b'\n', &mut line) {
@@ -372,7 +381,7 @@ fn top() -> &'static Path {
 
 /// Where the kernel and the guest image are, and the logs go: `E2E_BUILD`,
 /// or this checkout's build/.
-fn build() -> PathBuf {
+pub fn build() -> PathBuf {
     env::var_os("E2E_BUILD").map_or_else(|| top().join("build"), PathBuf::from)
 }
 

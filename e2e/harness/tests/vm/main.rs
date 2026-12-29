@@ -5,6 +5,7 @@ mod disk;
 mod guest_lost;
 mod hotplug;
 mod metrics;
+mod nested;
 mod net;
 mod pcie;
 mod power;
