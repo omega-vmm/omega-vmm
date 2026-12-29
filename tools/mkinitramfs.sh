@@ -1,6 +1,6 @@
 #!/bin/bash
-# The guest image: busybox, e2e/guest/init, the e2e tests as e2e-guest, and
-# the kernel modules e2e/guest/kernel-modules names.
+# The guest image: busybox, e2e/guest/init, the e2e tests as e2e-guest and
+# e2e-agent, and the kernel modules e2e/guest/kernel-modules names.
 set -euo pipefail
 
 out=${1:?usage: $0 <out.cpio>}
@@ -11,8 +11,8 @@ trap 'rm -rf "$root"' EXIT
 
 mkdir -p "$root"/{bin,dev,proc,sys,lib/modules}
 cp "$top/build/bin/busybox" "$root/bin/busybox"
-bin=$(build_guest e2e-guest)
-cp "$bin/e2e-guest" "$root/bin/"
+bin=$(build_guest e2e-agent e2e-guest)
+cp "$bin"/{e2e-agent,e2e-guest} "$root/bin/"
 install -m 755 "$top/e2e/guest/init" "$root/init"
 # Numbered in load order, with what they depend on, so that the modules of
 # an image loaded over this one, which keep their names, load after them.
