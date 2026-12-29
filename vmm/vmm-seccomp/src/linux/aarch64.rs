@@ -1,4 +1,4 @@
-use super::Rule::{self, Any};
+use super::Rule::{self, Any, Arg};
 use super::ioctl;
 use libc::{SYS_ppoll, SYS_readlinkat, SYS_unlinkat};
 use seccompiler::TargetArch;
@@ -21,7 +21,8 @@ pub(super) const TARGET: TargetArch = TargetArch::aarch64;
 /// Messages are the VMM's to deliver, as SPIs.
 pub(super) const WORKER: &[Rule] = &[ioctl(KVM_IRQ_LINE), Any(SYS_ppoll)];
 
-pub(super) const VCPU: &[Rule] = &[ioctl(KVM_SET_VCPU_EVENTS), Any(SYS_unlinkat)];
+/// `unlinkat` is `unlink`, which removes no directory: it has no flags.
+pub(super) const VCPU: &[Rule] = &[ioctl(KVM_SET_VCPU_EVENTS), Arg(SYS_unlinkat, 2, 0)];
 
 pub(super) const VMM: &[Rule] = &[
     ioctl(KVM_ENABLE_CAP),

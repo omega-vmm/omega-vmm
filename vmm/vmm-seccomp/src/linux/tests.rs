@@ -39,6 +39,19 @@ fn a_vcpu_sets_up_no_ring() {
     assert!(killed("a_vcpu_sets_up_no_ring", Thread::Vcpu, call));
 }
 
+/// As when a device that has a socket goes.
+#[test]
+fn a_vcpu_removes_a_file() {
+    let call = || drop(std::fs::remove_file("/nonexistent/socket"));
+    assert!(!killed("a_vcpu_removes_a_file", Thread::Vcpu, call));
+}
+
+#[test]
+fn a_vcpu_removes_no_directory() {
+    let call = || drop(std::fs::remove_dir("/nonexistent/directory"));
+    assert!(killed("a_vcpu_removes_no_directory", Thread::Vcpu, call));
+}
+
 #[test]
 fn vsock_makes_no_internet_socket() {
     let call = || drop(TcpListener::bind("127.0.0.1:0"));
