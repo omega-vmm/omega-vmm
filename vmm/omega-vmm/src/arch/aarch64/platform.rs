@@ -1,6 +1,7 @@
 //! Where a vCPU reaches the platform's devices, all by MMIO.
 
-use super::layout::{ECAM, MMIO32, MSI_FRAME, SERIAL};
+use super::clock::Clock;
+use super::layout::{CLOCK, ECAM, MMIO32, MSI_FRAME, SERIAL};
 use crate::device_manager::DeviceManager;
 use crate::devices::mmio;
 use crate::devices::serial::SerialDevice;
@@ -30,10 +31,10 @@ pub(crate) fn register_serial(io: &mut IoManager, serial: Arc<Mutex<SerialDevice
     Ok(io.register_mmio_resources(serial, &[mmio(&SERIAL)])?)
 }
 
-/// The guest powers off and resets by PSCI, which the hypervisor handles.
-#[expect(clippy::unnecessary_wraps, reason = "other architectures can fail")]
-pub(crate) fn register_power(_: &mut IoManager, _: Sender<Result<Exit>>) -> Result<()> {
-    Ok(())
+/// Has `io` reach the clock. The guest powers off and resets by PSCI, which
+/// the hypervisor handles.
+pub(crate) fn register(io: &mut IoManager, _: Sender<Result<Exit>>) -> Result<()> {
+    Ok(io.register_mmio_resources(Arc::new(Clock), &[mmio(&CLOCK)])?)
 }
 
 /// Has `io` reach the PCI Express hierarchy.
@@ -51,6 +52,7 @@ pub(crate) fn device_at_address(addr: u64) -> Device {
     match addr {
         a if ECAM.contains(&a) => Device::Ecam,
         a if SERIAL.contains(&a) => Device::Serial,
+        a if CLOCK.contains(&a) => Device::Clock,
         a if MSI_FRAME.contains(&a) => Device::MsiFrame,
         _ => Device::PciMemory,
     }

@@ -33,7 +33,7 @@ pub(crate) fn register_serial(io: &mut IoManager, serial: Arc<Mutex<SerialDevice
 }
 
 /// The registers by which the guest powers off, and resets.
-pub(crate) fn register_power(io: &mut IoManager, exit: Sender<Result<Exit>>) -> Result<()> {
+pub(crate) fn register(io: &mut IoManager, exit: Sender<Result<Exit>>) -> Result<()> {
     let shutdown = Arc::new(Mutex::new(AcpiShutdownDevice::new(exit)));
     Ok(io.register_pio_resources(shutdown, &[pio(&ACPI_SHUTDOWN)])?)
 }

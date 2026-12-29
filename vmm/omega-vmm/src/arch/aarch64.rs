@@ -3,6 +3,7 @@
 
 pub(crate) mod acpi;
 pub(crate) mod boot;
+mod clock;
 mod efi;
 mod image;
 pub(crate) mod layout;

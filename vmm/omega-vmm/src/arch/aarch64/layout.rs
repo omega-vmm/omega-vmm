@@ -16,6 +16,8 @@ pub(crate) const MSI: RangeInclusive<u64> = MSI_FRAME.start..=MSI_FRAME.end - 1;
 pub(crate) const GICR: Range<u64> = 0x0a00_0000..0x0c00_0000;
 /// The 16550's registers, each a byte.
 pub(crate) const SERIAL: Range<u64> = 0x0c00_0000..0x0c00_0008;
+/// The wall clock, for EFI's code alone.
+pub(crate) const CLOCK: Range<u64> = 0x0c01_0000..0x0c02_0000;
 pub(crate) const MMIO32: Range<u64> = 0x1000_0000..0x7000_0000;
 pub(crate) const ECAM: Range<u64> = 0x7000_0000..RAM;
 pub(crate) const RAM: u64 = 0x8000_0000;
@@ -23,8 +25,10 @@ pub(crate) const RAM: u64 = 0x8000_0000;
 /// The first 2 MiB of RAM, for what the VMM tells Linux as firmware would.
 pub(crate) const FIRMWARE: Range<u64> = RAM..KERNEL;
 pub(crate) const FDT: Range<u64> = RAM..EFI.start;
-pub(crate) const EFI: Range<u64> = RAM + 0x1_0000..ACPI.start;
-pub(crate) const ACPI: Range<u64> = RAM + 0x2_0000..KERNEL;
+pub(crate) const EFI: Range<u64> = RAM + 0x1_0000..EFI_RUNTIME.start;
+/// What the guest calls of EFI, in pages of its own as it is executable.
+pub(crate) const EFI_RUNTIME: Range<u64> = RAM + 0x2_0000..ACPI.start;
+pub(crate) const ACPI: Range<u64> = RAM + 0x3_0000..KERNEL;
 /// 2 MiB aligned, as an Image must be.
 pub(crate) const KERNEL: u64 = RAM + 0x20_0000;
 

@@ -119,7 +119,7 @@ pub fn run(
     }
 
     vm.register(&mut io)?;
-    platform::register_power(&mut io, exit.0.clone())?;
+    platform::register(&mut io, exit.0.clone())?;
     platform::register_pci(&mut io, &device_manager, &vm.mmio64)?;
 
     let io = Arc::new(io);
