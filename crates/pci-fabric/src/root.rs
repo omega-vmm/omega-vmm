@@ -1,8 +1,10 @@
-use super::config_space::ConfigSpace;
 use super::port::{Port, Status};
 use super::routing::Routing;
-use super::{Access, Bdf, Bus, ConfigRequest, Count, Doorbell, HOST_BRIDGE, PciDevice, Value};
-use crate::dma::Requester;
+use super::{Bus, HOST_BRIDGE, PciDevice};
+use metrics::{Count, Value};
+use pci::config_space::ConfigSpace;
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;

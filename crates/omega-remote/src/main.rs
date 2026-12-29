@@ -1,13 +1,13 @@
 use anyhow::{Result, bail};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
+use omega_remote::request;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use vmm_api::config::{PortError, State, Status};
-use vmm_api::flags::Devices;
-use vmm_api::request;
+use vm_config::flags::Devices;
+use vm_config::{PortError, State, Status};
 
 /// Control a running omega-vmm through its REST API (omega-vmm --api-socket), which
 /// `curl --unix-socket` reaches too.

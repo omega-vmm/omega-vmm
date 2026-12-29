@@ -2,8 +2,8 @@
 //! Messages it sends and forwards toward the Root Complex, and in a root
 //! port the Root Error Status where they end.
 
-use super::Bdf;
-use super::config_space::{ConfigSpace, PortType};
+use pci::Bdf;
+use pci::config_space::{ConfigSpace, PortType};
 use pci_spec::aer::{Error, Severity, cor, uncor};
 use pci_spec::{
     self as spec, BRIDGE_CONTROL, BRIDGE_SERR, CMD_SERR, COMMAND, SECONDARY_STATUS,

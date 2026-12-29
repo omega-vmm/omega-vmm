@@ -13,12 +13,12 @@ pub(crate) use hvf::Vm as Hypervisor;
 #[cfg(target_os = "linux")]
 pub(crate) use kvm::Vm as Hypervisor;
 
-use crate::metrics::{Metrics, Statistics};
+use crate::prometheus::{Metrics, Statistics};
 use crate::vcpu_exits::Access;
 use anyhow::{Result, ensure};
 use log::{debug, warn};
 use machine::{Bus, Device, Exit, Line, Place, mmio64};
-use pci_fabric::{IoEvents, Irq};
+use pci::{IoEvents, Irq};
 use seccomp::Seccomp;
 use std::fmt;
 use std::ops::Range;

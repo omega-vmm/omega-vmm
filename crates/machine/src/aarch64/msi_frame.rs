@@ -3,7 +3,7 @@
 
 use super::layout::{MSI_FRAME, MSI_IRQS};
 use crate::device::{Device, Region};
-use pci_fabric::Irq;
+use pci::Irq;
 use std::sync::Arc;
 use vm_device::DeviceMmio;
 use vm_device::bus::{MmioAddress, MmioAddressOffset};
@@ -51,7 +51,7 @@ impl DeviceMmio for MsiFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pci_fabric::recording_irq;
+    use pci::recording_irq;
 
     #[test]
     fn the_msi_frame_says_which_are_msis() {

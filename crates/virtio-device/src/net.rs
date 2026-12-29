@@ -17,8 +17,8 @@ use super::{
 use event::epoll::EventSet;
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
-use pci_fabric::dma::InFlight;
-use pci_fabric::{Count, Counter, Value};
+use metrics::{Count, Counter, Value};
+use pci::dma::InFlight;
 use seccomp::Thread;
 use socket::{OwnPath, Socket};
 use std::fs::File;

@@ -1,7 +1,7 @@
 //! The root, context and second-level page tables in guest memory.
 
 use log::warn;
-use pci_fabric::dma::{Mapping, Translations, Walker, mappings_max};
+use pci::dma::{Mapping, Translations, Walker, mappings_max};
 use std::ops::Range;
 use vm_memory::{
     Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, Permissions,

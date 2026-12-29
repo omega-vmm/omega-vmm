@@ -13,17 +13,19 @@ guest-ram.workspace = true
 libc.workspace = true
 log.workspace = true
 machine.workspace = true
+metrics.workspace = true
+pci.workspace = true
 pci-fabric.workspace = true
-pcie-link.workspace = true
 pcie-link-device.workspace = true
 seccomp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tiny_http = "0.12.0"
+unix-socket.workspace = true
 virtio-device.workspace = true
+vm-config.workspace = true
 vm-device = "0.1.0"
 vm-memory.workspace = true
-vmm-api.workspace = true
 vmm-sys-util.workspace = true
 vtd.workspace = true
 
@@ -31,6 +33,9 @@ vtd.workspace = true
 kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25.1"
 vfio-device.workspace = true
+
+[dev-dependencies]
+omega-remote.workspace = true
 
 [lints]
 workspace = true

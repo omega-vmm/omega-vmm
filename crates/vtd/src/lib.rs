@@ -12,9 +12,9 @@
 mod tables;
 
 use log::warn;
-use pci_fabric::dma::Requester;
-use pci_fabric::{Bdf, Irq};
-use pcie_link::ats;
+use pci::dma::Requester;
+use pci::{Bdf, Irq};
+use pci_spec::ats;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};

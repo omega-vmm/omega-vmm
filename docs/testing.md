@@ -13,7 +13,7 @@ task.
 | `cargo xtask e2e nested` | Runs guests inside a guest. On a Mac, this also tests arm64 KVM |
 | `cargo xtask e2e ubuntu` | Boots an Ubuntu cloud image |
 | `cargo xtask fuzz` | Fuzzes what a guest or linked device controls, with cargo-fuzz |
-| `cargo kani -p pcie-link -p pci-fabric` | Checks proofs of the bit-level PCI Express code, with Kani |
+| `cargo kani -p pci -p pci-spec -p pcie-link` | Checks proofs of the bit-level PCI Express code, with Kani |
 | `cargo xtask bench --base omega-vmm` | Compares device performance with another build |
 
 ## Tests that boot guests

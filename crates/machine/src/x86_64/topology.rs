@@ -8,7 +8,7 @@
 //! L1 and L2, a die's cores its L3 (leaves 4 and 0x8000001d).
 
 use anyhow::{Result, ensure};
-use vmm_api::config::Cpus;
+use vm_config::Cpus;
 
 /// Leaf 0x1f and 0xb level types.
 const SMT: u32 = 1;

@@ -32,9 +32,9 @@ use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use vm_config::{Cpus, Vm};
 use vm_device::{DeviceMmio, DevicePio};
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::{Cpus, Vm};
 
 /// A guest's architecture.
 pub trait Arch: Debug + Sized + 'static {

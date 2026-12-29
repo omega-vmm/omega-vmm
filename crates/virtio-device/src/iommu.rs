@@ -4,8 +4,8 @@
 
 use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, read};
 use event::epoll::EventSet;
-use pci_fabric::Bdf;
-use pci_fabric::dma::{Mapping, Requester};
+use pci::Bdf;
+use pci::dma::{Mapping, Requester};
 use seccomp::Thread;
 use std::collections::BTreeMap;
 use std::fmt;

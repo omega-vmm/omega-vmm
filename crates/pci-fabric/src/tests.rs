@@ -1,11 +1,11 @@
-use super::config_space::{ConfigSpace, PciId, PortType};
 use super::port::{Port, State};
 use super::root::RootComplex;
 use super::switch::Switch;
-use super::{
-    Access, Bdf, ConfigRequest, DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT, Value,
-    recording_irq,
-};
+use super::{DOWNSTREAM_PORT, PciDevice, ROOT_PORT, UPSTREAM_PORT};
+use metrics::Value;
+use pci::config_space::{ConfigSpace, PciId, PortType};
+use pci::recording_irq;
+use pci::{Access, Bdf, ConfigRequest};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, aer, pcie};
 use std::ops::Range;

@@ -9,13 +9,14 @@ disk-io.workspace = true
 event.workspace = true
 libc.workspace = true
 log.workspace = true
+metrics.workspace = true
+pci.workspace = true
 pci-fabric.workspace = true
-pci-irq.workspace = true
 pci-spec.workspace = true
-pcie-link.workspace = true
 seccomp.workspace = true
 socket2 = { version = "0.6.7", features = ["all"] }
 tap.workspace = true
+unix-socket.workspace = true
 virtio-bindings.workspace = true
 virtio-queue = "0.18.0"
 virtio-spec.workspace = true

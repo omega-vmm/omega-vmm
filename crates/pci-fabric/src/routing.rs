@@ -2,7 +2,7 @@
 //! configuration last left the hierarchy: by address through the switches,
 //! with ACS, up to the Root Complex; completions by ID.
 
-use crate::Bdf;
+use pci::Bdf;
 use pci_spec::acs;
 use pcie_link::DownstreamPort;
 use std::ops::ControlFlow::{self, Break, Continue};

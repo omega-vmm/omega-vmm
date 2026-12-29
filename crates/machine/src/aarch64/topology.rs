@@ -3,7 +3,7 @@
 //! level between core and socket, which Linux takes for a cluster.
 
 use anyhow::Result;
-use vmm_api::config::Cpus;
+use vm_config::Cpus;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Topology {

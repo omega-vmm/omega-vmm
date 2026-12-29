@@ -4,7 +4,7 @@
 //! `Mapper`, at the invalidation if the table had it then; and nothing else.
 
 use super::*;
-use pci_fabric::dma::Mapping;
+use pci::dma::Mapping;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::array;

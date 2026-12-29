@@ -4,7 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use pci_spec::Bdf;
-use pcie_link::ats::Translation;
+use pci_spec::ats::Translation;
 use pcie_link::tlp::{self, Completion, DeviceRequest, Request};
 use pcie_link::{Host, serve};
 

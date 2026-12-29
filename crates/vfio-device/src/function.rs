@@ -1,9 +1,9 @@
 use super::Vfio;
 use log::warn;
-use pci_fabric::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
-use pci_fabric::dma::Requester;
-use pci_fabric::{Access, Irq};
-use pci_irq::eventfd_irqs::{self, EventfdIrqs, Kind};
+use pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
+use pci::dma::Requester;
+use pci::eventfd_irqs::{self, EventfdIrqs, Kind};
+use pci::{Access, Irq};
 use pci_spec as spec;
 use std::io;
 use std::os::fd::BorrowedFd;

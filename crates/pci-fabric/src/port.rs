@@ -1,11 +1,10 @@
 use super::bridge::Bridge;
-use super::config_space::{PciId, PortType};
-use super::{
-    Access, Bdf, ConfigRequest, Count, Doorbell, ErrorMessage, Irq, PciDevice, ROOT_PORT, Value,
-    routing,
-};
-use crate::dma::Requester;
+use super::{ErrorMessage, PciDevice, ROOT_PORT, routing};
 use log::info;
+use metrics::{Count, Value};
+use pci::config_space::{PciId, PortType};
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, acs, pcie};
 use std::ops::RangeInclusive;

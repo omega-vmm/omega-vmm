@@ -118,7 +118,14 @@ fn fuzz(seconds: u32) -> Result<()> {
 }
 
 fn vmm() -> Result<()> {
-    cargo(["build", "--release", "-p", "omega-vmm", "-p", "vmm-api"])?;
+    cargo([
+        "build",
+        "--release",
+        "-p",
+        "omega-vmm",
+        "-p",
+        "omega-remote",
+    ])?;
     if MACOS {
         // Only a program with the entitlement may use Hypervisor.framework.
         run(at_top("codesign").args([

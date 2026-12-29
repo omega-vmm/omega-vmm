@@ -14,6 +14,7 @@ cargo-fuzz = true
 arbitrary = { version = "1.4.2", features = ["derive"] }
 guest-ram = { path = "../crates/guest-ram" }
 libfuzzer-sys = "0.4.10"
+pci = { path = "../crates/pci" }
 pci-fabric = { path = "../crates/pci-fabric" }
 pci-spec = { path = "../crates/pci-spec" }
 pcie-link = { path = "../crates/pcie-link" }

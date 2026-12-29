@@ -23,10 +23,12 @@ pub(crate) use worker::{Handler, Poll, readable};
 
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use log::{debug, warn};
-use pci_fabric::config_space::{ConfigSpace, PciId, PortType};
-use pci_fabric::dma::{self, Requester};
-use pci_fabric::{Access, Bdf, ConfigRequest, Count, Counter, Doorbell, Irq, PciDevice, Value};
-use pci_irq::msix::{Location, Msix};
+use metrics::{Count, Counter, Value};
+use pci::config_space::{ConfigSpace, PciId, PortType};
+use pci::dma::{self, Requester};
+use pci::msix::{Location, Msix};
+use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
+use pci_fabric::PciDevice;
 use pci_spec as spec;
 use seccomp::Seccomp;
 use std::fmt;

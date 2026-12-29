@@ -20,7 +20,7 @@ use log::warn;
 use machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
 use machine::{Line, Topology as _};
-use pci_fabric::{IoEvents, Irq};
+use pci::{IoEvents, Irq};
 use power::{Power, Start};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};

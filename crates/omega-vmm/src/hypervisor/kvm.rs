@@ -10,7 +10,7 @@ mod arch;
 mod stats;
 
 use super::{Failures, Memory, Ran};
-use crate::metrics::Statistics;
+use crate::prometheus::Statistics;
 use crate::vcpu_exits::Access;
 use anyhow::{Context, Result, anyhow};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
@@ -19,7 +19,7 @@ use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use libc::c_int;
 use log::{debug, warn};
 use machine::{Bus, Device, Line, Place};
-use pci_fabric::{IoEvents, Irq};
+use pci::{IoEvents, Irq};
 use stats::KvmStats;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};

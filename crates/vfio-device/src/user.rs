@@ -1,5 +1,5 @@
 use crate::Vfio;
-use pci_fabric::dma::{Mapper, Mapping};
+use pci::dma::{Mapper, Mapping};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;

@@ -1,10 +1,11 @@
 //! Devices over vfio-user, and the host's own bound to vfio-pci.
 
 use anyhow::{Context, Result};
-use pci_fabric::{Irq, PciDevice};
+use pci::Irq;
+use pci_fabric::PciDevice;
 use vfio_device::{Client, Host, Vfio, VfioDevice};
+use vm_config::{self as config, Device};
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::{self, Device};
 
 /// `v`, which `dev` is.
 pub(super) fn over_socket(

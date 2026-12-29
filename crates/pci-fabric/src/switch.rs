@@ -1,11 +1,10 @@
 use super::bridge::Bridge;
-use super::config_space::PortType;
 use super::port::{self, Port, Status};
-use super::{
-    Access, Bdf, Bus, ConfigRequest, Count, DOWNSTREAM_PORT, Doorbell, ErrorMessage, Irq,
-    PciDevice, UPSTREAM_PORT, routing,
-};
-use crate::dma::Requester;
+use super::{Bus, DOWNSTREAM_PORT, ErrorMessage, PciDevice, UPSTREAM_PORT, routing};
+use metrics::Count;
+use pci::config_space::PortType;
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell, Irq};
 use std::sync::Arc;
 
 /// An upstream port and the downstream ports on its internal bus, each a

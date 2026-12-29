@@ -17,9 +17,10 @@ pub use user::Client;
 
 use function::Function;
 use log::{debug, warn};
-use pci_fabric::dma::Mapper;
-use pci_fabric::dma::Requester;
-use pci_fabric::{Access, Bdf, ConfigRequest, Irq, PciDevice};
+use pci::dma::Mapper;
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Irq};
+use pci_fabric::PciDevice;
 use pci_spec as spec;
 use pci_spec::sriov;
 use std::fmt;

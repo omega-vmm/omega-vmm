@@ -1,3 +1,5 @@
+//! What the VMM and its devices count, for whoever reports it.
+
 use std::iter::Sum;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

@@ -21,8 +21,8 @@ use clock::Clock;
 use std::ops::Range;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use vm_config::Vm;
 use vm_memory::GuestMemoryMmap;
-use vmm_api::config::Vm;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Aarch64;

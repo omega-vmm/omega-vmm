@@ -5,7 +5,7 @@ use super::super::layout;
 use super::*;
 use crate::golden::{check, hex};
 use std::path::PathBuf;
-use vmm_api::config::{Cpus, Iommu, Size};
+use vm_config::{Cpus, Iommu, Size};
 
 const GIB: u64 = 1 << 30;
 const RSDP: u64 = 0xe0000;

@@ -2,7 +2,7 @@
 //! ends once the VM is to stop.
 
 use super::{Exits, Ran, Vcpu};
-use crate::metrics::{Metrics, Running, Statistics};
+use crate::prometheus::{Metrics, Running, Statistics};
 use crate::vcpu_exits::ExitDurations;
 use anyhow::Result;
 use machine::{Bus, Exit};

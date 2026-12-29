@@ -33,6 +33,7 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// `ram` as `requester` reaches it.
     pub fn new(ram: &GuestMemoryMmap, requester: Requester) -> Self {
         let translated = IommuMemory::new(ram.clone(), requester, true, ());
         let readers = translated.iommu().readers.add();
@@ -52,6 +53,7 @@ impl Memory {
         }
     }
 
+    /// The function, as the IOMMU knows it.
     pub fn iommu(&self) -> &Arc<Requester> {
         self.translated.iommu()
     }
@@ -103,6 +105,7 @@ impl GuestMemory for Memory {
 pub enum View<'a> {
     /// The function bypasses the IOMMU.
     Ram(&'a GuestMemoryMmap),
+    /// An IOMMU translates its addresses.
     Translated(&'a IommuMemory<GuestMemoryMmap, Requester>),
 }
 
@@ -122,16 +125,22 @@ pub fn mappings_max(ram: &GuestMemoryMmap) -> usize {
 /// Device addresses `iova..iova + len` at guest physical `gpa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
+    /// The first device address.
     pub iova: u64,
+    /// In bytes.
     pub len: u64,
+    /// The guest physical address of `iova`.
     pub gpa: u64,
+    /// What the device may do there.
     pub perm: Permissions,
 }
 
 /// Where a device that does its own DMA, such as a vfio-user server, hears
 /// of mappings: as offsets into the file behind guest RAM.
 pub trait Mapper: Send + fmt::Debug {
+    /// Adds `m`, whose memory is at `offset` in `file`.
     fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()>;
+    /// Takes away the mapping of the `len` bytes at `iova`.
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
 }
 
@@ -186,6 +195,7 @@ struct State {
 }
 
 impl Requester {
+    /// A function that reaches all of `ram`, as `mapper`, if any, is told.
     pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> Self {
         let r = Self {
             mappings_max: mappings_max(&ram),
@@ -400,6 +410,7 @@ impl Requester {
         !stale.is_empty()
     }
 
+    /// Adds a mapping, which overlaps no other.
     pub fn map(&self, m: Mapping) {
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);

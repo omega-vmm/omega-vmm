@@ -1,7 +1,7 @@
 //! KVM's binary statistics of a VM and its vCPUs, whichever the host's
 //! kernel has: each says its own name, type and unit.
 
-use crate::metrics::{Statistics, Text};
+use crate::prometheus::{Statistics, Text};
 use kvm_bindings::{
     KVM_STATS_BASE_MASK, KVM_STATS_BASE_POW2, KVM_STATS_TYPE_CUMULATIVE, KVM_STATS_TYPE_INSTANT,
     KVM_STATS_TYPE_LOG_HIST, KVM_STATS_TYPE_MASK, KVM_STATS_TYPE_PEAK, KVM_STATS_UNIT_BYTES,

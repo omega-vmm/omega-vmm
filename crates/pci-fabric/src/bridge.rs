@@ -1,7 +1,8 @@
 use super::aer::{Aer, ErrorMessage};
-use super::config_space::{ConfigSpace, PciId, PortType};
-use super::{Access, Bdf, ConfigRequest, routing};
+use super::routing;
 use log::warn;
+use pci::config_space::{ConfigSpace, PciId, PortType};
+use pci::{Access, Bdf, ConfigRequest};
 use pci_spec::aer::Error;
 use pci_spec::{self as spec, pcie};
 use std::ops::RangeInclusive;

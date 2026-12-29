@@ -6,9 +6,6 @@
 mod aer;
 mod bridge;
 mod bus;
-pub mod config_space;
-mod count;
-pub mod dma;
 pub mod port;
 pub mod root;
 pub mod routing;
@@ -16,13 +13,11 @@ pub mod switch;
 
 pub use aer::ErrorMessage;
 pub use bus::Bus;
-pub use count::{Count, Counter, Durations, Histogram, Value};
-pub use pci_irq::{Access, Irq, Msis, recording_irq};
 
-use crate::dma::Requester;
-use config_space::PciId;
-use event::eventfd::EventFd;
-pub use pci_spec::Bdf;
+use metrics::Count;
+use pci::config_space::PciId;
+use pci::dma::Requester;
+use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use port::{Port, Status};
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -48,16 +43,6 @@ pub(crate) const DOWNSTREAM_PORT: PciId = PciId {
     device: 0x0e03,
     ..ROOT_PORT
 };
-
-/// A configuration request as it crosses a link.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigRequest {
-    /// For a function of the device on `bus` that receives it: 0 to 7, or
-    /// to 255 with ARI.
-    Type0 { bus: u8, function: u8 },
-    /// For a bus below it.
-    Type1(Bdf),
-}
 
 /// Whatever is on the downstream end of a link, or on bus 0.
 pub trait PciDevice: Send + fmt::Debug {
@@ -109,42 +94,6 @@ pub trait PciDevice: Send + fmt::Debug {
     fn route_errors(&mut self, _at: Bdf, _out: &mut Vec<ErrorMessage>) {}
     /// Appends what this device and those below have counted.
     fn counts(&self, _out: &mut Vec<Count>) {}
-}
-
-/// An address whose writes only signal `fd`, so the hypervisor can signal
-/// it without leaving the kernel.
-#[derive(Clone, Debug)]
-pub struct Doorbell {
-    pub addr: u64,
-    pub fd: Arc<EventFd>,
-}
-
-/// Has the hypervisor signal a doorbell itself (true), or stop (false).
-#[derive(Clone)]
-pub struct IoEvents(Arc<SetDoorbell>);
-
-type SetDoorbell = dyn Fn(&Doorbell, bool) + Send + Sync;
-
-impl IoEvents {
-    pub fn new<F: Fn(&Doorbell, bool) + Send + Sync + 'static>(f: F) -> Self {
-        Self(Arc::new(f))
-    }
-
-    pub fn set(&self, doorbell: &Doorbell, on: bool) {
-        (self.0)(doorbell, on);
-    }
-}
-
-impl fmt::Debug for IoEvents {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("IoEvents")
-    }
-}
-
-impl PartialEq for Doorbell {
-    fn eq(&self, other: &Self) -> bool {
-        self.addr == other.addr && Arc::ptr_eq(&self.fd, &other.fd)
-    }
 }
 
 #[cfg(test)]
