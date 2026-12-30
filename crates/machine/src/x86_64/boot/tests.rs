@@ -45,6 +45,12 @@ fn bzimage() -> Vec<u8> {
     set(0x211, &[1]); // loadflags: LOADED_HIGH
     set(0x214, &0x10_0000_u32.to_le_bytes()); // code32_start
     set(0x22c, &0x7fff_ffff_u32.to_le_bytes()); // initrd_addr_max
+    set(0x230, &0x1000_u32.to_le_bytes()); // kernel_alignment
+    set(0x234, &[1]); // relocatable_kernel
+    set(0x236, &[1]); // xloadflags: XLF_KERNEL_64
+    set(0x238, &2047_u32.to_le_bytes()); // cmdline_size
+    set(0x258, &0x10_0000_u64.to_le_bytes()); // pref_address
+    set(0x260, &0x300_u32.to_le_bytes()); // init_size
     image.extend((0..0x300_u32).map(|n| (n % 253) as u8));
     image
 }
@@ -123,6 +129,7 @@ fn what_the_guest_starts_with() {
 fn what_is_refused() {
     const INVALID: &str = "loading DIR/bzImage: not a bzImage";
     const TRUNCATED: &str = "loading DIR/bzImage: truncated";
+    const NOT_64_BIT: &str = "loading DIR/bzImage: not a 64-bit kernel of Linux 3.8 or later";
     const TOO_BIG: &str = "DIR/bzImage does not fit in the VM's memory";
 
     let dir = Dir::new("bzimage-refused");
@@ -157,6 +164,13 @@ fn what_is_refused() {
         // Version 1.255 of the protocol, and a zImage.
         (with(0x206, &[0xff, 1]), INVALID),
         (with(0x211, &[0]), INVALID),
+        (with(0x206, &[0x0b, 2]), NOT_64_BIT),
+        (with(0x236, &[0x7e]), NOT_64_BIT),
+        // Unpacked past RAM, at the address it prefers or the next that it
+        // may be at.
+        (with(0x260, &(15_u32 << 20 | 1).to_le_bytes()), TOO_BIG),
+        (with(0x258, &(16_u64 << 20).to_le_bytes()), TOO_BIG),
+        (with(0x230, &(16_u32 << 20).to_le_bytes()), TOO_BIG),
         // No sectors means 4.
         (with(0x1f1, &[0]), TRUNCATED),
         (with(0x1f1, &[0xff]), TRUNCATED),
@@ -184,8 +198,8 @@ fn what_is_refused() {
         "initramfs does not fit in low memory"
     );
     assert_eq!(
-        error(16, &[], &"x".repeat(4096)),
-        "a command line of 4096 bytes: Linux takes up to 4095"
+        error(16, &[], &"x".repeat(2048)),
+        "a command line of 2048 bytes: Linux takes up to 2047"
     );
     assert_eq!(
         error(16, &[], "a\nb"),
@@ -208,12 +222,27 @@ fn the_initramfs_keeps_off_the_kernel() {
     }
 }
 
+/// Which it unpacks itself to, larger than the file.
+#[test]
+fn the_initramfs_keeps_off_the_unpacked_kernel() {
+    let dir = Dir::new("bzimage-unpacked");
+    let mut image = bzimage();
+    image[0x258..0x260].copy_from_slice(&(4_u64 << 20).to_le_bytes());
+    image[0x260..0x264].copy_from_slice(&(8_u32 << 20).to_le_bytes());
+    let kernel = dir.file("bzImage", &image);
+    for (len, fits) in [(4 << 20, true), ((4 << 20) + 1, false)] {
+        let initramfs = vec![dir.file("cpio", &vec![0xcc; len])];
+        let loaded = load(&ram(16 << 20), linux(&kernel, &initramfs, ""), RSDP);
+        assert_eq!(loaded.is_ok(), fits, "{len:#x} bytes: {loaded:?}");
+    }
+}
+
 #[test]
 fn the_longest_command_line() {
     let dir = Dir::new("bzimage-cmdline");
     let kernel = dir.file("bzImage", &bzimage());
-    let line = "x".repeat(4095);
+    let line = "x".repeat(2047);
     let mem = ram(16 << 20);
     load(&mem, linux(&kernel, &[], &line), RSDP).unwrap();
-    assert_eq!(read(&mem, 0x20000, 4096), [line.as_bytes(), b"\0"].concat());
+    assert_eq!(read(&mem, 0x20000, 2048), [line.as_bytes(), b"\0"].concat());
 }
