@@ -55,8 +55,12 @@ impl Agent {
                 follow,
             } => match self.process(process) {
                 Ok(process) => {
-                    let status = output(&process, [stdout, stderr], follow, connection)?;
-                    Ok(Reply::Status(status))
+                    let sent = output(&process, [stdout, stderr], follow, connection);
+                    if sent.is_err() && follow && process.attached {
+                        // It may be done by now.
+                        drop(process.signal(libc::SIGKILL));
+                    }
+                    Ok(Reply::Status(sent?))
                 }
                 Err(e) => Err(e),
             },

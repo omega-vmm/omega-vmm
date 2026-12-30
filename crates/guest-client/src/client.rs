@@ -59,8 +59,13 @@ impl Client {
         Ok(process)
     }
 
-    /// Runs a process until it is done.
+    /// Runs a process until it is done. It is `attached`: it does not
+    /// outlast this.
     pub fn run(&self, start: Start) -> Result<Output> {
+        let start = Start {
+            attached: true,
+            ..start
+        };
         let process = self.start(start)?;
         let (mut stdout, mut stderr) = (Limited::default(), Limited::default());
         let status = self.follow(process, [0, 0], &mut stdout, &mut stderr);
