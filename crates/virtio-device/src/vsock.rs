@@ -469,7 +469,9 @@ impl Host {
         let ok = match h.op {
             OP_RESPONSE if connecting => {
                 c.state = State::Established;
-                writeln!(c.stream, "OK {}", ports.local).is_ok()
+                // It may have closed already, having sent all it had to.
+                drop(writeln!(c.stream, "OK {}", ports.local));
+                true
             }
             OP_RW if established => self.receive_data(token, vq, chain, &h)?,
             OP_SHUTDOWN if established => {

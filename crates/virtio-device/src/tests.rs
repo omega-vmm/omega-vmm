@@ -1367,6 +1367,20 @@ mod vsock_device {
     }
 
     #[test]
+    fn a_host_program_may_send_and_close_before_the_guest_accepts() {
+        let mut g = Guest::new(1 << 16);
+        let mut host = UnixStream::connect(&g.socket).unwrap();
+        host.write_all(b"CONNECT 50000\nhello").unwrap();
+        drop(host);
+        let local = g.recv().0.src_port;
+        g.send(local, OP_RESPONSE, 0, &[]);
+        let (h, data) = g.recv();
+        assert_eq!((h.op, data.as_slice()), (OP_RW, &b"hello"[..]));
+        let (h, _) = g.recv();
+        assert_eq!((h.op, h.flags), (OP_SHUTDOWN, SHUTDOWN_F_SEND));
+    }
+
+    #[test]
     fn a_host_program_without_a_command_is_dropped() {
         let g = Guest::new(1 << 16);
         let mut host = UnixStream::connect(&g.socket).unwrap();
