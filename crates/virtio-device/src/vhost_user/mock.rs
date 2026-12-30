@@ -36,7 +36,7 @@ pub(crate) enum Odd {
     Refuse,
     /// Sends this.
     Reply(&'static [u32]),
-    /// Answers a byte at a time, each just before patience might end.
+    /// Answers a byte at a time, each just before the timeout.
     Trickle,
 }
 

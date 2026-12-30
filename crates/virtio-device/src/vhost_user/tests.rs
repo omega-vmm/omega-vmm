@@ -1,4 +1,4 @@
-use super::backend::{F_PROTOCOL_FEATURES, PATIENCE, PROTOCOL_F_MQ, PROTOCOL_F_REPLY_ACK, Request};
+use super::backend::{F_PROTOCOL_FEATURES, PROTOCOL_F_MQ, PROTOCOL_F_REPLY_ACK, Request, TIMEOUT};
 use super::mock::{FILL, GOOD, Mock, Odd, Script, alias};
 use super::{VhostUser, VhostUserConfig};
 use crate::device::COMMON_FEATURES as COMMON;
@@ -360,7 +360,7 @@ fn a_backend_that_does_not_stop_is_gone() {
         let mut d = ready(script);
         let began = Instant::now();
         d.reset();
-        assert!(began.elapsed() < PATIENCE + Duration::from_secs(2));
+        assert!(began.elapsed() < TIMEOUT + Duration::from_secs(2));
         d.restart();
         assert_gone(&mut d);
 
@@ -376,7 +376,7 @@ fn refused(script: Script) -> String {
     let ram = guest_ram::shared(&[RAM]).unwrap();
     let began = Instant::now();
     let refused = connect(&mock.path, &ram).unwrap_err();
-    assert!(began.elapsed() < PATIENCE + Duration::from_secs(2));
+    assert!(began.elapsed() < TIMEOUT + Duration::from_secs(2));
     refused.to_string()
 }
 

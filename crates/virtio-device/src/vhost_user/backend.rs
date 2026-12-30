@@ -21,7 +21,7 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 /// How long a backend may take to do what one call here asks of it: a vCPU
 /// may wait for it.
-pub(super) const PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A message is a request, flags and the length of what follows, each 32
 /// bits.
@@ -123,7 +123,7 @@ impl Backend {
     /// Connects to `path`, waiting a while for a backend that is still
     /// starting, and learns what it offers.
     pub(super) fn connect(path: &Path) -> io::Result<Self> {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + TIMEOUT;
         let mut backend = Self {
             socket: connect(path, deadline)?,
             features: 0,
@@ -155,7 +155,7 @@ impl Backend {
     /// RAM is. The backend reaches it at the addresses the driver gives:
     /// `VIRTIO_F_ACCESS_PLATFORM` would have it ask for translations.
     pub(super) fn configure(&self, features: u64, table: &MemTable) -> io::Result<()> {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + TIMEOUT;
         let features = features & self.features & !bit(VIRTIO_F_ACCESS_PLATFORM);
         let features = features | F_PROTOCOL_FEATURES;
         self.set_u64(Request::SetFeatures, features, deadline)?;
@@ -169,7 +169,7 @@ impl Backend {
         &mut self,
         rings: impl Iterator<Item = &'a Ring> + Clone,
     ) -> io::Result<()> {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + TIMEOUT;
         for ring in rings.clone() {
             self.running.push(ring.index);
             let state = |value: u32| [ring.index, value].map(u32::to_ne_bytes).concat();
@@ -203,7 +203,7 @@ impl Backend {
     /// Has the backend leave its queues and guest memory alone; each queue
     /// it ran, and the available index to go on from.
     pub(super) fn stop(&mut self) -> io::Result<Vec<(u32, u16)>> {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + TIMEOUT;
         let mut stopped = Vec::new();
         for index in std::mem::take(&mut self.running) {
             let state = [index, 0].map(u32::to_ne_bytes);
