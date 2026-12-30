@@ -41,10 +41,20 @@ struct Args {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "memory_hotplug", "shared_memory", "cpus",
-                              "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio", "fs"]
+        conflicts_with_all = ["Machine", "Devices"]
     )]
     config: Option<PathBuf>,
+    #[command(flatten)]
+    machine: Machine,
+    #[command(flatten)]
+    devices: Devices,
+    #[command(flatten)]
+    options: Options,
+}
+
+/// The flags that describe the VM, but for its devices.
+#[derive(clap::Args, Debug)]
+struct Machine {
     /// A bzImage; or for arm64 an Image, as it is, which starts soonest, gzip
     /// compressed, or in the EFI program vmlinuz.efi.
     #[arg(long, value_name = "PATH", required_unless_present = "config")]
@@ -103,10 +113,6 @@ struct Args {
     /// The IOMMU behind root ports with iommu=on.
     #[arg(long, value_name = "virtio|intel", default_value = "virtio")]
     iommu: Iommu,
-    #[command(flatten)]
-    devices: Devices,
-    #[command(flatten)]
-    options: Options,
 }
 
 impl Args {
@@ -114,22 +120,23 @@ impl Args {
         if let Some(path) = &self.config {
             return vm_config::Vm::load(path);
         }
-        let memory = if self.numa.is_empty() {
-            self.memory
+        let machine = self.machine;
+        let memory = if machine.numa.is_empty() {
+            machine.memory
         } else {
-            Size(self.numa.iter().map(|n| n.memory.0).sum())
+            Size(machine.numa.iter().map(|n| n.memory.0).sum())
         };
         Ok(vm_config::Vm {
-            kernel: self.kernel.context("--kernel is required")?,
-            initramfs: self.initramfs,
-            cmdline: self.cmdline,
+            kernel: machine.kernel.context("--kernel is required")?,
+            initramfs: machine.initramfs,
+            cmdline: machine.cmdline,
             memory,
-            memory_hotplug: self.memory_hotplug,
-            shared_memory: self.shared_memory,
-            cpus: self.cpus,
-            nested: self.nested,
-            numa: self.numa,
-            iommu: self.iommu,
+            memory_hotplug: machine.memory_hotplug,
+            shared_memory: machine.shared_memory,
+            cpus: machine.cpus,
+            nested: machine.nested,
+            numa: machine.numa,
+            iommu: machine.iommu,
             pci: self.devices.assemble()?,
         })
     }
@@ -160,4 +167,35 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<StopReason> {
     let options = args.options.clone();
     Vm::new(args.vm()?, options)?.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Args as _, CommandFactory};
+    use std::collections::BTreeSet;
+
+    /// None of them is ignored.
+    #[test]
+    fn a_config_takes_no_flag_that_describes_the_vm() {
+        let command = Args::command();
+        let ids = |command: &clap::Command| -> BTreeSet<String> {
+            let ids = command.get_arguments().map(|a| a.get_id().to_string());
+            ids.collect()
+        };
+        let config = (command.get_arguments().find(|a| a.get_id() == "config")).unwrap();
+        let conflicts = command.get_arg_conflicts_with(config).into_iter();
+        let conflicts: BTreeSet<_> = conflicts.map(|a| a.get_id().to_string()).collect();
+        let options = ids(&Options::augment_args(clap::Command::new("options")));
+        let mut rest = &ids(&command) - &options;
+        rest.remove("config");
+        assert_eq!(conflicts, rest);
+
+        let flags = ["omega-vmm", "--config", "vm.json"];
+        Args::try_parse_from(flags).unwrap();
+        for flag in [&["--rng"][..], &["--disk", "path=a"], &["--memory", "1G"]] {
+            let refused = Args::try_parse_from(flags.iter().chain(flag)).unwrap_err();
+            assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
 }
