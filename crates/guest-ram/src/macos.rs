@@ -36,6 +36,12 @@ pub(super) const fn fix_size(_file: &File) -> io::Result<()> {
 /// macOS picks the size of the pages itself.
 pub(super) const fn advise_huge_pages(_ram: &GuestMemoryMmap) {}
 
+/// macOS has no such advice; it dumps core only if asked to.
+#[expect(clippy::unnecessary_wraps, reason = "Linux may refuse")]
+pub(super) const fn exclude_from_core_dumps(_ram: &GuestMemoryMmap) -> io::Result<()> {
+    Ok(())
+}
+
 /// Maps new memory in its place: `madvise` leaves pages that a VM has had
 /// mapped as they are.
 ///

@@ -42,6 +42,7 @@ pub fn shared(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
     host::fix_size(&file)?;
     let ram = GuestMemoryMmap::from_ranges_with_files(&regions).map_err(io::Error::other)?;
     host::advise_huge_pages(&ram);
+    host::exclude_from_core_dumps(&ram)?;
     Ok(ram)
 }
 
@@ -53,6 +54,7 @@ pub fn private(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
         .collect();
     let ram = GuestMemoryMmap::from_ranges(&regions).map_err(io::Error::other)?;
     host::advise_huge_pages(&ram);
+    host::exclude_from_core_dumps(&ram)?;
     Ok(ram)
 }
 
