@@ -34,7 +34,7 @@ impl Vectors {
             watch(fd, i as u64)?;
         }
         watch(&stop, u64::MAX)?;
-        let thread = thread::spawn({
+        let thread = thread::Builder::new().spawn({
             let fds = Arc::clone(&fds);
             move || {
                 let mut events = [EpollEvent::default(); 16];
@@ -54,7 +54,7 @@ impl Vectors {
                     }
                 }
             }
-        });
+        })?;
         Ok(Self {
             fds,
             stop,
