@@ -132,7 +132,7 @@ fn measure(vm: &mut Vm, command: &str, prefix: &str) -> Result<Vec<Measured>> {
     (vm.exec(command)?.lines())
         .filter_map(|line| match Line::parse(line)? {
             Line::Ok(result) => Some(result),
-            Line::Fail(_) | Line::Step(_) | Line::Exit(_) => None,
+            Line::Fail(_) | Line::Exit(_) => None,
         })
         .map(|result| {
             let measured = || {

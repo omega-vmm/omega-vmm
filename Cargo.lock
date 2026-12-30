@@ -271,14 +271,6 @@ name = "e2e-protocol"
 version = "0.0.0"
 
 [[package]]
-name = "e2e-runner"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "e2e-protocol",
-]
-
-[[package]]
 name = "enumn"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
