@@ -20,6 +20,18 @@ pub trait Blk {
     fn write(&mut self, sector: u64, data: &[u8]) -> u32;
     fn read_on(&mut self, q: u16, sector: u64, len: usize) -> (u32, Vec<u8>);
     fn read(&mut self, sector: u64, len: usize) -> (u32, Vec<u8>);
+    /// A discard or write zeroes request of one segment (5.2.6); its status.
+    fn range(&mut self, ty: u32, sector: u64, sectors: u32, flags: u32) -> u32;
+}
+
+/// `struct virtio_blk_discard_write_zeroes` (5.2.6).
+#[must_use]
+pub fn segment(sector: u64, sectors: u32, flags: u32) -> [u8; 16] {
+    let mut s = [0; 16];
+    s[..8].copy_from_slice(&sector.to_le_bytes());
+    s[8..12].copy_from_slice(&sectors.to_le_bytes());
+    s[12..].copy_from_slice(&flags.to_le_bytes());
+    s
 }
 
 impl<F: Function> Blk for Driver<F> {
@@ -77,5 +89,12 @@ impl<F: Function> Blk for Driver<F> {
 
     fn read(&mut self, sector: u64, len: usize) -> (u32, Vec<u8>) {
         self.read_on(0, sector, len)
+    }
+
+    fn range(&mut self, ty: u32, sector: u64, sectors: u32, flags: u32) -> u32 {
+        let segment = self.data(&segment(sector, sectors, flags), 0);
+        let (status, len) = self.request(ty, 0, &[segment]);
+        assert_eq!(len, 1, "only the status written");
+        status
     }
 }

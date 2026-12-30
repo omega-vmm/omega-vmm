@@ -2,8 +2,12 @@
 
 use super::{
     Blk, BlkConfig, Console, Endpoints, Iommu, Net, Rng, VirtioDevice, VirtioPci, Vsock,
-    blk::FEATURES as BLK, blk::QUEUE_SIZE, device::COMMON_FEATURES as COMMON,
-    iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES,
+    blk::{DISCARD_MAX, FEATURES as BLK, QUEUE_SIZE, ZERO_MAX},
+    device::COMMON_FEATURES as COMMON,
+    iommu::FEATURES as IOMMU,
+    net::FEATURES as NET,
+    net::MQ_FEATURES as MQ,
+    net::SOCKET_FEATURES,
     vsock::FEATURES as VSOCK,
 };
 use metrics::Value;
@@ -22,7 +26,9 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_WRITE_ZEROES,
+    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
@@ -223,6 +229,8 @@ fn two_pair_bench() -> Bench {
 
 const SECTORS: u64 = 2048;
 const SERIAL: &str = "0001";
+/// Of a disk that may be written, on a file system that frees blocks.
+const RANGES: u64 = bit(VIRTIO_BLK_F_DISCARD) | bit(VIRTIO_BLK_F_WRITE_ZEROES);
 
 /// A device on an unlinked file of `SECTORS` sectors.
 fn disk(readonly: bool, queues: u8) -> Bench {
@@ -746,7 +754,7 @@ mod blk_device {
     const VIRTIO: Virtio<Bench> = Virtio {
         new: disk_bench,
         id: VIRTIO_ID_BLOCK as u16,
-        features: BLK | COMMON,
+        features: BLK | RANGES | COMMON,
         sizes: &[QUEUE_SIZE],
         nop_queue: 0,
         nop: blk::nop,
@@ -841,6 +849,14 @@ mod blk_device {
         let sector = SECTOR as u64;
         assert_eq!(totals(&d, "virtio_blk_bytes_total"), [sector, 2 * sector]);
         assert_eq!(totals(&d, "virtio_blk_errors_total"), [0, 1]);
+        assert_eq!(d.range(VIRTIO_BLK_T_DISCARD, 0, 1, 0), VIRTIO_BLK_S_UNSUPP);
+        assert_eq!(totals(&d, "virtio_blk_errors_total"), [0, 2]);
+        d.features |= RANGES;
+        d.restart();
+        for _ in 0..2 {
+            assert_eq!(d.range(VIRTIO_BLK_T_WRITE_ZEROES, 0, 1, 0), VIRTIO_BLK_S_OK);
+        }
+        assert_eq!(d.range(VIRTIO_BLK_T_DISCARD, 0, 1, 0), VIRTIO_BLK_S_OK);
         let mut counts = Vec::new();
         PciDevice::counts(&d.dev.dev, &mut counts);
         let requests: Vec<u64> = (counts.iter())
@@ -849,7 +865,19 @@ mod blk_device {
                 Value::Total(_) => None,
             })
             .collect();
-        assert_eq!(requests, [1, 1, 0], "reads, writes and flushes");
+        assert_eq!(
+            requests,
+            [1, 1, 0, 1, 2],
+            "reads, writes, flushes, discards and write zeroes"
+        );
+    }
+
+    #[test]
+    fn ranges_have_limits() {
+        let mut d = Driver::new(disk_bench());
+        let limits = [36, 40, 48, 52].map(|at| d.device_cfg(at, 4) as u32);
+        assert_eq!(limits, [DISCARD_MAX, 1, ZERO_MAX, 1]);
+        assert_eq!(d.device_cfg(56, 1), 1, "write_zeroes_may_unmap");
     }
 }
 
@@ -900,6 +928,15 @@ mod read_only_blk_device {
     fn device_configuration() {
         blk::device_configuration(&on_disk(read_only_disk_bench));
     }
+
+    #[test]
+    fn a_read_only_device_frees_and_zeroes_nothing() {
+        blk::ranges_not_negotiated_are_unsupported(&on_disk(read_only_disk_bench));
+        let mut d = Driver::new(read_only_disk_bench());
+        for at in [36, 40, 44, 48, 52, 56] {
+            assert_eq!(d.device_cfg(at, 4), 0, "at {at}");
+        }
+    }
 }
 
 mod two_queue_blk_device {
@@ -908,7 +945,7 @@ mod two_queue_blk_device {
     const VIRTIO: Virtio<Bench> = Virtio {
         new: two_queue_disk_bench,
         id: VIRTIO_ID_BLOCK as u16,
-        features: BLK | bit(VIRTIO_BLK_F_MQ) | COMMON,
+        features: BLK | RANGES | bit(VIRTIO_BLK_F_MQ) | COMMON,
         sizes: &[QUEUE_SIZE; 2],
         nop_queue: 1,
         nop: blk::nop,

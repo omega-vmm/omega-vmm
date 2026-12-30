@@ -1,6 +1,6 @@
 //! What virtio 1.4 asks of a block device (5.2).
 
-use crate::driver::blk::{Blk, SECTOR};
+use crate::driver::blk::{Blk, SECTOR, segment};
 use crate::{Buf, Driver};
 use pci_testing::{Function, NOWHERE, PAGE, pattern};
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
     VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
     VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_SECURE_ERASE, VIRTIO_BLK_T_WRITE_ZEROES,
-    VIRTIO_BLK_T_ZONE_APPEND, VIRTIO_BLK_T_ZONE_RESET_ALL,
+    VIRTIO_BLK_T_ZONE_APPEND, VIRTIO_BLK_T_ZONE_RESET_ALL, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP,
 };
 
 /// A block device under test, and the disk it serves.
@@ -34,6 +34,11 @@ const CAPACITY: u64 = 0;
 const SEG_MAX: u64 = 12;
 const UNUSED0: u64 = 33;
 const NUM_QUEUES: u64 = 34;
+const MAX_DISCARD_SECTORS: u64 = 36;
+const MAX_DISCARD_SEG: u64 = 40;
+const DISCARD_SECTOR_ALIGNMENT: u64 = 44;
+const MAX_WRITE_ZEROES_SECTORS: u64 = 48;
+const MAX_WRITE_ZEROES_SEG: u64 = 52;
 const UNUSED1: u64 = 57;
 
 /// A device ID request, the status after the ID in one buffer.
@@ -57,6 +62,7 @@ fn ready<F: Function>(disk: &Disk<F>) -> Driver<F> {
 /// 5.2.4: `capacity` is in sectors,
 /// `seg_max` leaves room for the header and status, and `num_queues`
 /// counts the request queues (5.2.2); 2.5.2: all before `FEATURES_OK`.
+/// 5.2.5: discard and write zeroes requests have limits.
 /// 4.1.3.2: `capacity`'s halves read independently, in either order.
 pub fn device_configuration<F: Function>(disk: &Disk<F>) {
     let mut d = Driver::new((disk.new)());
@@ -79,6 +85,20 @@ pub fn device_configuration<F: Function>(disk: &Disk<F>) {
         assert_eq!(d.device_cfg(NUM_QUEUES, 2), queues, "num_queues");
     } else {
         assert_eq!(queues, 1, "one request queue");
+    }
+    if offered & 1 << VIRTIO_BLK_F_DISCARD != 0 {
+        for at in [
+            MAX_DISCARD_SECTORS,
+            MAX_DISCARD_SEG,
+            DISCARD_SECTOR_ALIGNMENT,
+        ] {
+            assert_ne!(d.device_cfg(at, 4), 0, "discard limit at {at}");
+        }
+    }
+    if offered & 1 << VIRTIO_BLK_F_WRITE_ZEROES != 0 {
+        for at in [MAX_WRITE_ZEROES_SECTORS, MAX_WRITE_ZEROES_SEG] {
+            assert_ne!(d.device_cfg(at, 4), 0, "write zeroes limit at {at}");
+        }
     }
     let len = d.device_len();
     if len > UNUSED0 {
@@ -250,6 +270,127 @@ pub fn unsupported_requests<F: Function>(disk: &Disk<F>) {
     }
 }
 
+/// Each of the discard and write zeroes requests the device offers, with
+/// where its most sectors and most segments are.
+fn ranges<F: Function>(d: &Driver<F>) -> Vec<(u32, u64, u64)> {
+    let discard = (VIRTIO_BLK_T_DISCARD, MAX_DISCARD_SECTORS, MAX_DISCARD_SEG);
+    let zero = (
+        VIRTIO_BLK_T_WRITE_ZEROES,
+        MAX_WRITE_ZEROES_SECTORS,
+        MAX_WRITE_ZEROES_SEG,
+    );
+    let mut all = Vec::new();
+    all.extend(d.has(VIRTIO_BLK_F_DISCARD).then_some(discard));
+    all.extend(d.has(VIRTIO_BLK_F_WRITE_ZEROES).then_some(zero));
+    all
+}
+
+/// 5.2.6.2: sectors zeroed read as zeroes, whether or not they may be
+/// unmapped, and those around them as before; around sectors discarded too.
+pub fn ranges_spare_the_rest<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
+    for (ty, ..) in ranges(&d) {
+        let flags: &[u32] = if ty == VIRTIO_BLK_T_DISCARD {
+            &[0]
+        } else {
+            &[0, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP]
+        };
+        for &flags in flags {
+            for (at, n) in [(0, 64), (1, 1), (3, 30), (8, 8), (63, 1)] {
+                let data = pattern(11, 64 * SECTOR);
+                assert_eq!(d.write(32, &data), VIRTIO_BLK_S_OK);
+                let status = d.range(ty, 32 + at as u64, n as u32, flags);
+                assert_eq!(status, VIRTIO_BLK_S_OK, "type {ty}: {n} at {at}");
+                let (status, back) = d.read(32, data.len());
+                assert_eq!(status, VIRTIO_BLK_S_OK);
+                let (start, end) = (at * SECTOR, (at + n) * SECTOR);
+                assert!(back[..start] == data[..start], "type {ty}: before {at}");
+                assert!(back[end..] == data[end..], "type {ty}: after {at} + {n}");
+                if ty == VIRTIO_BLK_T_WRITE_ZEROES {
+                    let zeroed = back[start..end].iter().all(|&b| b == 0);
+                    assert!(zeroed, "{n} at {at}, flags {flags}");
+                }
+            }
+        }
+        assert_eq!(d.range(ty, disk.sectors, 0, 0), VIRTIO_BLK_S_OK, "nothing");
+    }
+}
+
+/// Discard and write zeroes requests that fail change nothing.
+///
+/// 5.2.6.2: `VIRTIO_BLK_S_UNSUPP` for unknown flags, and for unmap in a
+/// discard. 5.2.6: `VIRTIO_BLK_S_IOERR` for sectors past the disk, and for
+/// what 5.2.6.1 forbids: too many sectors or segments, or part of a segment.
+pub fn bad_ranges_fail_untouched<F: Function>(disk: &Disk<F>) {
+    let mut d = ready(disk);
+    let last = disk.sectors - 8;
+    let data = pattern(12, 8 * SECTOR);
+    assert_eq!(d.write(last, &data), VIRTIO_BLK_S_OK);
+    for (ty, max_sectors, max_seg) in ranges(&d) {
+        let unmap = VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP;
+        let mut unknown = vec![2, 1 << 31, unmap | 2, u32::MAX];
+        unknown.extend((ty == VIRTIO_BLK_T_DISCARD).then_some(unmap));
+        for flags in unknown {
+            let status = d.range(ty, last, 8, flags);
+            assert_eq!(status, VIRTIO_BLK_S_UNSUPP, "type {ty}: flags {flags:#x}");
+        }
+        for (sector, n) in [
+            (last, 9),
+            (disk.sectors, 1),
+            (disk.sectors + 1, 0),
+            (u64::MAX, 1),
+            (u64::MAX, 0),
+            (1 << 55, 1),
+            ((1 << 55) - 1, 1),
+            ((1 << 55) - 1, u32::MAX),
+        ] {
+            let status = d.range(ty, sector, n, 0);
+            assert_eq!(status, VIRTIO_BLK_S_IOERR, "type {ty}: {n} at {sector}");
+        }
+        let max = d.device_cfg(max_sectors, 4) as u32;
+        if let Some(more) = max.checked_add(1) {
+            assert_eq!(d.range(ty, 0, more, 0), VIRTIO_BLK_S_IOERR, "type {ty}");
+        }
+        let segments = d.device_cfg(max_seg, 4) as usize + 1;
+        let one = segment(last, 1, 0);
+        let mut lengths = vec![0, 1, 15, 17];
+        lengths.extend((segments < 256).then_some(segments * one.len()));
+        for len in lengths {
+            let segments: Vec<u8> = one.iter().copied().cycle().take(len).collect();
+            let bufs: Vec<Buf> = if len == 0 {
+                Vec::new()
+            } else {
+                vec![d.data(&segments, 0)]
+            };
+            let got = d.request(ty, 0, &bufs);
+            assert_eq!(got, (VIRTIO_BLK_S_IOERR, 1), "type {ty}: {len} bytes");
+        }
+        let nowhere = Buf {
+            addr: NOWHERE,
+            len: one.len() as u32,
+            write: false,
+        };
+        let got = d.request(ty, 0, &[nowhere]);
+        assert_eq!(got, (VIRTIO_BLK_S_IOERR, 1), "type {ty}: unreadable");
+        assert!(d.read(last, data.len()).1 == data, "type {ty}: untouched");
+    }
+}
+
+/// 5.2.6: a device whose driver has not accepted discard and write zeroes
+/// requests does not support them.
+pub fn ranges_not_negotiated_are_unsupported<F: Function>(disk: &Disk<F>) {
+    let mut d = Driver::new((disk.new)());
+    let offered = d.device_features();
+    let ranges = 1 << VIRTIO_BLK_F_DISCARD | 1 << VIRTIO_BLK_F_WRITE_ZEROES;
+    d.start(offered & !ranges);
+    let (status, before) = d.read(0, SECTOR);
+    assert_eq!(status, VIRTIO_BLK_S_OK);
+    for ty in [VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES] {
+        assert_eq!(d.range(ty, 0, 1, 0), VIRTIO_BLK_S_UNSUPP, "type {ty}");
+    }
+    assert_eq!(d.read(0, SECTOR), (VIRTIO_BLK_S_OK, before));
+}
+
 /// 5.2.6: `VIRTIO_BLK_S_IOERR` is for driver errors: requests past the
 /// disk fail without writing it.
 pub fn requests_past_the_disk_fail_untouched<F: Function>(disk: &Disk<F>) {
@@ -410,6 +551,9 @@ macro_rules! virtio_blk_tests {
                 get_id_returns_the_serial,
                 flush_succeeds,
                 unsupported_requests,
+                ranges_spare_the_rest,
+                bad_ranges_fail_untouched,
+                ranges_not_negotiated_are_unsupported,
                 requests_past_the_disk_fail_untouched,
                 partial_sectors_fail,
                 unreadable_data_fails_the_request,
