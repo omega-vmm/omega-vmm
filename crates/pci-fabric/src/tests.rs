@@ -308,48 +308,6 @@ fn hot_plug_and_attention_button_eject() {
 }
 
 #[test]
-fn replacing_a_device_retrains_its_link() {
-    let (msi_sender, msis) = recording_msi_sender();
-    let rc: RootComplex = RootComplex::new(ECAM);
-    let mut rp = Port::root("rp0", 1, msi_sender, false);
-    rp.insert(Endpoint::boxed().0, ());
-    rc.change().add(0, rp).unwrap();
-    let root = Bdf::new(0, 1, 0);
-    open_bridge(&rc, root, 1, 1, 0xc000_0000);
-    let pcie = read(&rc, root, spec::CAP_PTR) as u16;
-    let msi = (read(&rc, root, pcie) >> 8 & 0xff) as u16;
-    let slot = pcie + pcie::SLOTCTL;
-    write(&rc, root, msi + 4, 0xfee0_0000);
-    write(&rc, root, msi, spec::msi::ENABLE);
-    write(&rc, root, slot, SLOT_EVENTS);
-
-    let (ep, resets) = Endpoint::boxed();
-    rc.change().port_mut("rp0").unwrap().replace(ep, ());
-    assert_eq!(msis.lock().unwrap().len(), 1, "one interrupt");
-    assert_eq!(
-        read(&rc, root, slot) >> 16 & 0x149,
-        0x140,
-        "present, its link changed, no button"
-    );
-    let link_up = |rc: &RootComplex| read(rc, root, pcie + pcie::LINKCTL) & pcie::LINK_ACTIVE != 0;
-    assert!(!link_up(&rc), "down");
-    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), !0, "the old device gone");
-    write(&rc, root, slot, 0x100 << 16 | SLOT_EVENTS);
-    assert!(!link_up(&rc), "down until the slot powers off");
-
-    write(&rc, root, slot, pcie::SLOT_POWER_OFF | SLOT_EVENTS);
-    assert_eq!(*resets.lock().unwrap(), 0);
-    write(&rc, root, slot, SLOT_EVENTS);
-    assert!(link_up(&rc), "up once it powers on");
-    assert_eq!(*resets.lock().unwrap(), 1, "the new device reset");
-    assert_eq!(read(&rc, Bdf::new(1, 0, 0), 0), ids(EP));
-    assert_eq!(
-        rc.change().port_mut("rp0").unwrap().status(None).state,
-        State::On
-    );
-}
-
-#[test]
 fn secondary_bus_reset_resets_the_link() {
     let (msi_sender, _) = recording_msi_sender();
     let rc: RootComplex = RootComplex::new(ECAM);

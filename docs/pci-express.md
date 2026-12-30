@@ -4,9 +4,8 @@
 
 A VM has root ports, and switches below them. Every port is a native hot-plug
 slot. Fill and empty slots while the VM runs with `omega-remote plug` and
-`omega-remote unplug`. Plugging into an occupied slot swaps the device: its
-link goes down, and the new device's comes up once the guest has powered the
-slot off and on.
+`omega-remote unplug`, which waits for the guest to let go of the device. To
+swap a device, unplug it and then plug in the other.
 
 As firmware would, omega-vmm shares the 64-bit memory of the guest's address
 space equally among the root ports before the guest boots, so that a switch

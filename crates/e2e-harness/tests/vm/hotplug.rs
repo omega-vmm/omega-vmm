@@ -11,7 +11,7 @@ use e2e_harness::{Endpoint, TempFile, Vm};
 const LEN: u64 = 1 << 20;
 
 #[test]
-fn a_disk_below_a_switch_works_until_unplugged() -> Result<()> {
+fn a_disk_below_a_switch_works_until_unplugged_for_another() -> Result<()> {
     let image = TempFile::new(b"hello", LEN)?;
     let vm = Vm::boot("--root-port id=rp0 --switch id=sw0,bus=rp0,ports=2")?;
     vm.remote(&format!("plug sw0.1 --disk path={image},serial=hot"))?;
@@ -19,8 +19,17 @@ fn a_disk_below_a_switch_works_until_unplugged() -> Result<()> {
     assert_reads(&vm, &disk, "hello")?;
     assert_below(&vm, &disk, "/0000:02:01.0/")?;
 
+    let other = TempFile::new(b"other", LEN)?;
+    let plug_other = format!("plug sw0.1 --disk path={other},serial=other");
+    let refused = vm.remote(&plug_other).unwrap_err().to_string();
+    assert!(refused.contains("sw0.1 is occupied"), "{refused}");
+    assert_reads(&vm, &disk, "hello")?;
+
     vm.remote("unplug sw0.1")?;
     vm.eventually(|| gone(&vm, "hot"));
+    vm.remote(&plug_other)?;
+    let disk = vm.eventually(|| vm.disk("other"));
+    assert_reads(&vm, &disk, "other")?;
     vm.power_off()
 }
 
@@ -98,25 +107,6 @@ fn a_disk_below_two_switches_works_until_unplugged() -> Result<()> {
 
     vm.remote("unplug sw1.1")?;
     vm.eventually(|| gone(&vm, "deep"));
-    vm.power_off()
-}
-
-/// Out goes a device without a driver: Linux's for virtio waits for ever for
-/// one that is gone to say it has reset.
-#[test]
-fn a_device_swapped_for_a_disk_is_the_disk() -> Result<()> {
-    let endpoint = Endpoint::new()?;
-    let image = TempFile::new(b"new", LEN)?;
-    let vm = Vm::boot(&format!(
-        "--root-port id=rp0 --pcie-link addr={endpoint},bus=rp0"
-    ))?;
-    let slot = "/sys/bus/pci/devices/0000:00:01.0";
-    endpoint_below(&vm, slot)?;
-
-    vm.remote(&format!("plug rp0 --disk path={image},serial=new"))?;
-    let disk = vm.eventually(|| vm.disk("new"));
-    assert_reads(&vm, &disk, "new")?;
-    assert!(endpoint_below(&vm, slot).is_err(), "both are there");
     vm.power_off()
 }
 

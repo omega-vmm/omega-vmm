@@ -22,7 +22,9 @@ pub struct Port<C = ()> {
     msi: u16,
     msi_sender: MsiSender,
     occupant: Option<Occupant<C>>,
-    pending: Pending,
+    /// The attention button was pressed: the device goes once the guest
+    /// powers the slot off.
+    ejecting: bool,
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
     iommu: bool,
@@ -62,16 +64,6 @@ pub enum State {
     Ejecting,
 }
 
-/// What a slot waits for the guest to power it off for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
-    Nothing,
-    /// The attention button was pressed: the device goes.
-    Eject,
-    /// The card was swapped: its link is down until then.
-    Swap,
-}
-
 impl<C: Debug + Send + 'static> Port<C> {
     pub fn new(
         id: &str,
@@ -91,7 +83,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             msi,
             msi_sender,
             occupant: None,
-            pending: Pending::Nothing,
+            ejecting: false,
             asserted: false,
             iommu: false,
             acs: cap,
@@ -169,32 +161,6 @@ impl<C: Debug + Send + 'static> Port<C> {
         Ok(())
     }
 
-    /// Puts `node` in the slot in place of what is there, as if the card
-    /// were swapped: its link goes down, and the guest, hearing of it,
-    /// removes the device it had, which it finds gone, and powers the
-    /// slot off; once it powers it on again, the link comes up to `node`.
-    /// That is at once, where a button press waits 5 s. Into an empty
-    /// slot, plugs `node`.
-    pub fn replace<N: Into<Node<C>>>(&mut self, node: N, config: C) {
-        let node = node.into();
-        if self.occupant.is_none() {
-            // Empty: it cannot fail.
-            drop(self.plug(node, config));
-            return;
-        }
-        info!("{}: device replaced", self.id);
-        self.empty();
-        self.occupant = Some(Occupant { node, config });
-        self.pending = Pending::Nothing;
-        if self.link_up() {
-            info!("{}: link down", self.id);
-            self.pending = Pending::Swap;
-            self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, false);
-            self.slot_event(pcie::SLOT_DLLSC, true);
-        }
-        self.update_irq();
-    }
-
     /// Presses the attention button, after which the guest powers the
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.
@@ -204,10 +170,10 @@ impl<C: Debug + Send + 'static> Port<C> {
         }
         if !self.powered() {
             self.remove();
-        } else if self.pending != Pending::Eject {
+        } else if !self.ejecting {
             // A second press within 5 s would cancel the first.
             info!("{}: attention button pressed", self.id);
-            self.pending = Pending::Eject;
+            self.ejecting = true;
             self.slot_event(pcie::SLOT_ABP, true);
         }
         self.update_irq();
@@ -268,18 +234,12 @@ impl<C: Debug + Send + 'static> Port<C> {
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
         self.empty();
-        self.pending = Pending::Nothing;
+        self.ejecting = false;
         self.slot_event(pcie::SLOT_PDS, false);
         self.slot_event(pcie::SLOT_PDC, true);
     }
 
     fn sync_link(&mut self) {
-        if self.pending == Pending::Swap {
-            if self.powered() {
-                return;
-            }
-            self.pending = Pending::Nothing;
-        }
         let up = self.occupant.is_some() && self.powered();
         if up == self.link_up() {
             return;
@@ -290,7 +250,7 @@ impl<C: Debug + Send + 'static> Port<C> {
         info!("{}: link {}", self.id, if up { "up" } else { "down" });
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
         self.slot_event(pcie::SLOT_DLLSC, true);
-        if self.pending == Pending::Eject && !self.powered() {
+        if self.ejecting && !self.powered() {
             self.remove();
         }
     }
@@ -319,7 +279,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     pub fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.occupant {
             None => State::Empty,
-            Some(_) if self.pending == Pending::Eject => State::Ejecting,
+            Some(_) if self.ejecting => State::Ejecting,
             Some(_) if self.link_up() => State::On,
             Some(_) => State::Off,
         };
@@ -422,7 +382,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     pub(crate) fn reset(&mut self) {
         self.bridge.reset();
         self.asserted = false;
-        self.pending = Pending::Nothing;
+        self.ejecting = false;
         if let Some(o) = &mut self.occupant {
             o.node.reset();
             self.power_on();
