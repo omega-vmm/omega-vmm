@@ -100,7 +100,8 @@ impl Mapper for Client {
         let flags = match m.perm {
             Permissions::Read => DmaMapFlags::READ,
             Permissions::Write => DmaMapFlags::WRITE,
-            Permissions::No | Permissions::ReadWrite => DmaMapFlags::READ_WRITE,
+            Permissions::ReadWrite => DmaMapFlags::READ_WRITE,
+            Permissions::No => return Ok(()),
         };
         let fd = at.file().as_raw_fd();
         self.lock()
