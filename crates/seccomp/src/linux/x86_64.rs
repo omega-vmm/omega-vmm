@@ -40,8 +40,7 @@ pub(super) const VMM: &[Rule] = &[
     ioctl(KVM_SET_FPU),
     ioctl(KVM_SET_CPUID2),
     Any(SYS_lstat),
-    Any(SYS_readlink),
     Any(SYS_stat),
 ];
 
-pub(super) const OPEN: &[Rule] = &[Any(SYS_open)];
+pub(super) const OPEN: &[Rule] = &[Any(SYS_open), Any(SYS_readlink)];

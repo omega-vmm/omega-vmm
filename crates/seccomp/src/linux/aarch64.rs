@@ -39,8 +39,7 @@ pub(super) const VMM: &[Rule] = &[
     ioctl(KVM_SET_DEVICE_ATTR),
     ioctl(KVM_GET_DEVICE_ATTR),
     ioctl(KVM_HAS_DEVICE_ATTR),
-    Any(SYS_readlinkat),
 ];
 
 /// Only `openat` opens files.
-pub(super) const OPEN: &[Rule] = &[];
+pub(super) const OPEN: &[Rule] = &[Any(SYS_readlinkat)];

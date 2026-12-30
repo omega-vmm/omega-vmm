@@ -20,6 +20,7 @@ fn killed(name: &str, as_thread: Thread, call: fn()) -> bool {
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("linux::tests::{name}"), "--nocapture"])
         .env(CASE, "")
+        .env("RUST_BACKTRACE", "1")
         .status()
         .unwrap();
     assert!(status.success() || status.signal() == Some(libc::SIGSYS));
@@ -80,6 +81,19 @@ fn the_vmm_restores_the_terminal() {
     };
     let name = "the_vmm_restores_the_terminal";
     assert!(!killed(name, Thread::Vmm, call));
+}
+
+/// A panic is told in full before it ends the VMM.
+#[test]
+fn a_vcpu_prints_a_backtrace() {
+    let call = || drop(std::panic::catch_unwind(|| panic!("as it should")));
+    assert!(!killed("a_vcpu_prints_a_backtrace", Thread::Vcpu, call));
+}
+
+#[test]
+fn a_worker_prints_a_backtrace() {
+    let call = || drop(std::panic::catch_unwind(|| panic!("as it should")));
+    assert!(!killed("a_worker_prints_a_backtrace", Thread::Rng, call));
 }
 
 #[test]

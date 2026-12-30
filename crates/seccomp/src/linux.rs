@@ -12,12 +12,12 @@ use libc::{
     PR_SET_NO_NEW_PRIVS, SO_ERROR, SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime,
     SYS_clock_nanosleep, SYS_clone, SYS_clone3, SYS_close, SYS_connect, SYS_epoll_create1,
     SYS_epoll_ctl, SYS_epoll_pwait, SYS_eventfd2, SYS_exit, SYS_exit_group, SYS_fcntl, SYS_fstat,
-    SYS_futex, SYS_getdents64, SYS_getpeername, SYS_getpid, SYS_getrandom, SYS_getsockname,
-    SYS_getsockopt, SYS_gettid, SYS_gettimeofday, SYS_io_uring_enter, SYS_io_uring_register,
-    SYS_io_uring_setup, SYS_ioctl, SYS_listen, SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect,
-    SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_openat, SYS_prctl, SYS_pread64, SYS_pwrite64,
-    SYS_read, SYS_readv, SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall, SYS_rseq,
-    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_rt_sigtimedwait,
+    SYS_futex, SYS_getcwd, SYS_getdents64, SYS_getpeername, SYS_getpid, SYS_getrandom,
+    SYS_getsockname, SYS_getsockopt, SYS_gettid, SYS_gettimeofday, SYS_io_uring_enter,
+    SYS_io_uring_register, SYS_io_uring_setup, SYS_ioctl, SYS_listen, SYS_lseek, SYS_madvise,
+    SYS_mmap, SYS_mprotect, SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_openat, SYS_prctl,
+    SYS_pread64, SYS_pwrite64, SYS_read, SYS_readv, SYS_recvfrom, SYS_recvmsg, SYS_restart_syscall,
+    SYS_rseq, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_rt_sigtimedwait,
     SYS_sched_getaffinity, SYS_sched_yield, SYS_seccomp, SYS_sendmmsg, SYS_sendmsg, SYS_sendto,
     SYS_set_robust_list, SYS_setsockopt, SYS_shutdown, SYS_sigaltstack, SYS_socket, SYS_statx,
     SYS_tgkill, SYS_tkill, SYS_uname, SYS_write, SYS_writev, TCGETS, TCSETS, TIOCGWINSZ, c_long,
@@ -237,10 +237,11 @@ const VMM: &[Rule] = &[
     Any(SYS_uname),
 ];
 
-/// The C library's allocator reads the number of CPUs from sysfs, and does
-/// without it if it may not: threads that open no files are refused rather
+/// The C library's allocator reads the number of CPUs from sysfs, and a
+/// panic's backtrace the working directory and the program's symbols. Each
+/// does without if it may not: threads that open no files are refused rather
 /// than killed.
-const OPEN: &[Rule] = &[Any(SYS_openat)];
+const OPEN: &[Rule] = &[Any(SYS_getcwd), Any(SYS_openat)];
 
 const WORKERS: [&[Rule]; 10] = [
     WORKER,
