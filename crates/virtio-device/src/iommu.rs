@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_ids::VIRTIO_ID_IOMMU;
 use virtio_spec::features::bit;
 use virtio_spec::iommu::{
-    ATTACH_F_BYPASS, ATTACH_LEN, DETACH_LEN, F_BYPASS_CONFIG, F_INPUT_RANGE, F_MAP_UNMAP, F_PROBE,
-    MAP_F_READ, MAP_F_WRITE, MAP_LEN, PROBE_LEN, PROBE_T_RESV_MEM, RESV_MEM_LEN, RESV_MEM_T_MSI,
-    S_INVAL, S_NOENT, S_NOMEM, S_OK, S_RANGE, T_ATTACH, T_DETACH, T_MAP, T_PROBE, T_UNMAP,
-    TAIL_LEN, UNMAP_LEN, config,
+    ATTACH_F_BYPASS, ATTACH_LEN, DETACH_LEN, F_BYPASS_CONFIG, F_INPUT_RANGE, F_MAP_UNMAP, F_MMIO,
+    F_PROBE, MAP_F_MMIO, MAP_F_READ, MAP_F_WRITE, MAP_LEN, PROBE_LEN, PROBE_T_RESV_MEM,
+    RESV_MEM_LEN, RESV_MEM_T_MSI, S_INVAL, S_NOENT, S_NOMEM, S_OK, S_RANGE, T_ATTACH, T_DETACH,
+    T_MAP, T_PROBE, T_UNMAP, TAIL_LEN, UNMAP_LEN, config,
 };
 use vm_memory::Permissions;
 
@@ -30,7 +30,7 @@ const PAGE: u64 = 4096;
 const INPUT: RangeInclusive<u64> = 0..=(1 << 48) - 1;
 const PROBE_SIZE: usize = 64;
 pub(super) const FEATURES: u64 =
-    bit(F_INPUT_RANGE) | bit(F_MAP_UNMAP) | bit(F_PROBE) | bit(F_BYPASS_CONFIG);
+    bit(F_INPUT_RANGE) | bit(F_MAP_UNMAP) | bit(F_PROBE) | bit(F_MMIO) | bit(F_BYPASS_CONFIG);
 
 /// A virtio IOMMU.
 pub struct Iommu(Arc<Endpoints>);
@@ -361,7 +361,7 @@ impl State {
             return S_NOENT;
         };
         let (start, end) = (*virt.start(), *virt.end());
-        if flags & !(MAP_F_READ | MAP_F_WRITE) != 0 || d.bypass || end < start {
+        if flags & !(MAP_F_READ | MAP_F_WRITE | MAP_F_MMIO) != 0 || d.bypass || end < start {
             return S_INVAL;
         }
         if end > *INPUT.end() {
@@ -379,7 +379,8 @@ impl State {
         if d.mappings.len() >= self.mappings_max {
             return S_NOMEM;
         }
-        let perm = match flags {
+        // What is at `phys` says whether it is a device's memory.
+        let perm = match flags & !MAP_F_MMIO {
             MAP_F_READ => Permissions::Read,
             MAP_F_WRITE => Permissions::Write,
             0 => Permissions::No,

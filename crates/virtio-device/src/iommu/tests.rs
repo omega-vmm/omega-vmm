@@ -2,7 +2,6 @@ mod model;
 
 use super::*;
 use pci::dma;
-use virtio_spec::iommu::MAP_F_MMIO;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const EP: u32 = 0x0100;
@@ -179,12 +178,13 @@ fn map_checks() {
         "past the input range"
     );
     assert_eq!(s((0x1000, 0xfff), 0, RW), S_INVAL);
-    assert_eq!(s((0, 0xfff), 0, MAP_F_MMIO), S_INVAL, "not offered");
+    assert_eq!(s((0, 0xfff), 0, MAP_F_MMIO << 1), S_INVAL, "no such flag");
     assert_eq!(s((0xfee0_0000, 0xfee0_0fff), 0, RW), S_INVAL, "MSIs");
     assert_eq!(s((0x1000, 0x2fff), 0, RW), S_OK);
     assert_eq!(s((0, 0x1fff), 0, RW), S_INVAL, "overlaps");
     assert_eq!(s((0x2000, 0x2fff), 0, RW), S_INVAL);
     assert_eq!(s((0x3000, 0x3fff), 0, 0), S_OK, "no access");
+    assert_eq!(s((0x4000, 0x4fff), 0xc000_0000, RW | MAP_F_MMIO), S_OK);
 }
 
 /// 5.13.6.6
