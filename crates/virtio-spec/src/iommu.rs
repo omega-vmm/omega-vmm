@@ -27,6 +27,7 @@ pub const T_UNMAP: u8 = 4;
 pub const T_PROBE: u8 = 5;
 
 pub const S_OK: u8 = 0;
+pub const S_DEVERR: u8 = 3;
 pub const S_INVAL: u8 = 4;
 pub const S_RANGE: u8 = 5;
 pub const S_NOENT: u8 = 6;

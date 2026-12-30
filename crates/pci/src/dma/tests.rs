@@ -200,7 +200,7 @@ fn mappings_replace_the_identity() {
     );
     assert_eq!(r.refused(), 3);
 
-    r.unmap(0x4000_0000);
+    r.unmap(0x4000_0000).unwrap();
     assert_eq!(
         rec.take(),
         [Op::Unmap {
@@ -279,10 +279,10 @@ fn every_change_of_the_mappings_ends_a_bypass() {
     assert!(!reaches(0));
     r.bypass();
     assert!(reaches(0));
-    r.unmap(0);
+    r.unmap(0).unwrap();
     assert!(!reaches(0) && reaches(HIGH));
     r.bypass();
-    r.map(page);
+    r.map(page).unwrap();
     assert!(reaches(page.iova));
     r.bypass();
     assert!(reaches(0) && !reaches(page.iova));
@@ -296,10 +296,10 @@ fn taking_a_mapping_away_waits_for_io_in_flight() {
     let (mem, _) = setup();
     let page = |n: u64| map(n * 0x1000, 0x1000, 0, Permissions::ReadWrite);
     mem.iommu().set([page(0), page(1), page(2)]);
-    let changes: [fn(&Requester); 3] = [|r| r.unmap(0), |r| r.set([]), Requester::bypass];
+    let changes: [fn(&Requester); 3] = [|r| r.unmap(0).unwrap(), |r| r.set([]), Requester::bypass];
     for change in changes {
         let before = mem.begin();
-        mem.iommu().map(page(3));
+        mem.iommu().map(page(3)).unwrap();
         let requester = Arc::clone(mem.iommu());
         let change = std::thread::spawn(move || change(&requester));
         let during = loop {
@@ -530,12 +530,13 @@ fn behind_an_iommu_a_function_reaches_what_is_mapped_of_a_bar() {
     assert_eq!(rec.take(), [mapped], "neither past its end nor no access");
     r.reach_bars(Vec::new());
     assert_eq!(rec.take(), [unmapped]);
-    r.unmap(0x1000);
+    r.unmap(0x1000).unwrap();
     assert_eq!(rec.take(), [], "gone already");
     r.reach_bars(vec![b]);
-    r.map(map(0x1000, 0x2000, BAR + 0x3000, Permissions::Write));
+    r.map(map(0x1000, 0x2000, BAR + 0x3000, Permissions::Write))
+        .unwrap();
     assert_eq!(rec.take(), [mapped]);
-    r.unmap(0x1000);
+    r.unmap(0x1000).unwrap();
     assert_eq!(rec.take(), [unmapped]);
 }
 
@@ -670,7 +671,7 @@ fn an_iommus_mapping_is_of_what_is_plugged_in() {
     assert_eq!(rec.take(), [second]);
     assert_eq!(parts.map(|at| reaches(&mem, at)), [true, true, false, true]);
 
-    r.unmap(0x1000);
+    r.unmap(0x1000).unwrap();
     assert_eq!(rec.take().len(), 2);
     assert_eq!(
         parts.map(|at| reaches(&mem, at)),
@@ -678,7 +679,7 @@ fn an_iommus_mapping_is_of_what_is_plugged_in() {
     );
     ram.unplug(&blocks(0..2)).unwrap();
     assert_eq!(rec.take(), [], "nowhere mapped");
-    r.map(map(0x1000, 0x1000, HIGH, Permissions::Read));
+    r.map(map(0x1000, 0x1000, HIGH, Permissions::Read)).unwrap();
     assert_eq!(rec.take(), [], "nothing there");
 }
 
@@ -775,4 +776,43 @@ fn unplugging_waits_for_io_in_flight() {
 /// By one access.
 fn reaches_now(mem: &Memory, at: u64) -> bool {
     mem.read_obj::<u8>(GuestAddress(at)).is_ok()
+}
+
+#[test]
+fn a_mapping_the_mapper_fails_to_add_is_not_there() {
+    let (ram, mem, rec) = setup_blocks();
+    ram.plug(&blocks(0..2)).unwrap();
+    let r = mem.iommu();
+    r.set([]);
+    rec.take();
+    // In parts, of which the second fails.
+    let m = map(0x1000, 2 * BLOCK, HIGH, Permissions::ReadWrite);
+    rec.fail(|op| matches!(op, Op::Map { iova, .. } if *iova == 0x1000 + BLOCK));
+    assert_eq!(r.map(m).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+    let first = Op::Unmap {
+        iova: 0x1000,
+        len: BLOCK,
+    };
+    assert_eq!(rec.take()[1..], [first]);
+    assert!(!reaches(&mem, 0x1000));
+    rec.fail(|_| false);
+    r.map(m).unwrap();
+    assert!(reaches(&mem, 0x1000));
+}
+
+/// The guest would else give its pages to something else.
+#[test]
+fn a_mapping_the_mapper_fails_to_remove_stays() {
+    let (mem, rec) = setup();
+    let r = mem.iommu();
+    r.set([map(0x1000, 0x1000, 0, Permissions::ReadWrite)]);
+    rec.fail(|op| matches!(op, Op::Unmap { .. }));
+    r.unmap(0x1000).unwrap_err();
+    assert!(reaches(&mem, 0x1000));
+    rec.fail(|_| false);
+    rec.take();
+    r.unmap(0x1000).unwrap();
+    assert_eq!(rec.take().len(), 1);
+    assert!(!reaches(&mem, 0x1000));
+    r.unmap(0x1000).unwrap();
 }

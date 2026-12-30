@@ -547,25 +547,41 @@ impl Requester {
         !stale.is_empty()
     }
 
-    /// Adds a mapping, which overlaps no other.
-    pub fn map(&self, m: Mapping) {
+    /// Adds a mapping, which overlaps no other; or none of it, if the mapper
+    /// fails to.
+    pub fn map(&self, m: Mapping) -> io::Result<()> {
+        let mut result = Ok(());
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
-            warn_of(self.add(s, m));
-            false
+            result = self.add(s, m);
+            if result.is_err() {
+                s.mappings.remove(&m.iova);
+                self.remove(s, &m);
+            }
+            result.is_err()
         });
+        result
     }
 
-    /// Removes the mapping that starts at `iova`.
-    pub fn unmap(&self, iova: u64) {
+    /// Removes the mapping that starts at `iova`, if there is one. If the
+    /// mapper fails to, the mapping stays, as the device may still reach
+    /// what it maps.
+    pub fn unmap(&self, iova: u64) -> io::Result<()> {
+        let mut result = Ok(());
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
-            let m = s.mappings.remove(&iova);
-            if let Some(m) = &m {
-                self.remove(s, m);
+            let Some(m) = s.mappings.get(&iova).copied() else {
+                return false;
+            };
+            result = parts(s, &m).iter().try_for_each(|m| unmap(s, m));
+            if result.is_err() {
+                return false;
             }
-            m.is_some()
+            s.mappings.remove(&iova);
+            self.remove(s, &m);
+            true
         });
+        result
     }
 
     /// Has the function reach `blocks`, where it does not yet, or if the
@@ -660,7 +676,9 @@ impl Requester {
         } else if let Some(b) = bar(&s.bars, m) {
             mapper.map_bar(m, &b.dma_buf, m.gpa - b.gpa)
         } else {
-            Err(io::Error::other("neither guest RAM nor a BAR it reaches"))
+            // It reaches nothing there, unless a BAR comes to be.
+            warn!("DMA map {m:x?}: neither guest RAM nor a BAR it reaches");
+            return Ok(());
         };
         told.map_err(|e| io::Error::new(e.kind(), format!("DMA map {m:x?}: {e}")))?;
         s.mapped.insert(m.iova, *m);
@@ -673,10 +691,7 @@ impl Requester {
             .write()
             .unwrap()
             .invalidate_mapping(range, m.len as usize);
-        // Which may be in parts.
-        let parts = s.mapped.range(m.iova..=m.iova + (m.len - 1));
-        let parts: Vec<_> = parts.map(|(_, m)| *m).collect();
-        for m in &parts {
+        for m in &parts(s, m) {
             warn_of(unmap(s, m));
         }
     }
@@ -696,6 +711,12 @@ fn bar<'a>(bars: &'a [BarMemory], m: &Mapping) -> Option<&'a BarMemory> {
         let at = m.gpa.checked_sub(b.gpa);
         at.is_some_and(|at| at < b.len && m.len <= b.len - at)
     })
+}
+
+/// What the mapper has mapped of `m`, which may be in parts.
+fn parts(s: &State, m: &Mapping) -> Vec<Mapping> {
+    let parts = s.mapped.range(m.iova..=m.iova + (m.len - 1));
+    parts.map(|(_, m)| *m).collect()
 }
 
 /// Has the mapper, if it mapped `m`, take it away.
