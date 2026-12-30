@@ -17,7 +17,8 @@ mod vm;
 pub use console::ConsoleOutput;
 pub use cpus::Cpus;
 pub use device::{
-    Device, Disk, Net, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock, Wire, port_id,
+    Device, Disk, Fs, FsTag, Net, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock, Wire,
+    port_id,
 };
 pub use mac::Mac;
 pub use numa::{CpuList, Node};

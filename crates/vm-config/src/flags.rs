@@ -1,7 +1,7 @@
 //! The flags of `omega-vmm` and `omega-remote` that describe devices and NUMA
 //! nodes.
 
-use crate::{Device, Disk, Net, Node, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock};
+use crate::{Device, Disk, Fs, Net, Node, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU8, ParseIntError};
@@ -90,6 +90,16 @@ pub struct Devices {
         value_parser = disk
     )]
     disk: Vec<Placed>,
+    /// virtio-fs: a directory of the host's, which the guest mounts as TAG,
+    /// served over vhost-user, as by virtiofsd, on the socket at PATH. Linux
+    /// only. The server can reach all of the guest's memory, so its port
+    /// cannot be behind the IOMMU.
+    #[arg(
+        long = "fs",
+        value_name = "socket=PATH,tag=TAG[,queues=N][,bus=PORT]",
+        value_parser = fs
+    )]
+    fs: Vec<Placed>,
     /// virtio-rng: random bytes from the host.
     #[arg(
         long = "rng",
@@ -118,6 +128,7 @@ impl Devices {
             .chain(self.vfio))
         .chain(self.net)
         .chain(self.disk)
+        .chain(self.fs)
         .chain(self.rng)
         .chain(self.vsock);
         for Placed { bus, device } in all.chain(endpoints) {
@@ -269,6 +280,16 @@ fn disk(s: &str) -> Result<Placed> {
         direct: on_off(&mut o, "direct")?,
         queues: number(&mut o, "queues")?,
         serial: o.remove("serial").map(String::from),
+    });
+    Ok(Placed::new(device, &mut o))
+}
+
+fn fs(s: &str) -> Result<Placed> {
+    let mut o = options(s, &["socket", "tag", "queues", "bus"])?;
+    let device = Device::Fs(Fs {
+        socket: required(&mut o, "socket")?.into(),
+        tag: required(&mut o, "tag")?.parse()?,
+        queues: number(&mut o, "queues")?.unwrap_or(NonZeroU8::MIN),
     });
     Ok(Placed::new(device, &mut o))
 }
@@ -495,6 +516,46 @@ mod tests {
             "socket=s,queues=2",
         ] {
             assert!(assemble(&format!("--net {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_fs_has_a_socket_and_a_tag() {
+        let pci = assemble(
+            "--root-port id=rp0 --fs socket=/run/a.sock,tag=share,queues=4,bus=rp0 \
+             --fs socket=b.sock,tag=b",
+        )
+        .unwrap();
+        let fs = |socket: &str, tag: &str, queues| {
+            Device::Fs(Fs {
+                socket: socket.into(),
+                tag: tag.parse().unwrap(),
+                queues: NonZeroU8::new(queues).unwrap(),
+            })
+        };
+        assert_eq!(pci[1], fs("b.sock", "b", 1));
+        assert_eq!(pci[0].ports()[0].1, Some(&fs("/run/a.sock", "share", 4)));
+        assert!(pci.iter().all(|d| d.maps_memory() && d.bypasses_iommu()));
+        let json = serde_json::to_string(&pci).unwrap();
+        let share = r#"{"type":"fs","socket":"/run/a.sock","tag":"share","queues":4}"#;
+        assert!(json.contains(share), "{json}");
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+
+        let longest = "t".repeat(36);
+        assert!(assemble(&format!("--fs socket=s,tag={longest}")).is_ok());
+        for bad in [
+            &format!("socket=s,tag={longest}t"),
+            "socket=s,tag=",
+            "socket=s",
+            "tag=t",
+            "socket=s,tag=t,queues=0",
+        ] {
+            assert!(assemble(&format!("--fs {bad}")).is_err(), "{bad}");
+        }
+        for bad in ["", "a\\u0000b"] {
+            let json = format!(r#"{{"type":"fs","socket":"s","tag":"{bad}"}}"#);
+            let e = serde_json::from_str::<Device>(&json).unwrap_err();
+            assert!(e.to_string().contains("1 to 36 bytes"), "{e}");
         }
     }
 

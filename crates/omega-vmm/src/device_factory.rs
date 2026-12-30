@@ -20,10 +20,16 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(target_os = "linux")]
+use virtio_device::VhostUser;
 use virtio_device::{Blk, BlkConfig, Endpoints, Net, Rng, VirtioDevice, VirtioPci, Vsock};
 use vm_config::{Mac, Wire};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vtd::RemappingUnit;
+
+/// Why a vhost-user device cannot be below a root port with `iommu=on`.
+pub(crate) const NO_IOMMU: &str = "a virtio-fs device below it would bypass the IOMMU: \
+                                   put that below a root port without iommu=on";
 
 /// Makes the devices of a VM, for its fabric.
 #[derive(Debug)]
@@ -85,6 +91,7 @@ impl DeviceFactory {
                     "root port {}: a root port cannot go in a port",
                     rp.id
                 );
+                ensure!(!(rp.iommu && dev.bypasses_iommu()), "{dev}: {NO_IOMMU}");
                 let mut port = Port::root(&rp.id, self.slots(1), self.msi_sender.clone(), rp.iommu);
                 if let Some(dev) = &rp.device {
                     self.fill(&mut port, dev)?;
@@ -136,8 +143,15 @@ impl DeviceFactory {
             vm_config::Device::Vfio(v) => {
                 Box::new(vfio::on_host(dev, v, &self.msi_sender, &self.mem)?).into()
             }
+            #[cfg(target_os = "linux")]
+            vm_config::Device::Fs(f) => {
+                let fs = VhostUser::fs(&f.socket, f.tag.as_str(), f.queues, &self.mem)?;
+                self.virtio(Box::new(fs), kind)?
+            }
             #[cfg(not(target_os = "linux"))]
-            vm_config::Device::VfioUser(_) | vm_config::Device::Vfio(_) => {
+            vm_config::Device::VfioUser(_)
+            | vm_config::Device::Vfio(_)
+            | vm_config::Device::Fs(_) => {
                 return Err(anyhow!("{dev}: {}", crate::host::NO_VFIO));
             }
             vm_config::Device::Net(n) => {

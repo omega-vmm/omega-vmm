@@ -8,5 +8,6 @@ for t in /nested/tests/*; do
     echo "e2e: ok   unit tests of ${t##*/}"
 done
 e2e-guest tap omega-mq0
-E2E_BUILD=/nested E2E_BIN=/bin /nested/e2e/e2e-bin --test-threads=2 2>&1 | sed 's/^/nested: /'
+# The guest image has no virtiofsd.
+E2E_BUILD=/nested E2E_BIN=/bin /nested/e2e/e2e-bin --test-threads=2 --skip virtio_fs 2>&1 | sed 's/^/nested: /'
 echo "e2e: ok   cargo xtask e2e, in a nested guest"

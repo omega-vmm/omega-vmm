@@ -161,11 +161,7 @@ impl Vm {
     /// 0.
     #[track_caller]
     pub(crate) fn assert_counted(&self, samples: &[&str]) {
-        let mut api = UnixStream::connect(self.path("api")).unwrap();
-        api.write_all(b"GET /v1/metrics HTTP/1.1\r\nHost: vmm\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut metrics = String::new();
-        api.read_to_string(&mut metrics).unwrap();
+        let metrics = self.metrics();
         for sample in samples {
             let mut lines = metrics.lines().filter(|line| line.contains(sample));
             assert!(
@@ -173,6 +169,17 @@ impl Vm {
                 "no {sample} in {metrics}"
             );
         }
+    }
+
+    /// What omega-vmm counts, in Prometheus's format.
+    #[track_caller]
+    pub(crate) fn metrics(&self) -> String {
+        let mut api = UnixStream::connect(self.path("api")).unwrap();
+        api.write_all(b"GET /v1/metrics HTTP/1.1\r\nHost: vmm\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut metrics = String::new();
+        api.read_to_string(&mut metrics).unwrap();
+        metrics
     }
 
     /// omega-vmm's `api` or `vsock` socket.

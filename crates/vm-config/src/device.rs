@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 /// A device, or a port or switch that devices go in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,7 @@ pub enum Device {
     Vfio(Vfio),
     Net(Net),
     Disk(Disk),
+    Fs(Fs),
     Rng(Rng),
     Vsock(Vsock),
 }
@@ -34,6 +36,7 @@ impl Device {
             | Self::Vfio(_)
             | Self::Net(_)
             | Self::Disk(_)
+            | Self::Fs(_)
             | Self::Rng(_)
             | Self::Vsock(_) => Vec::new(),
         }
@@ -51,6 +54,7 @@ impl Device {
             | Self::Vfio(_)
             | Self::Net(_)
             | Self::Disk(_)
+            | Self::Fs(_)
             | Self::Rng(_)
             | Self::Vsock(_) => Vec::new(),
         }
@@ -59,8 +63,15 @@ impl Device {
     /// Whether this or a device below it does its own DMA, for which it
     /// maps the guest's memory.
     pub fn maps_memory(&self) -> bool {
-        matches!(self, Self::VfioUser(_) | Self::Vfio(_))
+        matches!(self, Self::VfioUser(_) | Self::Vfio(_) | Self::Fs(_))
             || (self.ports().iter()).any(|(_, d)| d.is_some_and(Self::maps_memory))
+    }
+
+    /// Whether this or a device below it reaches the guest's memory with no
+    /// IOMMU between, so may not be behind one.
+    pub fn bypasses_iommu(&self) -> bool {
+        matches!(self, Self::Fs(_))
+            || (self.ports().iter()).any(|(_, d)| d.is_some_and(Self::bypasses_iommu))
     }
 
     /// The IDs of the ports at or below this.
@@ -247,6 +258,46 @@ pub struct Disk {
     pub serial: Option<String>,
 }
 
+/// virtio-fs, served over vhost-user, as by virtiofsd.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fs {
+    pub socket: PathBuf,
+    /// What the guest mounts it as.
+    pub tag: FsTag,
+    /// Request queues, which the server must have.
+    #[serde(default = "one")]
+    pub queues: NonZeroU8,
+}
+
+/// The name of a virtio-fs file system: 1 to 36 bytes, none of them 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsTag(String);
+
+impl FsTag {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for FsTag {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            (1..=36).contains(&s.len()) && !s.contains('\0'),
+            "tag {s:?} is not of 1 to 36 bytes, without a 0"
+        );
+        Ok(Self(s.into()))
+    }
+}
+
+impl fmt::Display for FsTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// virtio-rng, on the host's `/dev/urandom`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rng;
@@ -296,6 +347,7 @@ impl fmt::Display for Device {
                 Wire::Socket(socket) => write!(f, "net on socket {}", socket.display()),
             },
             Self::Disk(d) => write!(f, "disk {}", d.path.display()),
+            Self::Fs(d) => write!(f, "fs {} on {}", d.tag, d.socket.display()),
             Self::Rng(_) => write!(f, "rng"),
             Self::Vsock(v) => write!(f, "vsock {}", v.socket.display()),
         }
