@@ -50,12 +50,12 @@ impl Stream {
         F: FnMut(&UnixStream) -> io::Result<usize>,
     {
         loop {
+            // Each time, for a guest may send a little at a time for ever.
+            if self.deadline.is_some_and(|d| Instant::now() > d) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "no answer in time"));
+            }
             match io(&self.socket) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if self.deadline.is_some_and(|d| Instant::now() > d) {
-                        return Err(io::Error::new(ErrorKind::TimedOut, "no answer in time"));
-                    }
-                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 done => return done,
             }
         }

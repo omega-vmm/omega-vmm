@@ -341,6 +341,19 @@ fn a_guest_is_not_trusted() {
     assert!(of(b"\0\0\0\0\x02{}").contains("expected"));
     assert!(of(b"\0\0\0\0\x13{\"Ok\":{\"Names\":[]}}").contains("another request"));
 
+    // An answer that comes, but never all of it.
+    let slow = Guest::new(|mut stream| {
+        drop(Frame::read(&mut stream));
+        while frame::write_data(&mut stream, b"x").is_ok() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let mut client = slow.client();
+    client.set_timeout(Some(Duration::from_millis(300)));
+    let began = Instant::now();
+    assert_eq!(lost(client.read("/file".as_ref())), "no answer in time");
+    assert!(began.elapsed() < Duration::from_secs(2));
+
     // It does not end a file, or what a process wrote.
     let endless = Guest::new(|mut stream| {
         drop(Frame::read(&mut stream));
