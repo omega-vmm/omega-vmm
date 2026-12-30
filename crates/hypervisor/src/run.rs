@@ -103,14 +103,23 @@ impl<C: Vcpu> Drop for Vcpus<C> {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Relaxed);
         self.control.go();
-        for (thread, kicker) in &self.threads {
-            // A kick may be lost on a vCPU that is about to enter the guest.
-            while !thread.is_finished() {
-                if let Some(kicker) = kicker {
-                    C::kick(kicker, thread);
+        // All at once: one that waits for a device would keep the rest running.
+        // Again and again, as a kick may be lost on a vCPU that is about to
+        // enter the guest.
+        loop {
+            let mut running = false;
+            for (thread, kicker) in &self.threads {
+                if !thread.is_finished() {
+                    running = true;
+                    if let Some(kicker) = kicker {
+                        C::kick(kicker, thread);
+                    }
                 }
-                thread::sleep(Duration::from_millis(1));
             }
+            if !running {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
         for (thread, _) in self.threads.drain(..) {
             // A thread that panics aborts the VMM.
@@ -175,6 +184,8 @@ mod tests {
         Stop(StopReason),
         /// Is in the guest until kicked, the first few of which are lost.
         Guest,
+        /// Is in the guest until this other is kicked, or for `TOO_LONG`.
+        Outlast(usize),
         /// Is in the guest for a while, and then reads where no device is.
         Read,
         /// Keeps the text of the metrics.
@@ -204,6 +215,7 @@ mod tests {
     struct Fake(Seed);
 
     const LOST: usize = 3;
+    const TOO_LONG: Duration = Duration::from_secs(10);
     const IN_GUEST: Duration = Duration::from_millis(500);
 
     impl Vcpu for Fake {
@@ -237,6 +249,12 @@ mod tests {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
+                Does::Outlast(other) => {
+                    let began = Instant::now();
+                    while log.kicks(other) == 0 && began.elapsed() < TOO_LONG {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 Does::Read => thread::sleep(IN_GUEST),
                 Does::FailToBeMade | Does::Fail | Does::Stop(_) | Does::Metrics => {}
             }
@@ -248,7 +266,7 @@ mod tests {
                     *log.text.lock().unwrap() = text_of(&log.metrics);
                     Exit::Nothing
                 }
-                Does::Guest => Exit::Nothing,
+                Does::Guest | Does::Outlast(_) => Exit::Nothing,
                 Does::FailToBeMade | Does::Fail => return Err(anyhow!("vCPU {n} failed")),
             })
         }
@@ -320,6 +338,19 @@ mod tests {
         assert!(log.kicks(1) > LOST);
         let did = log.did.lock().unwrap();
         assert!(did.contains(&Did::Drop(1)), "{did:?}");
+    }
+
+    #[test]
+    fn one_that_is_slow_to_stop_holds_up_no_other() {
+        let began = Instant::now();
+        // By when the last stops, the others are in the guest.
+        let (exit, _) = run_all(&[
+            &[Does::Outlast(1)],
+            &[Does::Guest],
+            &[Does::Read, Does::Stop(StopReason::Shutdown)],
+        ]);
+        assert_eq!(exit.unwrap(), StopReason::Shutdown);
+        assert!(began.elapsed() < TOO_LONG);
     }
 
     #[test]
