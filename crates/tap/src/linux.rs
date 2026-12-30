@@ -82,16 +82,23 @@ fn attach(name: &str, flags: i16, open_flags: libc::c_int) -> io::Result<File> {
         .write(true)
         .custom_flags(open_flags)
         .open("/dev/net/tun")?;
-    let mut req = IfReq::new(IFF_TAP | IFF_NO_PI | flags);
-    if name.len() >= req.name.len() {
+    if name.len() >= libc::IFNAMSIZ {
         return Err(io::Error::other(format!("{name}: interface name too long")));
     }
-    req.name[..name.len()].copy_from_slice(name.as_bytes());
-    // SAFETY: TUNSETIFF reads and writes a struct ifreq, which IfReq lays out.
-    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) } < 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("tap {name}: {e}")));
+    let set_iff = |flags| {
+        let mut req = IfReq::new(IFF_TAP | IFF_NO_PI | flags);
+        req.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: TUNSETIFF reads and writes a struct ifreq, which IfReq lays out.
+        check(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) })
+    };
+    match set_iff(flags) {
+        // One queue of a multi-queue tap has to say that it is.
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) && flags & IFF_MULTI_QUEUE == 0 => {
+            set_iff(flags | IFF_MULTI_QUEUE).map_err(|_| e)
+        }
+        result => result,
     }
+    .map_err(|e| io::Error::new(e.kind(), format!("tap {name}: {e}")))?;
     Ok(file)
 }
 
