@@ -20,6 +20,7 @@ fn numa([a, b, c, d]: [Range<u64>; 4]) -> [Node; 3] {
     let node = |cpus: &[u8], memory, distances: [u8; 3]| Node {
         cpus: cpus.to_vec(),
         memory,
+        hotplug: None,
         distances: distances.to_vec(),
     };
     [
@@ -54,6 +55,17 @@ fn plain<A: Arch>(name: &'static str, cpus: &str, firmware: A::Firmware) -> Case
 fn with_numa<A: Arch>((name, mut machine, mut boot): Case<A>, numa: [Node; 3]) -> Case<A> {
     machine.numa = numa.into();
     boot.host_bridges = vec![(0, 0..=63), (1, 64..=255)];
+    (name, machine, boot)
+}
+
+/// `case`, of one CPU, with memory at `ram` and more that may be plugged in.
+fn with_hotplug<A: Arch>((name, mut machine, boot): Case<A>, ram: Range<u64>) -> Case<A> {
+    machine.numa = vec![Node {
+        cpus: vec![0],
+        memory: vec![ram],
+        hotplug: Some(4 * GIB..12 * GIB),
+        distances: vec![10],
+    }];
     (name, machine, boot)
 }
 
@@ -94,6 +106,7 @@ fn x86_64() {
         with_numa(plain("NUMA", "sockets=2,cores=2"), numa),
         with_iommu(plain("virtio-iommu", "1"), virtio_iommu()),
         with_iommu(plain("VT-d", "1"), vtd),
+        with_hotplug(plain("memory hot-plug", "1"), 0..GIB),
     ];
     check(include_str!("../golden/acpi-x86_64.txt"), &tables(vms));
 }
@@ -119,6 +132,7 @@ fn aarch64() {
         with("one L1", "1", Conduit::Hvc, true),
         with_numa(plain("NUMA", "sockets=2,cores=2"), numa),
         with_iommu(plain("virtio-iommu", "1"), virtio_iommu()),
+        with_hotplug(plain("memory hot-plug", "1"), at(2, 3)),
     ];
     check(include_str!("../golden/acpi-aarch64.txt"), &tables(vms));
 }

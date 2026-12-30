@@ -177,7 +177,10 @@ fn dmar(registers: u64, ports: &[Bdf]) -> Sdt {
     dmar
 }
 
-/// Each vCPU's and each piece of RAM's node.
+/// Each vCPU's and each piece of RAM's node. Where memory may be plugged in,
+/// there is none yet, but Linux on x86-64 is to know as it boots how high it
+/// may go: so far its direct map reaches, and only if some is past what
+/// 32-bit devices address does it set memory aside to copy theirs through.
 fn srat<A: Arch>(topology: A::Topology, nodes: &[Node]) -> Sdt {
     let mut srat = Sdt::new(*b"SRAT", 48, 3, OEM, TABLE, 1);
     srat.write_u32(36, 1);
@@ -188,6 +191,10 @@ fn srat<A: Arch>(topology: A::Topology, nodes: &[Node]) -> Sdt {
         for r in &node.memory {
             let memory = MemoryAffinity::new(domain, r.start, r.end - r.start).enabled();
             srat.append_slice(&bytes(&memory));
+        }
+        if let Some(r) = &node.hotplug {
+            let memory = MemoryAffinity::new(domain, r.start, r.end - r.start);
+            srat.append_slice(&bytes(&memory.enabled().hotpluggable()));
         }
     }
     srat
