@@ -102,7 +102,7 @@ impl Vm {
             &fabric,
             &Arch::MAP,
             hypervisor.msi_sender(),
-            ram.clone(),
+            ram,
             seccomp,
             topology.count().min(host::HERE.disk_queues),
         );

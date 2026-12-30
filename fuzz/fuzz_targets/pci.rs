@@ -70,7 +70,7 @@ impl Bytes {
 fn console(ram: &GuestMemoryMmap, msi_sender: &MsiSender) -> Box<dyn PciDevice> {
     let console = Box::new(Console::new(Box::new(io::sink()), false).unwrap().0);
     let kind = PortType::Endpoint;
-    Box::new(VirtioPci::new(console, kind, ram, msi_sender.clone(), Seccomp::Off).unwrap())
+    Box::new(VirtioPci::new(console, kind, &ram.into(), msi_sender.clone(), Seccomp::Off).unwrap())
 }
 
 fuzz_target!(|ops: Vec<Op>| {

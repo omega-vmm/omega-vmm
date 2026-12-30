@@ -25,6 +25,8 @@ pub(crate) struct Router {
     pub(crate) routing: Arc<Current>,
     pub(crate) functions: Arc<Functions>,
     pub(crate) ram: GuestMemoryMmap,
+    /// For requests with addresses the IOMMU has translated.
+    pub(crate) translated: dma::Memory,
     pub(crate) msi_sender: MsiSender,
     pub(crate) msi: RangeInclusive<u64>,
     pub(crate) errors: Arc<Mutex<Vec<ErrorMessage>>>,
@@ -214,12 +216,13 @@ impl Upstream for Router {
     }
 
     fn read_translated(&mut self, requester: Bdf, addr: u64, data: &mut [u8]) -> bool {
-        self.ats(requester).is_some() && self.ram.read_slice(data, GuestAddress(addr)).is_ok()
+        self.ats(requester).is_some()
+            && self.translated.read_slice(data, GuestAddress(addr)).is_ok()
     }
 
     fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
         if self.ats(requester).is_some()
-            && let Err(e) = self.ram.write_slice(data, GuestAddress(addr))
+            && let Err(e) = self.translated.write_slice(data, GuestAddress(addr))
         {
             warn!(
                 "translated DMA write of {} bytes at {addr:#x}: {e}",

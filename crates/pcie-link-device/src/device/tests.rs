@@ -14,7 +14,7 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
-use vm_memory::{Bytes, GuestAddress, Permissions};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
 
 const DATA: u32 = 0x4433_2211;
 /// A write here has the device write `DATA` to `DMA` and send an MSI.
@@ -150,7 +150,7 @@ fn link_device(addr: Addr, ram: &GuestMemoryMmap, msi_sender: MsiSender) -> Arc<
     let d = LinkDevice::connect(
         addr,
         msi_sender,
-        ram,
+        &ram.into(),
         MSI,
         Arc::clone(&routing),
         Box::new(|_| ()),
@@ -308,7 +308,7 @@ fn watched(addr: Addr) -> (Arc<LinkDevice>, Receiver<Event>) {
     let (msi_sender, _) = recording_msi_sender();
     let send = Box::new(move |e| tx.send(e).unwrap());
     let routing = Arc::default();
-    let d = LinkDevice::connect(addr, msi_sender, &ram(), MSI, routing, send).unwrap();
+    let d = LinkDevice::connect(addr, msi_sender, &ram().into(), MSI, routing, send).unwrap();
     (d, events)
 }
 
@@ -388,6 +388,7 @@ fn translations_come_from_the_functions_mappings() {
         device: Arc::default(),
         routing: Arc::default(),
         functions: Arc::new(RwLock::new(BTreeMap::from([(0, mem)]))),
+        translated: dma::memory(&ram),
         ram: ram.clone(),
         msi_sender,
         msi: MSI,
@@ -482,7 +483,7 @@ impl Peers {
             let routing = Arc::clone(&routing);
             let tx = tx.clone();
             let send = Box::new(move |e| tx.send(e).unwrap());
-            LinkDevice::connect(addr, msi_sender, ram, MSI, routing, send).unwrap()
+            LinkDevice::connect(addr, msi_sender, &ram.into(), MSI, routing, send).unwrap()
         };
         let (a, b) = (connect(a_addr), connect(b_addr));
         Self {

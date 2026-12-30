@@ -1,14 +1,13 @@
 use crate::Vfio;
 use crate::function::Function;
 use log::debug;
-use pci::dma::{BarMemory, Requester};
+use pci::dma::{BarMemory, Ram, Requester};
 use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::PciDevice;
 use pci_spec as spec;
 use pci_spec::sriov;
 use std::io;
 use std::sync::Arc;
-use vm_memory::GuestMemoryMmap;
 
 /// VF BARs are at least a page apart.
 const VF_STRIDE: u64 = 4096;
@@ -30,7 +29,7 @@ impl VfioDevice {
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
         msi_sender: &MsiSender,
-        ram: &GuestMemoryMmap,
+        ram: &Ram,
     ) -> io::Result<Self> {
         let mut pf = Function::new(pf, false, msi_sender, ram)?;
         let vfs: Vec<_> = vfs

@@ -92,7 +92,7 @@ impl Bench {
         let dev = VirtioPci::new(
             dev,
             PortType::Integrated,
-            ram,
+            &ram.into(),
             msi_sender,
             Seccomp::default(),
         )

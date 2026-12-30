@@ -384,7 +384,7 @@ impl Walker for Pages {
 /// I/O that a change of the tables waits for can still look up more.
 #[test]
 fn io_in_flight_may_walk_while_a_change_waits() {
-    let mem = memory(&guest_ram::shared(std::slice::from_ref(&(0..0x10000))).unwrap());
+    let mem = memory(guest_ram::shared(std::slice::from_ref(&(0..0x10000))).unwrap());
     let tables = Pages(Arc::new(Mutex::new(vec![1, 2])));
     mem.iommu().follow(Box::new(tables.clone()));
     let reads = |n: u64| mem.read_obj::<u8>(GuestAddress(n * 0x1000)).is_ok();
@@ -552,4 +552,227 @@ fn a_bar_over_ram_or_another_is_not_reached() {
         bar_at(BAR - 0x1000),
     ]);
     assert_eq!(rec.take(), [mapped(&first)]);
+}
+
+const BLOCK: u64 = 0x4000;
+/// A hot-plug region of 4 blocks.
+const REGION: Range<u64> = HIGH..HIGH + 4 * BLOCK;
+
+const fn blocks(range: Range<u64>) -> Range<u64> {
+    HIGH + range.start * BLOCK..HIGH + range.end * BLOCK
+}
+
+/// As `setup`, but the RAM at `HIGH` is in blocks.
+fn setup_blocks() -> (Ram, Memory, Recorder) {
+    let all = guest_ram::shared(&[0..LOW, REGION]).unwrap();
+    let ram = Ram::with_hotplug(all, REGION, BLOCK);
+    let rec = Recorder::default();
+    let r = Requester::new(&ram, Some(Box::new(rec.clone()))).unwrap();
+    (ram, Memory::new(r), rec)
+}
+
+/// The mapping of the `len` bytes at `gpa`, in the region, at `iova`.
+fn block_mapped(iova: u64, len: u64, gpa: u64) -> Op {
+    Op::Map {
+        iova,
+        len,
+        offset: gpa - HIGH + LOW,
+        perm: Permissions::ReadWrite,
+    }
+}
+
+fn reaches(mem: &Memory, at: u64) -> bool {
+    let io = mem.begin();
+    let at = GuestAddress(at);
+    let reached = match mem.during(&io) {
+        View::Ram(m) => m.read_obj::<u8>(at).is_ok(),
+        View::Translated(m) => m.read_obj::<u8>(at).is_ok(),
+    };
+    assert_eq!(mem.read_obj::<u8>(at).is_ok(), reached);
+    reached
+}
+
+#[test]
+fn a_function_reaches_only_the_blocks_plugged_in() {
+    let (ram, mem, rec) = setup_blocks();
+    let low = Op::Map {
+        iova: 0,
+        len: LOW,
+        offset: 0,
+        perm: Permissions::ReadWrite,
+    };
+    assert_eq!(rec.take(), [low]);
+    assert!(reaches(&mem, 0) && !reaches(&mem, HIGH));
+
+    ram.plug(&blocks(1..3)).unwrap();
+    let mapped = [1, 2].map(|n| block_mapped(HIGH + n * BLOCK, BLOCK, HIGH + n * BLOCK));
+    assert_eq!(rec.take(), mapped);
+    assert_eq!(
+        (ram.plugged(), ram.plugged_in(&blocks(0..2))),
+        (2 * BLOCK, BLOCK)
+    );
+    let at = |n| HIGH + n * BLOCK;
+    assert_eq!(
+        [0, 1, 2, 3].map(|n| reaches(&mem, at(n))),
+        [false, true, true, false]
+    );
+    mem.write_obj(7_u64, GuestAddress(at(2) - 4)).unwrap();
+    assert!(mem.write_obj(7_u64, GuestAddress(at(3) - 4)).is_err());
+
+    // One that comes later reaches the same.
+    let late = Recorder::default();
+    let r = Requester::new(&ram, Some(Box::new(late.clone()))).unwrap();
+    let late_mem = Memory::new(r);
+    assert_eq!(late.take()[1..], mapped);
+
+    ram.unplug(&blocks(1..2)).unwrap();
+    let unmapped = Op::Unmap {
+        iova: at(1),
+        len: BLOCK,
+    };
+    assert_eq!((rec.take(), late.take()), (vec![unmapped], vec![unmapped]));
+    for mem in [mem, late_mem] {
+        assert_eq!([1, 2].map(|n| reaches(&mem, at(n))), [false, true]);
+    }
+    assert!(ram.plug(&blocks(2..4)).is_err(), "one is");
+    assert!(ram.unplug(&blocks(1..3)).is_err(), "one is not");
+}
+
+/// The mapping stays the IOMMU's to take away, and works again once the
+/// memory is back.
+#[test]
+fn an_iommus_mapping_is_of_what_is_plugged_in() {
+    let (ram, mem, rec) = setup_blocks();
+    ram.plug(&blocks(0..2)).unwrap();
+    let r = mem.iommu();
+    let half = BLOCK / 2;
+    let m = map(0x1000, 2 * BLOCK, HIGH + half, Permissions::ReadWrite);
+    rec.take();
+    r.set([m, map(0x40_0000, 0x1000, 0, Permissions::ReadWrite)]);
+    let second = block_mapped(0x1000 + half, BLOCK, HIGH + BLOCK);
+    assert_eq!(
+        rec.take()[3..5],
+        [block_mapped(0x1000, half, HIGH + half), second]
+    );
+
+    ram.unplug(&blocks(1..2)).unwrap();
+    let unmapped = Op::Unmap {
+        iova: 0x1000 + half,
+        len: BLOCK,
+    };
+    assert_eq!(rec.take(), [unmapped]);
+    let parts = [0x1000, 0x1000 + half, 0x1000 + half + BLOCK, 0x40_0000];
+    assert_eq!(
+        parts.map(|at| reaches(&mem, at)),
+        [true, false, false, true]
+    );
+    ram.plug(&blocks(1..2)).unwrap();
+    assert_eq!(rec.take(), [second]);
+    assert_eq!(parts.map(|at| reaches(&mem, at)), [true, true, false, true]);
+
+    r.unmap(0x1000);
+    assert_eq!(rec.take().len(), 2);
+    assert_eq!(
+        parts.map(|at| reaches(&mem, at)),
+        [false, false, false, true]
+    );
+    ram.unplug(&blocks(0..2)).unwrap();
+    assert_eq!(rec.take(), [], "nowhere mapped");
+    r.map(map(0x1000, 0x1000, HIGH, Permissions::Read));
+    assert_eq!(rec.take(), [], "nothing there");
+}
+
+/// Memory next to the region may be contiguous with it.
+#[test]
+fn a_mapping_may_begin_below_the_blocks() {
+    let all = guest_ram::shared(&[0..LOW, LOW..LOW + BLOCK]).unwrap();
+    let ram = Ram::with_hotplug(all, LOW..LOW + BLOCK, BLOCK);
+    let rec = Recorder::default();
+    let r = Requester::new(&ram, Some(Box::new(rec.clone()))).unwrap();
+    let mem = Memory::new(r);
+    let m = map(0x10_0000, 0x2000, LOW - 0x1000, Permissions::ReadWrite);
+    mem.iommu().set([m]);
+    ram.plug(&(LOW..LOW + BLOCK)).unwrap();
+    let mapped = |iova, offset| Op::Map {
+        iova,
+        len: 0x1000,
+        offset,
+        perm: Permissions::ReadWrite,
+    };
+    assert_eq!(
+        rec.take()[2..],
+        [mapped(0x10_0000, LOW - 0x1000), mapped(0x10_1000, LOW)]
+    );
+    assert!(reaches(&mem, 0x10_0fff) && reaches(&mem, 0x10_1000));
+}
+
+#[test]
+fn a_block_is_plugged_in_for_all_functions_or_none() {
+    let (ram, mem, rec) = setup_blocks();
+    let other = Recorder::default();
+    let r = Requester::new(&ram, Some(Box::new(other.clone()))).unwrap();
+    let other_mem = Memory::new(r);
+    rec.take();
+    other.take();
+    other.fail(|op| matches!(op, Op::Map { iova, .. } if *iova == HIGH + BLOCK));
+    let failed = ram.plug(&blocks(0..3)).unwrap_err();
+    assert_eq!(failed.kind(), io::ErrorKind::OutOfMemory);
+    assert_eq!((rec.take().len(), other.take().len()), (6, 2), "undone");
+    assert!(!reaches(&mem, HIGH) && !reaches(&other_mem, HIGH));
+    assert_eq!(ram.plugged(), 0);
+    other.fail(|_| false);
+    ram.plug(&blocks(0..3)).unwrap();
+}
+
+/// Its pages would no longer be the guest's, were they given back.
+#[test]
+fn a_block_that_a_device_may_still_reach_stays() {
+    let (ram, mem, rec) = setup_blocks();
+    ram.plug(&blocks(0..2)).unwrap();
+    rec.take();
+    let fails: Fails = |op| matches!(op, Op::Unmap { iova, .. } if *iova == HIGH + BLOCK);
+    rec.fail(fails);
+    ram.unplug(&blocks(0..2)).unwrap_err();
+    let first = Op::Unmap {
+        iova: HIGH,
+        len: BLOCK,
+    };
+    assert_eq!(
+        rec.take(),
+        [first, block_mapped(HIGH, BLOCK, HIGH)],
+        "undone"
+    );
+    assert!(reaches(&mem, HIGH) && reaches(&mem, HIGH + BLOCK));
+    assert_eq!(ram.plugged(), 2 * BLOCK);
+
+    // Even when the IOMMU no longer maps it.
+    mem.iommu().set([]);
+    assert!(!reaches(&mem, HIGH + BLOCK));
+    ram.unplug(&blocks(1..2)).unwrap_err();
+    rec.fail(|_| false);
+    ram.unplug(&blocks(0..2)).unwrap();
+}
+
+#[test]
+fn unplugging_waits_for_io_in_flight() {
+    let (ram, mem, _) = setup_blocks();
+    ram.plug(&blocks(0..1)).unwrap();
+    let io = mem.begin();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ram.unplug(&blocks(0..1)).unwrap();
+            done.store(true, Ordering::Release);
+        });
+        while reaches_now(&mem, HIGH) {
+            std::hint::spin_loop();
+        }
+        assert!(!done.load(Ordering::Acquire), "it is in flight");
+        drop(io);
+    });
+}
+
+/// By one access.
+fn reaches_now(mem: &Memory, at: u64) -> bool {
+    mem.read_obj::<u8>(GuestAddress(at)).is_ok()
 }

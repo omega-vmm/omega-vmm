@@ -7,13 +7,23 @@
 //! With Address Translation Services, the IOMMU also gives the function
 //! those mappings to cache, and it reaches guest RAM by the translated
 //! addresses.
+//!
+//! RAM may have a region whose blocks are plugged in and out as the guest
+//! runs. A mapping of it, or the bypass, is then of what is plugged in: as
+//! a block comes and goes, so does each function's access to it, with no
+//! say of the IOMMU's. A device of the host's has each block mapped apart,
+//! to be unmapped alone, and mapped memory is pinned: a block may only be
+//! given back to the host once no function has it.
 
 mod in_flight;
+mod ram;
 
 pub use in_flight::{InFlight, Readers};
+pub use ram::Ram;
 
 use in_flight::AllReaders;
 use log::warn;
+use ram::Hotplug;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
@@ -38,7 +48,9 @@ pub struct Memory {
 impl Memory {
     /// Guest RAM as `requester` reaches it.
     pub fn new(requester: Requester) -> Self {
-        let translated = IommuMemory::new(requester.ram.clone(), requester, true, ());
+        let ram = requester.ram.clone();
+        let translated = IommuMemory::new(ram.all.clone(), requester, true, ());
+        warn_of(ram.attach(translated.iommu()));
         let readers = translated.iommu().readers.add();
         Self {
             translated,
@@ -75,8 +87,8 @@ impl Memory {
     pub fn during<'a>(&'a self, io: &'a InFlight) -> View<'a> {
         assert!(io.is_of(&self.readers), "I/O of another");
         let requester = self.iommu();
-        if requester.bypass.load(Ordering::Acquire) {
-            View::Ram(&requester.ram)
+        if requester.bypass.load(Ordering::Acquire) && requester.ram.hotplug.is_none() {
+            View::Ram(&requester.ram.all)
         } else {
             View::Translated(&self.translated)
         }
@@ -106,15 +118,15 @@ impl GuestMemory for Memory {
 /// then cost half as much.
 #[derive(Clone, Copy, Debug)]
 pub enum View<'a> {
-    /// The function bypasses the IOMMU.
+    /// The function bypasses the IOMMU, and all of RAM is there.
     Ram(&'a GuestMemoryMmap),
     /// An IOMMU translates its addresses.
     Translated(&'a IommuMemory<GuestMemoryMmap, Requester>),
 }
 
 /// For a device whose DMA the VMM does.
-pub fn memory(ram: &GuestMemoryMmap) -> Memory {
-    Memory::new(Requester::new(ram.clone(), None).expect("no mapper to fail"))
+pub fn memory<R: Into<Ram>>(ram: R) -> Memory {
+    Memory::new(Requester::new(ram, None).expect("no mapper to fail"))
 }
 
 /// The most mappings an IOMMU gives a function of a guest with `ram`:
@@ -136,6 +148,20 @@ pub struct Mapping {
     pub gpa: u64,
     /// What the device may do there.
     pub perm: Permissions,
+}
+
+impl Mapping {
+    /// The part of this in guest physical `range`, which it overlaps.
+    fn within(&self, range: &Range<u64>) -> Self {
+        let gpa = self.gpa.max(range.start);
+        let end = self.gpa.saturating_add(self.len).min(range.end);
+        Self {
+            iova: self.iova + (gpa - self.gpa),
+            len: end - gpa,
+            gpa,
+            perm: self.perm,
+        }
+    }
 }
 
 /// Memory in a BAR of a host's device, for the DMA of others.
@@ -211,7 +237,7 @@ pub trait DeviceTlb: Send + Sync + fmt::Debug {
 /// A function as a bus master.
 #[derive(Debug)]
 pub struct Requester {
-    ram: GuestMemoryMmap,
+    ram: Ram,
     iotlb: RwLock<Iotlb>,
     state: Mutex<State>,
     /// The mappings are those of `bypass`; changes with `state` locked.
@@ -232,6 +258,8 @@ struct State {
     mapper: Option<Box<dyn Mapper>>,
     /// What the mapper has mapped, by IOVA.
     mapped: BTreeMap<u64, Mapping>,
+    /// Whether the function reaches each block of a hot-plug region.
+    plugged: Vec<bool>,
     /// Where to look up what `mappings` lacks, if it is only a cache.
     walker: Option<Box<dyn Walker>>,
     /// What the mapper can map besides RAM; none overlap it or another.
@@ -240,17 +268,19 @@ struct State {
 
 impl Requester {
     /// A function that reaches all of `ram`, which `mapper`, if any, has
-    /// mapped.
-    pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> io::Result<Self> {
+    /// mapped, but what is plugged in: that takes `Ram::attach`, as
+    /// `Memory::new` does.
+    pub fn new<R: Into<Ram>>(ram: R, mapper: Option<Box<dyn Mapper>>) -> io::Result<Self> {
+        let ram = ram.into();
         let r = Self {
-            mappings_max: mappings_max(&ram),
+            mappings_max: mappings_max(&ram.all),
             maps_bars: mapper.as_ref().is_some_and(|m| m.maps_bars()),
-            ram,
             iotlb: RwLock::default(),
             state: Mutex::new(State {
                 mappings: BTreeMap::new(),
                 mapper,
                 mapped: BTreeMap::new(),
+                plugged: vec![false; ram.hotplug.as_ref().map_or(0, |h| h.count())],
                 walker: None,
                 bars: Vec::new(),
             }),
@@ -259,6 +289,7 @@ impl Requester {
             changing: Mutex::default(),
             readers: AllReaders::default(),
             refused: AtomicU64::new(0),
+            ram,
         };
         let mut s = r.state.lock().unwrap();
         for m in r.identity(&s) {
@@ -345,7 +376,7 @@ impl Requester {
             let ram = |r: &<GuestMemoryMmap as GuestMemoryBackend>::R| {
                 b.overlaps(r.start_addr().0, r.len())
             };
-            if !self.ram.iter().any(ram) && !now.iter().any(|n| b.overlaps(n.gpa, n.len)) {
+            if !self.ram.all.iter().any(ram) && !now.iter().any(|n| b.overlaps(n.gpa, n.len)) {
                 now.push(b);
             }
         }
@@ -428,7 +459,7 @@ impl Requester {
     }
 
     fn identity(&self, s: &State) -> Vec<Mapping> {
-        let ram = self.ram.iter().map(|r| (r.start_addr().0, r.len()));
+        let ram = self.ram.all.iter().map(|r| (r.start_addr().0, r.len()));
         let bars = s.bars.iter().map(|b| (b.gpa, b.len));
         ram.chain(bars)
             .map(|(gpa, len)| Mapping {
@@ -537,8 +568,73 @@ impl Requester {
         });
     }
 
+    /// Has the function reach `blocks`, where it does not yet, or if the
+    /// mapper fails to map one, only some.
+    fn plug(&self, h: &Hotplug, blocks: &Range<usize>) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.plugged[blocks.clone()].fill(true);
+        let parts: Vec<_> = (s.mappings.values())
+            .flat_map(|m| h.parts(*m, blocks.clone()))
+            .collect();
+        parts.iter().try_for_each(|(_, m)| self.reach(&mut s, m))
+    }
+
+    /// Has the function reach none of `blocks`, and waits for its I/O there;
+    /// or if the mapper fails to unmap one, it may reach any of them.
+    fn unplug(&self, h: &Hotplug, blocks: &Range<usize>) -> io::Result<()> {
+        let mut result = Ok(());
+        self.change(|s| {
+            // Not by `mappings`: those have gone that the mapper failed to
+            // unmap.
+            let mapped: Vec<_> = (s.mapped.values())
+                .filter(|m| h.parts(**m, blocks.clone()).next().is_some())
+                .copied()
+                .collect();
+            result = mapped.iter().try_for_each(|m| unmap(s, m));
+            if result.is_err() {
+                return false;
+            }
+            s.plugged[blocks.clone()].fill(false);
+            let mut iotlb = self.iotlb.write().unwrap();
+            for m in s.mappings.values() {
+                for (_, m) in h.parts(*m, blocks.clone()) {
+                    iotlb.invalidate_mapping(GuestAddress(m.iova), m.len as usize);
+                }
+            }
+            true
+        });
+        result
+    }
+
+    /// What of `m` is there to be reached: all but the blocks that are not
+    /// plugged in.
+    fn present(&self, s: &State, m: &Mapping) -> Vec<Mapping> {
+        let end = m.gpa.saturating_add(m.len);
+        match &self.ram.hotplug {
+            Some(h) if !h.blocks(&(m.gpa..end)).is_empty() => {
+                let blocks = h.parts(*m, 0..h.count()).filter(|(n, _)| s.plugged[*n]);
+                h.below(m)
+                    .into_iter()
+                    .chain(blocks.map(|(_, m)| m))
+                    .collect()
+            }
+            _ => vec![*m],
+        }
+    }
+
     /// Adds `m`, even if the mapper fails to.
     fn add(&self, s: &mut State, m: Mapping) -> io::Result<()> {
+        s.mappings.insert(m.iova, m);
+        let mut result = Ok(());
+        for m in self.present(s, &m) {
+            let reached = self.reach(s, &m);
+            result = result.and(reached);
+        }
+        result
+    }
+
+    /// Has the function reach `m`, a part of a mapping.
+    fn reach(&self, s: &mut State, m: &Mapping) -> io::Result<()> {
         let mut iotlb = self.iotlb.write().unwrap();
         // Only the length overflows, and IOVAs end within 64 bits.
         drop(iotlb.set_mapping(
@@ -548,16 +644,15 @@ impl Requester {
             m.perm,
         ));
         drop(iotlb);
-        s.mappings.insert(m.iova, m);
-        self.tell(s, &m)
+        self.tell(s, m)
     }
 
-    /// Has the mapper, if there is one, add `m`.
+    /// Has the mapper, if there is one, add `m`, unless it has.
     fn tell(&self, s: &mut State, m: &Mapping) -> io::Result<()> {
         let Some(mapper) = &mut s.mapper else {
             return Ok(());
         };
-        if m.perm == Permissions::No {
+        if m.perm == Permissions::No || s.mapped.get(&m.iova) == Some(m) {
             return Ok(());
         }
         let told = if let Some(at) = self.backing(m) {
@@ -578,12 +673,17 @@ impl Requester {
             .write()
             .unwrap()
             .invalidate_mapping(range, m.len as usize);
-        warn_of(unmap(s, m));
+        // Which may be in parts.
+        let parts = s.mapped.range(m.iova..=m.iova + (m.len - 1));
+        let parts: Vec<_> = parts.map(|(_, m)| *m).collect();
+        for m in &parts {
+            warn_of(unmap(s, m));
+        }
     }
 
     /// What is behind the guest RAM `m` maps, if it is RAM.
     fn backing(&self, m: &Mapping) -> Option<FileOffset> {
-        let r = self.ram.find_region(GuestAddress(m.gpa))?;
+        let r = self.ram.all.find_region(GuestAddress(m.gpa))?;
         let at = m.gpa - r.start_addr().0;
         let f = r.file_offset()?;
         (at + m.len <= r.len()).then(|| FileOffset::from_arc(Arc::clone(f.arc()), f.start() + at))
