@@ -195,6 +195,11 @@ impl Net {
             (None, Some(socket)) => Wire::Socket(socket),
             _ => bail!("a network device is on either a tap or a socket"),
         };
+        // The kernel would make a tap and choose its name.
+        ensure!(
+            wire != Wire::Tap(String::new()),
+            "a network device's tap needs a name"
+        );
         ensure!(
             matches!(wire, Wire::Tap(_)) || queues == NonZeroU8::MIN,
             "a network device on a socket has one queue pair"

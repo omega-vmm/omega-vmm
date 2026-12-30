@@ -102,6 +102,7 @@ fn net_json() {
     assert!(error(r#"{"type":"net"}"#).contains(either));
     assert!(error(r#"{"type":"net","tap":"t","socket":"s"}"#).contains(either));
     assert!(error(r#"{"type":"net","socket":"s","queues":2}"#).contains("one queue pair"));
+    assert!(error(r#"{"type":"net","tap":""}"#).contains("needs a name"));
     assert!(error(r#"{"type":"net","tap":"t","sock":"s"}"#).contains("unknown field"));
 }
 
