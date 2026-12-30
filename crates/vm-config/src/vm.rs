@@ -1,6 +1,6 @@
 //! The VM as JSON, which `omega-vmm --config` reads and `GET /v1/vm` gives.
 
-use crate::{Cpus, Device, Node, Size};
+use crate::{Cpus, Device, MemoryHotplug, Node, Size};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU8;
@@ -22,6 +22,9 @@ pub struct Vm {
     pub cmdline: String,
     #[serde(default = "default_memory")]
     pub memory: Size,
+    /// How much more the guest can be given while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_hotplug: Option<MemoryHotplug>,
     /// Whether other processes can map the memory, which plugging in a
     /// device that does takes; it is so anyway if `pci` has one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -39,7 +42,8 @@ pub struct Vm {
     /// The IOMMU behind the root ports with `iommu`.
     #[serde(default, skip_serializing_if = "Iommu::is_default")]
     pub iommu: Iommu,
-    /// Bus 0, after the host bridge and the virtio console, if any.
+    /// Bus 0, after the host bridge, and the virtio console and virtio-mem, if
+    /// any.
     #[serde(default)]
     pub pci: Vec<Device>,
 }
@@ -80,6 +84,9 @@ impl Vm {
             "the NUMA nodes have {total} bytes of memory, the VM {}",
             self.memory
         );
+        if let Some(hotplug) = &self.memory_hotplug {
+            hotplug.validate(self)?;
+        }
         Ok(())
     }
 }

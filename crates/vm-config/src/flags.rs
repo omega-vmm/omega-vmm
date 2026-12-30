@@ -1,7 +1,10 @@
-//! The flags of `omega-vmm` and `omega-remote` that describe devices and NUMA
-//! nodes.
+//! The flags of `omega-vmm` and `omega-remote` that describe devices, NUMA
+//! nodes and memory hot-plug.
 
-use crate::{Device, Disk, Fs, Net, Node, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock};
+use crate::{
+    Device, Disk, Fs, MemoryHotplug, Net, Node, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser,
+    Vsock,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU8, ParseIntError};
@@ -23,6 +26,15 @@ pub fn numa_node(s: &str) -> Result<Node> {
         cpus: o.remove("cpus").unwrap_or_default().parse()?,
         memory: required(&mut o, "memory")?.parse()?,
         distances,
+    })
+}
+
+/// `--memory-hotplug max=8G[,numa=1]`.
+pub fn memory_hotplug(s: &str) -> Result<MemoryHotplug> {
+    let mut o = options(s, &["max", "numa"])?;
+    Ok(MemoryHotplug {
+        max: required(&mut o, "max")?.parse()?,
+        numa: number(&mut o, "numa")?.unwrap_or(0),
     })
 }
 

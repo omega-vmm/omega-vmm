@@ -6,7 +6,9 @@ use omega_vmm::{Options, StopReason, Vm};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vm_config::flags::{self, Devices};
-use vm_config::{self, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Node, Size};
+use vm_config::{
+    self, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, MemoryHotplug, Node, Size,
+};
 
 /// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
 /// or bound to vfio-pci on this host, and the VMM's own virtio-net,
@@ -39,7 +41,7 @@ struct Args {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "shared_memory", "cpus",
+        conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "memory_hotplug", "shared_memory", "cpus",
                               "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio", "fs"]
     )]
     config: Option<PathBuf>,
@@ -56,6 +58,16 @@ struct Args {
     /// instead.
     #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY, conflicts_with = "numa")]
     memory: Size,
+    /// Let omega-remote give the guest up to SIZE of memory, with what it
+    /// boots with, and take it back: by virtio-mem, which takes a guest of
+    /// Linux 5.16, or on arm64 5.18, with its driver. NUMA node N has what is
+    /// plugged in, or the first.
+    #[arg(
+        long,
+        value_name = "max=SIZE[,numa=N]",
+        value_parser = flags::memory_hotplug
+    )]
+    memory_hotplug: Option<MemoryHotplug>,
     /// On Linux, let omega-remote plug in vfio-user, VFIO and virtio-fs
     /// devices, which map the guest's memory. The host's kernel by default
     /// gives such memory no huge pages; a VM that starts with such a device
@@ -112,6 +124,7 @@ impl Args {
             initramfs: self.initramfs,
             cmdline: self.cmdline,
             memory,
+            memory_hotplug: self.memory_hotplug,
             shared_memory: self.shared_memory,
             cpus: self.cpus,
             nested: self.nested,
