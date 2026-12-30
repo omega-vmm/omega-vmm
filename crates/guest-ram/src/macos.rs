@@ -27,6 +27,12 @@ pub(super) fn unnamed_file() -> io::Result<File> {
     Ok(file)
 }
 
+/// macOS gives a shared memory object a size only once.
+#[expect(clippy::unnecessary_wraps, reason = "Linux has to be asked")]
+pub(super) const fn fix_size(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// macOS picks the size of the pages itself.
 pub(super) const fn advise_huge_pages(_ram: &GuestMemoryMmap) {}
 
