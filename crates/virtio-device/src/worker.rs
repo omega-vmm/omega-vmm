@@ -24,8 +24,11 @@ pub(crate) trait Handler: Send + 'static {
     fn rest(&mut self) -> bool {
         true
     }
-    /// Waits for the I/O in flight to guest memory, and completes it.
+    /// Waits for the I/O in flight to guest memory, and completes it, for
+    /// the worker is to pause.
     fn finish(&mut self) {}
+    /// Goes on after a pause.
+    fn resume(&mut self) {}
     /// How many milliseconds to sleep at most, with work that no descriptor
     /// would tell of.
     fn sleep_max(&self) -> Option<i32> {
@@ -317,6 +320,7 @@ fn run(handler: &mut impl Handler, poll: &Poll, wake: &EventFd, ctl: &Receiver<C
                         if !resumed(ctl) {
                             return;
                         }
+                        handler.resume();
                     }
                     Ctl::Resume => {}
                     Ctl::Settle(done) => settled.push(done),

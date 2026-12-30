@@ -1014,6 +1014,7 @@ dependencies = [
  "virtio-spec",
  "virtio-testing",
  "vm-memory",
+ "vmm-sys-util",
 ]
 
 [[package]]

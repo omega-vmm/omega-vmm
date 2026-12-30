@@ -52,6 +52,8 @@ pub enum Thread {
     NetCtrl,
     /// virtio-rng.
     Rng,
+    /// A device served over vhost-user.
+    VhostUser,
     /// virtio-vsock.
     Vsock,
 }

@@ -167,6 +167,24 @@ fn a_socket_worker_sends_to_no_address() {
     assert!(killed(name, Thread::NetSocket, call));
 }
 
+/// The eventfds go out with a message, but nothing connects again.
+#[test]
+fn a_vhost_user_worker_talks_to_its_backend_alone() {
+    let call = || {
+        let msg = std::mem::MaybeUninit::<libc::msghdr>::zeroed();
+        // SAFETY: a descriptor that is not open is refused.
+        unsafe { libc::sendmsg(-1, msg.as_ptr(), 0) };
+        // SAFETY: as above.
+        unsafe { libc::recv(-1, std::ptr::null_mut(), 0, 0) };
+    };
+    let name = "a_vhost_user_worker_talks_to_its_backend_alone";
+    assert!(!killed(name, Thread::VhostUser, call));
+    let rules = Thread::VhostUser.rules();
+    for call in [SYS_connect, SYS_socket, SYS_recvmsg] {
+        assert!(!rules.contains(&Any(call)), "{call}");
+    }
+}
+
 /// As a guest starts a device: the vCPU spawns its worker.
 #[test]
 fn a_vcpu_spawns_every_worker() {
@@ -179,6 +197,7 @@ fn a_vcpu_spawns_every_worker() {
             Thread::NetSocket,
             Thread::NetCtrl,
             Thread::Rng,
+            Thread::VhostUser,
             Thread::Vsock,
         ] {
             let work = move || Seccomp::On.confine(worker).unwrap();
