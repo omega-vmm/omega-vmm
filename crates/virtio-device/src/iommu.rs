@@ -4,6 +4,7 @@
 
 use super::{Handler, Poll, VirtioDevice, Virtqueue, Workers, read};
 use event::epoll::EventSet;
+use log::warn;
 use pci::Bdf;
 use pci::dma::{Mapping, Requester};
 use seccomp::Thread;
@@ -17,8 +18,8 @@ use virtio_spec::features::bit;
 use virtio_spec::iommu::{
     ATTACH_F_BYPASS, ATTACH_LEN, DETACH_LEN, F_BYPASS_CONFIG, F_INPUT_RANGE, F_MAP_UNMAP, F_MMIO,
     F_PROBE, MAP_F_MMIO, MAP_F_READ, MAP_F_WRITE, MAP_LEN, PROBE_LEN, PROBE_T_RESV_MEM,
-    RESV_MEM_LEN, RESV_MEM_T_MSI, S_INVAL, S_NOENT, S_NOMEM, S_OK, S_RANGE, T_ATTACH, T_DETACH,
-    T_MAP, T_PROBE, T_UNMAP, TAIL_LEN, UNMAP_LEN, config,
+    RESV_MEM_LEN, RESV_MEM_T_MSI, S_DEVERR, S_INVAL, S_NOENT, S_NOMEM, S_OK, S_RANGE, T_ATTACH,
+    T_DETACH, T_MAP, T_PROBE, T_UNMAP, TAIL_LEN, UNMAP_LEN, config,
 };
 use vm_memory::Permissions;
 
@@ -392,7 +393,15 @@ impl State {
             gpa: phys,
             perm,
         };
-        self.endpoints(domain).for_each(|r| r.map(m));
+        if let Err(e) = self.endpoints(domain).try_for_each(|r| r.map(m)) {
+            warn!("virtio-iommu: {e}");
+            for r in self.endpoints(domain) {
+                if let Err(e) = r.unmap(start) {
+                    warn!("virtio-iommu: {e}");
+                }
+            }
+            return S_DEVERR;
+        }
         if let Some(d) = self.domains.get_mut(&domain) {
             d.mappings.insert(start, m);
         }
@@ -412,11 +421,13 @@ impl State {
         if hit.iter().any(split) {
             return S_RANGE;
         }
-        for m in &hit {
-            self.endpoints(domain).for_each(|r| r.unmap(m.iova));
-        }
-        if let Some(d) = self.domains.get_mut(&domain) {
-            for m in hit {
+        for m in hit {
+            // What an endpoint may still reach stays mapped, to try again.
+            if let Err(e) = self.endpoints(domain).try_for_each(|r| r.unmap(m.iova)) {
+                warn!("virtio-iommu: {e}");
+                return S_DEVERR;
+            }
+            if let Some(d) = self.domains.get_mut(&domain) {
                 d.mappings.remove(&m.iova);
             }
         }

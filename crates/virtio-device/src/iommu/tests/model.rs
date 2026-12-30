@@ -71,8 +71,8 @@ fn op() -> impl Strategy<Value = Op> {
 #[derive(Clone, Debug, Default)]
 struct Told(Arc<Mutex<BTreeMap<u64, Mapping>>>);
 
-impl dma::Mapper for Told {
-    fn map(&mut self, m: &Mapping, _: vm_memory::FileOffset) -> io::Result<()> {
+impl Mapper for Told {
+    fn map(&mut self, m: &Mapping, _: FileOffset) -> io::Result<()> {
         assert_eq!(self.0.lock().unwrap().insert(m.iova, *m), None);
         Ok(())
     }

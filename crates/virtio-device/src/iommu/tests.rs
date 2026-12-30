@@ -1,8 +1,9 @@
 mod model;
 
 use super::*;
-use pci::dma;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use pci::dma::{self, Mapper};
+use std::sync::atomic::{AtomicBool, Ordering};
+use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap};
 
 const EP: u32 = 0x0100;
 const EP2: u32 = 0x0200;
@@ -349,4 +350,58 @@ fn a_domain_runs_out_of_mappings() {
     assert_eq!(status(&iommu, &one_more), S_NOMEM);
     assert_eq!(status(&iommu, &unmap(1, page(0))), S_OK);
     assert_eq!(status(&iommu, &one_more), S_OK);
+}
+
+/// Fails to map or unmap while it is told to.
+#[derive(Clone, Debug, Default)]
+struct Failing(Arc<AtomicBool>);
+
+impl Failing {
+    fn result(&self) -> io::Result<()> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(())
+    }
+}
+
+impl Mapper for Failing {
+    fn map(&mut self, _: &Mapping, _: FileOffset) -> io::Result<()> {
+        self.result()
+    }
+
+    fn unmap(&mut self, _: u64, _: u64) -> io::Result<()> {
+        self.result()
+    }
+}
+
+/// The driver must not take a page back that a device still reaches, nor
+/// give a device an address that leads nowhere.
+#[test]
+fn the_driver_is_told_when_the_host_fails() {
+    let (iommu, ram, ep) = setup();
+    let fails = Failing::default();
+    let passed = Requester::new(&ram, Some(Box::new(fails.clone()))).unwrap();
+    iommu.0.sync(vec![
+        (Bdf::from_id(EP as u16), Arc::clone(ep.iommu())),
+        (Bdf::from_id(EP2 as u16), Arc::new(passed)),
+    ]);
+    for ep in [EP, EP2] {
+        assert_eq!(status(&iommu, &attach(1, ep, 0)), S_OK);
+    }
+    let page = (IOVA, IOVA + 0xfff);
+    let fail = |on| fails.0.store(on, Ordering::Relaxed);
+
+    fail(true);
+    assert_eq!(status(&iommu, &map(1, page, 0, RW)), S_DEVERR);
+    assert!(!reaches(&ep, IOVA), "nor does the other endpoint");
+    fail(false);
+    assert_eq!(status(&iommu, &map(1, page, 0, RW)), S_OK);
+
+    fail(true);
+    assert_eq!(status(&iommu, &unmap(1, page)), S_DEVERR);
+    assert_eq!(status(&iommu, &map(1, page, 0, RW)), S_INVAL, "still there");
+    fail(false);
+    assert_eq!(status(&iommu, &unmap(1, page)), S_OK);
+    assert_eq!(status(&iommu, &map(1, page, 0, RW)), S_OK);
 }
