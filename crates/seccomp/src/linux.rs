@@ -229,7 +229,7 @@ impl Thread {
             Self::Vmm => &[&WORKERS.concat(), VCPU, arch::VCPU, VMM, arch::VMM],
             Self::Vcpu => &[&WORKERS.concat(), VCPU, arch::VCPU],
             Self::Blk => &[WORKER, arch::WORKER, BLK],
-            Self::Console => &[WORKER, arch::WORKER],
+            Self::Console | Self::Rng => &[WORKER, arch::WORKER],
             Self::Iommu => &[WORKER, arch::WORKER, IOMMU],
             Self::Net => &[WORKER, arch::WORKER, NET],
             Self::NetSocket => &[WORKER, arch::WORKER, NET_SOCKET],

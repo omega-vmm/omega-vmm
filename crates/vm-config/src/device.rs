@@ -15,6 +15,7 @@ pub enum Device {
     Vfio(Vfio),
     Net(Net),
     Disk(Disk),
+    Rng(Rng),
     Vsock(Vsock),
 }
 
@@ -32,6 +33,7 @@ impl Device {
             | Self::Vfio(_)
             | Self::Net(_)
             | Self::Disk(_)
+            | Self::Rng(_)
             | Self::Vsock(_) => Vec::new(),
         }
     }
@@ -48,6 +50,7 @@ impl Device {
             | Self::Vfio(_)
             | Self::Net(_)
             | Self::Disk(_)
+            | Self::Rng(_)
             | Self::Vsock(_) => Vec::new(),
         }
     }
@@ -242,6 +245,10 @@ pub struct Disk {
     pub serial: Option<String>,
 }
 
+/// virtio-rng, on the host's `/dev/urandom`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rng;
+
 /// virtio-vsock, its host side on Unix sockets.
 ///
 /// A host program reaches the guest's port P by writing `CONNECT P\n` to
@@ -287,6 +294,7 @@ impl fmt::Display for Device {
                 Wire::Socket(socket) => write!(f, "net on socket {}", socket.display()),
             },
             Self::Disk(d) => write!(f, "disk {}", d.path.display()),
+            Self::Rng(_) => write!(f, "rng"),
             Self::Vsock(v) => write!(f, "vsock {}", v.socket.display()),
         }
     }

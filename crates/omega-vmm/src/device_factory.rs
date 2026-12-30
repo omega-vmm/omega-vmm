@@ -20,7 +20,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
-use virtio_device::{Blk, BlkConfig, Endpoints, Net, VirtioDevice, VirtioPci, Vsock};
+use virtio_device::{Blk, BlkConfig, Endpoints, Net, Rng, VirtioDevice, VirtioPci, Vsock};
 use vm_config::{Mac, Wire};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vtd::RemappingUnit;
@@ -164,6 +164,7 @@ impl DeviceFactory {
                 };
                 self.virtio(Box::new(Blk::new(blk)?), placement)?
             }
+            vm_config::Device::Rng(_) => self.virtio(Box::new(Rng::new()?), placement)?,
             vm_config::Device::Vsock(v) => {
                 let vsock = Vsock::new(v.cid, v.socket.clone())?;
                 self.virtio(Box::new(vsock), placement)?

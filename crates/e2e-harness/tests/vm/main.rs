@@ -13,6 +13,7 @@ mod pcie;
 mod power;
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 mod refused;
+mod rng;
 #[cfg(target_os = "linux")]
 mod seccomp;
 mod topology;

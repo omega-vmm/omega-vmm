@@ -12,9 +12,10 @@ use vm_config::{
 };
 
 /// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
-/// or bound to vfio-pci on this host, and the VMM's own virtio-net, virtio-blk
-/// and virtio-vsock. The guest is of this machine's architecture, x86-64 or
-/// arm64, and runs on KVM, or on macOS 15's Hypervisor.framework.
+/// or bound to vfio-pci on this host, and the VMM's own virtio-net,
+/// virtio-blk, virtio-rng and virtio-vsock. The guest is of this machine's
+/// architecture, x86-64 or arm64, and runs on KVM, or on macOS 15's
+/// Hypervisor.framework.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.

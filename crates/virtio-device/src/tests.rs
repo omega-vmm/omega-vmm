@@ -1,7 +1,7 @@
 //! The virtio suites the chips pass, against the VMM's own devices.
 
 use super::{
-    Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
+    Blk, BlkConfig, Console, Endpoints, Iommu, Net, Rng, VirtioDevice, VirtioPci, Vsock,
     blk::FEATURES as BLK, blk::QUEUE_SIZE, device::COMMON_FEATURES as COMMON,
     iommu::FEATURES as IOMMU, net::FEATURES as NET, net::MQ_FEATURES as MQ, net::SOCKET_FEATURES,
     vsock::FEATURES as VSOCK,
@@ -26,7 +26,8 @@ use virtio_bindings::virtio_blk::{
 };
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
-    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_VSOCK,
+    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_RNG,
+    VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_MRG_RXBUF,
@@ -977,6 +978,65 @@ mod queue_pairs {
         assert!(pair_1_receives(&mut d, &wire));
         assert_eq!(set_pairs(&mut d, 1), VIRTIO_NET_OK);
         assert!(!pair_1_receives(&mut d, &wire));
+    }
+}
+
+mod rng_device {
+    use super::*;
+    use crate::rng::CHUNK;
+
+    fn bench() -> Bench {
+        Bench::new(Box::new(Rng::new().unwrap()))
+    }
+
+    const VIRTIO: Virtio<Bench> = Virtio {
+        new: bench,
+        id: VIRTIO_ID_RNG as u16,
+        features: COMMON,
+        sizes: &[256],
+        nop_queue: 0,
+        nop: |d| (vec![d.buffer(8, true)], 8),
+        drain: |_| (),
+    };
+
+    virtio_testing::virtio_conformance!(VIRTIO);
+
+    /// Two requests, the first over two buffers: all of each is written,
+    /// and no two parts alike.
+    #[test]
+    fn requests_get_different_bytes() {
+        let mut d = Driver::ready(bench(), REQUIRED);
+        let bufs = [32, 32, 64].map(|len| d.buffer(len, true));
+        assert_eq!(d.run(0, &bufs[..2]), 64);
+        assert_eq!(d.run(0, &bufs[2..]), 64);
+        let mut parts = vec![vec![0; 32]];
+        for buf in bufs {
+            let bytes = d.mem(buf.addr, buf.len as usize);
+            parts.extend(bytes.chunks(32).map(<[u8]>::to_vec));
+        }
+        parts.sort_unstable();
+        parts.dedup();
+        assert_eq!(parts.len(), 5);
+    }
+
+    /// Nothing past `CHUNK` is written.
+    #[test]
+    fn a_long_request_is_cut_short() {
+        let mut d = Driver::ready(bench(), REQUIRED);
+        let buf = d.buffer(2 * CHUNK as usize, true);
+        let past = buf.addr + CHUNK;
+        d.set_mem(past, &[0xa5; CHUNK as usize]);
+        assert_eq!(d.run(0, &[buf]), CHUNK as u32);
+        assert_eq!(d.mem(past, CHUNK as usize), [0xa5; CHUNK as usize]);
+    }
+
+    /// The driver is to give no readable buffer (5.4.6.1), but one might.
+    #[test]
+    fn a_request_with_no_room_gets_nothing() {
+        let mut d = Driver::ready(bench(), REQUIRED);
+        let buf = d.data(b"seed", 0);
+        assert_eq!(d.run(0, &[buf]), 0);
+        assert_eq!(d.mem(buf.addr, 4), b"seed");
     }
 }
 
