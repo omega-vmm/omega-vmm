@@ -216,7 +216,9 @@ impl VirtioPci {
             return self.reset_device();
         }
         let new = status & !self.regs.status;
-        let mut status = status;
+        // 2.1.1: only a reset clears a bit. To clear and set `DRIVER_OK` would
+        // start the device again beside the workers it has.
+        let mut status = status | self.regs.status;
         if new & VIRTIO_CONFIG_S_FEATURES_OK as u8 != 0 {
             let features = self.regs.driver_features;
             if features & REQUIRED != REQUIRED || features & !self.device_features() != 0 {
@@ -335,6 +337,8 @@ impl VirtioPci {
         match off {
             DEVICE_FEATURE_SELECT => regs.device_feature_select = v as u32,
             DRIVER_FEATURE_SELECT => regs.driver_feature_select = v as u32,
+            // 3.1.1: once the device has accepted them, they stay.
+            DRIVER_FEATURE if regs.status & VIRTIO_CONFIG_S_FEATURES_OK as u8 != 0 => {}
             DRIVER_FEATURE => {
                 if let Some(shift) = [0, 32].get(regs.driver_feature_select as usize) {
                     let mask = 0xffff_ffff << shift;

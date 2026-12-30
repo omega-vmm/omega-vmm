@@ -344,6 +344,22 @@ pub fn status_holds_what_the_driver_sets<F: Function>(dev: &Virtio<F>) {
     }
 }
 
+/// 2.1.1: no bit clears but by a reset; and 3.1.1: the features stay as the
+/// device accepted them.
+pub fn only_a_reset_undoes_a_step<F: Function>(dev: &Virtio<F>) {
+    let mut d = dev.ready(8);
+    let status = d.status();
+    d.set_status(ACK_DRIVER);
+    assert_eq!(d.status(), status);
+    d.set_common(DRIVER_FEATURE_SELECT, 0);
+    let features = d.common(DRIVER_FEATURE);
+    d.set_common(DRIVER_FEATURE, !features & 0xffff_ffff);
+    assert_eq!(d.common(DRIVER_FEATURE), features);
+    dev.assert_nop(&mut d);
+    d.restart();
+    dev.assert_nop(&mut d);
+}
+
 /// 2.5.2: the device configuration reads the same before
 /// `FEATURES_OK` as after `DRIVER_OK`, and 4.1.4.3.1: with nothing
 /// changed, so does `config_generation`.
@@ -607,6 +623,7 @@ macro_rules! virtio_transport_tests {
                 offered_features_are_defined_and_complete,
                 features_ok_for_every_valid_subset,
                 status_holds_what_the_driver_sets,
+                only_a_reset_undoes_a_step,
                 device_configuration_is_readable_before_features_ok,
                 events_map_to_any_vector,
                 used_buffer_notifications_take_the_queue_vector,
