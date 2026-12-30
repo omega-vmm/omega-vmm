@@ -1,4 +1,4 @@
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::fs::File;
 use std::io;
 use std::os::fd::FromRawFd;
@@ -29,3 +29,23 @@ pub(super) fn unnamed_file() -> io::Result<File> {
 
 /// macOS picks the size of the pages itself.
 pub(super) const fn advise_huge_pages(_ram: &GuestMemoryMmap) {}
+
+/// Maps new memory in its place: `madvise` leaves pages that a VM has had
+/// mapped as they are.
+///
+/// # Safety
+///
+/// The `len` bytes at `addr` are a mapping's, and nothing relies on what
+/// they hold.
+pub(super) unsafe fn discard(addr: *mut c_void, len: usize, shared: bool) -> io::Result<()> {
+    if shared {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: it replaces only what the caller says it may.
+    if unsafe { libc::mmap(addr, len, prot, flags, -1, 0) } == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

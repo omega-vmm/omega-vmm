@@ -1,4 +1,5 @@
 use log::debug;
+use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::fd::FromRawFd;
@@ -25,4 +26,23 @@ pub(super) fn advise_huge_pages(ram: &GuestMemoryMmap) {
             debug!("no huge pages: {}", io::Error::last_os_error());
         }
     }
+}
+
+/// Shared memory goes from the file, and so from every mapping of it.
+///
+/// # Safety
+///
+/// The `len` bytes at `addr` are a mapping's, and nothing relies on what
+/// they hold.
+pub(super) unsafe fn discard(addr: *mut c_void, len: usize, shared: bool) -> io::Result<()> {
+    let advice = if shared {
+        libc::MADV_REMOVE
+    } else {
+        libc::MADV_DONTNEED
+    };
+    // SAFETY: as the caller says.
+    if unsafe { libc::madvise(addr, len, advice) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
