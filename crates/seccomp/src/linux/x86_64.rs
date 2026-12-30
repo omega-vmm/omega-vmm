@@ -6,6 +6,7 @@ use seccompiler::TargetArch;
 
 const KVM_SET_TSS_ADDR: u32 = kvm::<()>(NONE, 0x47);
 const KVM_CREATE_IRQCHIP: u32 = kvm::<()>(NONE, 0x60);
+const KVM_REINJECT_CONTROL: u32 = kvm::<()>(NONE, 0x71);
 const KVM_CREATE_PIT2: u32 = kvm::<kvm_pit_config>(WRITE, 0x77);
 const KVM_SET_REGS: u32 = kvm::<kvm_regs>(WRITE, 0x82);
 const KVM_GET_SREGS: u32 = kvm::<kvm_sregs>(READ, 0x83);
@@ -26,6 +27,7 @@ pub(super) const VMM: &[Rule] = &[
     ioctl(KVM_SET_TSS_ADDR),
     ioctl(KVM_CREATE_IRQCHIP),
     ioctl(KVM_CREATE_PIT2),
+    ioctl(KVM_REINJECT_CONTROL),
     ioctl(KVM_SET_REGS),
     ioctl(KVM_GET_SREGS),
     ioctl(KVM_SET_SREGS),
