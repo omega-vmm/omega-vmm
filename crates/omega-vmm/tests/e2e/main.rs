@@ -281,7 +281,8 @@ fn check_memory_hotplug(args: &str) {
     vm.stop("reboot");
     vm.wait_boot(&boot);
     vm.remote("memory 1G").unwrap();
-    assert!(total(&vm) > 900);
+    // The guest has it plugged in a moment before it can use the last of it.
+    vm.wait("awk '/^MemTotal/ {exit $2 < 900 * 1024}' /proc/meminfo");
     let refused = vm.remote("memory 3G").unwrap_err();
     assert!(refused.contains("from 512M to 2560M"), "{refused}");
     vm.power_off();
