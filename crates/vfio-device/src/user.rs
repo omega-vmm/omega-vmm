@@ -16,6 +16,10 @@ use vm_memory::{FileOffset, Permissions};
 /// How long a device server may take to start listening.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How many descriptors go with one message: libvfio-user's servers take no
+/// more, and Linux sends no more than 253.
+const FDS_MAX: usize = 8;
+
 /// One connection, which the function and its DMA mappings share.
 #[derive(Clone)]
 pub struct Client(Arc<Mutex<vfio_user::Client>>);
@@ -74,16 +78,23 @@ impl Vfio for Client {
 
     fn set_irqs(&mut self, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let fds: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
-        let data = if fds.is_empty() {
-            VFIO_IRQ_SET_DATA_NONE
-        } else {
-            VFIO_IRQ_SET_DATA_EVENTFD
-        };
-        let flags = data | VFIO_IRQ_SET_ACTION_TRIGGER;
-        let n = fds.len() as u32;
-        self.lock()
-            .set_irqs(index, flags, 0, n, &fds)
-            .map_err(io::Error::other)
+        let mut client = self.lock();
+        if fds.is_empty() {
+            let flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER;
+            return client
+                .set_irqs(index, flags, 0, 0, &[])
+                .map_err(io::Error::other);
+        }
+        let flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+        let mut start = 0;
+        for fds in fds.chunks(FDS_MAX) {
+            let n = fds.len() as u32;
+            client
+                .set_irqs(index, flags, start, n, fds)
+                .map_err(io::Error::other)?;
+            start += n;
+        }
+        Ok(())
     }
 
     fn reset(&mut self) -> io::Result<()> {
@@ -111,5 +122,88 @@ impl Mapper for Client {
 
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
         self.lock().dma_unmap(iova, len).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::fd::AsFd;
+    use vfio_bindings::bindings::vfio::VFIO_PCI_MSIX_IRQ_INDEX;
+    use vfio_user::{DmaUnmapFlags, IrqInfo, Server, ServerBackend};
+
+    /// The start, count and descriptors of each message that set interrupts.
+    #[derive(Default)]
+    struct Irqs(Vec<(u32, u32, usize)>);
+
+    impl ServerBackend for Irqs {
+        fn region_read(&mut self, _: u32, _: u64, _: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn region_write(&mut self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn dma_map(
+            &mut self,
+            _: DmaMapFlags,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: Option<File>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn reset(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_irqs(
+            &mut self,
+            _: u32,
+            _: u32,
+            start: u32,
+            count: u32,
+            fds: Vec<File>,
+        ) -> io::Result<()> {
+            self.0.push((start, count, fds.len()));
+            Ok(())
+        }
+    }
+
+    /// An `NVMe` controller of SPDK's has 512.
+    #[test]
+    fn a_device_may_have_more_interrupts_than_a_message_takes() {
+        let path = std::env::temp_dir().join(format!("vfio-user-irqs-{}", std::process::id()));
+        let msix = IrqInfo {
+            index: VFIO_PCI_MSIX_IRQ_INDEX,
+            flags: 0,
+            count: 300,
+        };
+        let irqs = (0..=VFIO_PCI_MSIX_IRQ_INDEX).map(|index| IrqInfo { index, ..msix });
+        let server = Server::new(&path, false, irqs.collect(), Vec::new()).unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut irqs = Irqs::default();
+            server.run(&mut irqs).unwrap();
+            irqs.0
+        });
+        let mut client = Client::connect(&path).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let set = client.set_irqs(VFIO_PCI_MSIX_IRQ_INDEX, &[file.as_fd(); 300]);
+        drop(client);
+        let messages = thread.join().unwrap();
+        set.unwrap();
+        let expected = (0..300).step_by(FDS_MAX).map(|start| {
+            let n = (300 - start).min(FDS_MAX as u32);
+            (start, n, n as usize)
+        });
+        assert!(messages.into_iter().eq(expected));
     }
 }
