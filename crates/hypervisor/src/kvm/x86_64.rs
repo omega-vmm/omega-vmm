@@ -8,8 +8,9 @@ use super::{Exit, Handled};
 use crate::exit_durations::Access;
 use anyhow::{Result, bail, ensure};
 use kvm_bindings::{
-    CpuId, KVM_PIT_SPEAKER_DUMMY, KVMIO, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config,
-    kvm_reinject_control,
+    CpuId, KVM_CAP_X86_NOTIFY_VMEXIT, KVM_EXIT_NOTIFY, KVM_PIT_SPEAKER_DUMMY,
+    KVM_X86_NOTIFY_VMEXIT_ENABLED, KVMIO, Msrs, kvm_enable_cap, kvm_msi, kvm_msr_entry,
+    kvm_pit_config, kvm_reinject_control,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 pub(super) use machine::x86_64::X86_64 as Arch;
@@ -63,7 +64,26 @@ pub(super) fn create(kvm: &Kvm, _: &Cpu, _: Topology) -> Result<(VmFd, Vcpus)> {
         ..Default::default()
     })?;
     drop_missed_ticks(&vm)?;
+    exit_without_event_windows(kvm, &vm)?;
     Ok((vm, Vcpus))
+}
+
+/// Has a vCPU exit, on a CPU that can, that for long lets no interrupt in: a
+/// guest could else keep the host off a CPU, as by an exception that never
+/// ends. KVM then goes on with it.
+fn exit_without_event_windows(kvm: &Kvm, vm: &VmFd) -> Result<()> {
+    if kvm.check_extension_raw(KVM_CAP_X86_NOTIFY_VMEXIT.into()) <= 0 {
+        return Ok(());
+    }
+    // How long is in the upper half: the least, to which the CPU adds what
+    // makes it safe.
+    let mut cap = kvm_enable_cap {
+        cap: KVM_CAP_X86_NOTIFY_VMEXIT,
+        ..Default::default()
+    };
+    cap.args[0] = KVM_X86_NOTIFY_VMEXIT_ENABLED.into();
+    vm.enable_cap(&cap)?;
+    Ok(())
 }
 
 /// Has the PIT not make up for ticks the guest was late to take, which only
@@ -147,6 +167,9 @@ pub(super) fn handle(exit: VcpuExit<'_>, bus: &Bus) -> Result<Handled> {
         VcpuExit::IoIn(port, data) => Exit::Access(bus.read_port(port, data), Access::Read),
         VcpuExit::IoOut(port, data) => Exit::Access(bus.write_port(port, data), Access::Write),
         VcpuExit::Shutdown => Exit::Stop(StopReason::Reset),
+        VcpuExit::Unsupported(KVM_EXIT_NOTIFY) => {
+            bail!("a vCPU let no interrupt in for too long, and its state is lost")
+        }
         exit => bail!("unhandled vCPU exit {exit:?}"),
     }))
 }

@@ -1,6 +1,8 @@
 use super::Rule::{self, Any};
 use super::{NONE, READ, WRITE, ioctl, kvm};
-use kvm_bindings::{kvm_cpuid2, kvm_fpu, kvm_msi, kvm_msrs, kvm_pit_config, kvm_regs, kvm_sregs};
+use kvm_bindings::{
+    kvm_cpuid2, kvm_enable_cap, kvm_fpu, kvm_msi, kvm_msrs, kvm_pit_config, kvm_regs, kvm_sregs,
+};
 use libc::{SYS_epoll_wait, SYS_lstat, SYS_open, SYS_poll, SYS_readlink, SYS_stat, SYS_unlink};
 use seccompiler::TargetArch;
 
@@ -15,6 +17,7 @@ const KVM_GET_MSRS: u32 = kvm::<kvm_msrs>(READ | WRITE, 0x88);
 const KVM_SET_MSRS: u32 = kvm::<kvm_msrs>(WRITE, 0x89);
 const KVM_SET_FPU: u32 = kvm::<kvm_fpu>(WRITE, 0x8d);
 const KVM_SET_CPUID2: u32 = kvm::<kvm_cpuid2>(WRITE, 0x90);
+const KVM_ENABLE_CAP: u32 = kvm::<kvm_enable_cap>(WRITE, 0xa3);
 const KVM_SIGNAL_MSI: u32 = kvm::<kvm_msi>(WRITE, 0xa5);
 
 pub(super) const TARGET: TargetArch = TargetArch::x86_64;
@@ -27,6 +30,7 @@ pub(super) const VMM: &[Rule] = &[
     ioctl(KVM_SET_TSS_ADDR),
     ioctl(KVM_CREATE_IRQCHIP),
     ioctl(KVM_CREATE_PIT2),
+    ioctl(KVM_ENABLE_CAP),
     ioctl(KVM_REINJECT_CONTROL),
     ioctl(KVM_SET_REGS),
     ioctl(KVM_GET_SREGS),
