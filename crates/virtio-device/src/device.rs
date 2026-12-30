@@ -36,6 +36,11 @@ pub trait VirtioDevice: Send + fmt::Debug {
     fn read_config(&self, _offset: u64, data: &mut [u8]) {
         data.fill(0);
     }
+    /// Changes when the device configuration does, but for what the driver
+    /// writes or asks for.
+    fn config_generation(&self) -> u8 {
+        0
+    }
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
     /// Starts the device on its queues, those the driver left disabled
     /// never having work; `workers` stop at reset.

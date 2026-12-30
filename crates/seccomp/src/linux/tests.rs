@@ -87,6 +87,14 @@ fn a_vcpu_maps_a_dma_buf() {
     assert!(!killed("a_vcpu_maps_a_dma_buf", Thread::Vcpu, call));
 }
 
+#[test]
+fn virtio_mem_lets_go_of_a_removed_device() {
+    // SAFETY: as above.
+    let call = || _ = unsafe { libc::syscall(SYS_ioctl, -1, IOMMU_DESTROY, 0) };
+    let name = "virtio_mem_lets_go_of_a_removed_device";
+    assert!(!killed(name, Thread::Mem, call));
+}
+
 /// The VMM did, when it opened the device.
 #[test]
 fn a_vcpu_makes_no_dma_buf() {
@@ -210,6 +218,7 @@ fn a_vcpu_spawns_every_worker() {
             Thread::Blk,
             Thread::Console,
             Thread::Iommu,
+            Thread::Mem,
             Thread::Net,
             Thread::NetSocket,
             Thread::NetCtrl,

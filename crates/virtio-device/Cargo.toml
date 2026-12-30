@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 disk-io.workspace = true
 event.workspace = true
+guest-ram.workspace = true
 libc.workspace = true
 log.workspace = true
 metrics.workspace = true
@@ -26,7 +27,6 @@ vm-memory.workspace = true
 vmm-sys-util.workspace = true
 
 [dev-dependencies]
-guest-ram.workspace = true
 pci-testing.workspace = true
 proptest.workspace = true
 virtio-testing.workspace = true

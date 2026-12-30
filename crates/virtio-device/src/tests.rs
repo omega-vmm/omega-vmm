@@ -13,7 +13,7 @@ use super::{
 use metrics::Value;
 use pci::Bdf;
 use pci::config_space::PortType;
-use pci::dma::{Mapping, Requester};
+use pci::dma::{Mapping, Ram, Requester};
 use pci::{Access, ConfigRequest, Msis, recording_msi_sender};
 use pci_fabric::PciDevice;
 use pci_spec::{CMD_MEM, COMMAND};
@@ -64,7 +64,7 @@ pub(crate) struct Bench {
 }
 
 /// `len` bytes of the device's addresses from `iova(at)`, at `gpa`.
-const fn mapping(at: u64, len: u64, gpa: u64) -> Mapping {
+pub(crate) const fn mapping(at: u64, len: u64, gpa: u64) -> Mapping {
     Mapping {
         iova: iova(at),
         len,
@@ -74,7 +74,7 @@ const fn mapping(at: u64, len: u64, gpa: u64) -> Mapping {
 }
 
 impl Bench {
-    fn new(dev: Box<dyn VirtioDevice>) -> Self {
+    pub(crate) fn new(dev: Box<dyn VirtioDevice>) -> Self {
         let mem =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
         let bench = Self::with_ram(dev, &mem, mem.clone());
@@ -83,9 +83,9 @@ impl Bench {
     }
 
     /// The device reaches `ram`, and the driver `mem`.
-    pub(crate) fn with_ram(
+    pub(crate) fn with_ram<R: Into<Ram>>(
         dev: Box<dyn VirtioDevice>,
-        ram: &GuestMemoryMmap,
+        ram: R,
         mem: GuestMemoryMmap,
     ) -> Self {
         let (msi_sender, msis) = recording_msi_sender();
@@ -107,7 +107,7 @@ impl Bench {
         }
     }
 
-    fn requester(&self) -> Arc<Requester> {
+    pub(crate) fn requester(&self) -> Arc<Requester> {
         let mut requesters = Vec::new();
         self.dev.requesters(Bdf::new(0, 0, 0), &mut requesters);
         requesters.remove(0).1
@@ -298,7 +298,7 @@ fn totals(d: &Driver<Bench>, name: &str) -> Vec<u64> {
     (out.iter().filter(|c| c.name.starts_with(name)))
         .filter_map(|c| match c.value {
             Value::Total(n) => Some(n),
-            Value::Durations(_) => None,
+            Value::Level(_) | Value::Durations(_) => None,
         })
         .collect()
 }
@@ -871,7 +871,7 @@ mod blk_device {
         let requests: Vec<u64> = (counts.iter())
             .filter_map(|c| match &c.value {
                 Value::Durations(d) => Some(d.counts.iter().sum()),
-                Value::Total(_) => None,
+                Value::Total(_) | Value::Level(_) => None,
             })
             .collect();
         assert_eq!(

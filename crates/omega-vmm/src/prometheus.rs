@@ -30,6 +30,7 @@ impl Metrics {
         for metric in devices.chunk_by(|a, b| a.name == b.name) {
             let kind = match metric[0].value {
                 Value::Total(_) => "counter",
+                Value::Level(_) => "gauge",
                 Value::Durations(_) => "histogram",
             };
             out.metric(metric[0].name, kind);
@@ -41,7 +42,7 @@ impl Metrics {
             {
                 let labels = text(labels);
                 match value {
-                    Value::Total(n) => out.sample(name, &labels, n),
+                    Value::Total(n) | Value::Level(n) => out.sample(name, &labels, n),
                     Value::Durations(d) => out.durations(name, &labels, d),
                 }
             }

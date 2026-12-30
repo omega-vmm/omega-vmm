@@ -104,6 +104,23 @@ impl Ram {
         (self.hotplug.as_ref()).map_or(0, |h| h.plugged.load(Ordering::Acquire))
     }
 
+    /// Where memory is plugged in.
+    pub fn plugged_ranges(&self) -> Vec<Range<u64>> {
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        if let Some(h) = &self.hotplug {
+            let state = h.state.lock().unwrap();
+            for (n, _) in (0_u64..).zip(&state.plugged).filter(|(_, p)| **p) {
+                let start = h.region.start + n * h.block_size;
+                let end = start + h.block_size;
+                match ranges.last_mut() {
+                    Some(last) if last.end == start => last.end = end,
+                    _ => ranges.push(start..end),
+                }
+            }
+        }
+        ranges
+    }
+
     /// How many bytes of `range`, which is of whole blocks of the hot-plug
     /// region, are plugged in.
     pub fn plugged_in(&self, range: &Range<u64>) -> u64 {

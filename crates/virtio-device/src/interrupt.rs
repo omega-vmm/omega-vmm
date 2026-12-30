@@ -66,9 +66,13 @@ impl Interrupt {
         let bit = VIRTIO_CONFIG_S_NEEDS_RESET as u8;
         if self.0.needs_reset.swap(bit, Ordering::AcqRel) == 0 {
             self.0.resets_needed.add(1);
-            self.0.isr.fetch_or(ISR_CONFIG as u8, Ordering::AcqRel);
-            self.send(self.0.config_vector.load(Ordering::Acquire));
+            self.config_changed();
         }
+    }
+
+    pub(crate) fn config_changed(&self) {
+        self.0.isr.fetch_or(ISR_CONFIG as u8, Ordering::AcqRel);
+        self.send(self.0.config_vector.load(Ordering::Acquire));
     }
 
     fn send(&self, vector: u16) {
