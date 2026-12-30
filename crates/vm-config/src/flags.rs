@@ -291,7 +291,7 @@ fn disk(s: &str) -> Result<Placed> {
         readonly: on_off(&mut o, "readonly")?,
         direct: on_off(&mut o, "direct")?,
         queues: number(&mut o, "queues")?,
-        serial: o.remove("serial").map(String::from),
+        serial: o.remove("serial").map(str::parse).transpose()?,
     });
     Ok(Placed::new(device, &mut o))
 }
@@ -392,6 +392,7 @@ mod tests {
         assert!(err("--switch id=s,ports=2,port=1").contains("unknown option \"port\""));
         assert!(err("--switch id=s").contains("ports= is required"));
         assert!(err("--vfio-user bus=x").contains("socket= is required"));
+        assert!(err("--disk path=d,serial=123456789012345678901").contains("up to 20 bytes"));
     }
 
     #[test]
@@ -488,7 +489,7 @@ mod tests {
             readonly: true,
             direct: true,
             queues: None,
-            serial: Some("0001".into()),
+            serial: Some("0001".parse().unwrap()),
         });
         let rp = Device::RootPort(RootPort {
             id: "rp0".into(),

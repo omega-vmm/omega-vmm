@@ -18,8 +18,8 @@ mod vm;
 pub use console::ConsoleOutput;
 pub use cpus::Cpus;
 pub use device::{
-    Device, Disk, Fs, FsTag, Net, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock, Wire,
-    port_id,
+    Device, Disk, DiskSerial, Fs, FsTag, Net, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser,
+    Vsock, Wire, port_id,
 };
 pub use mac::Mac;
 pub use memory::{Memory, MemoryHotplug, MemoryRequest, NO_FS};

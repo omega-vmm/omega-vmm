@@ -1,4 +1,4 @@
-use crate::{CpuList, Cpus, FsTag, Mac, Size};
+use crate::{CpuList, Cpus, DiskSerial, FsTag, Mac, Size};
 use serde::{Deserialize, Serialize};
 
 /// Serializes each type as the string its `Display` writes, and
@@ -21,4 +21,4 @@ macro_rules! serde_string {
     )*};
 }
 
-serde_string!(Cpus, CpuList, FsTag, Mac, Size);
+serde_string!(Cpus, CpuList, DiskSerial, FsTag, Mac, Size);
