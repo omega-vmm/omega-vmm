@@ -5,9 +5,9 @@ use pci_fabric::routing::{AcsViolation, Bridge, Node, Routing};
 use pci_spec::acs;
 use pci_spec::aer::Severity;
 use pci_spec::ats::Translation;
-use pcie_link::Upstream;
 use pcie_link::tlp::DeviceRequest;
 use pcie_link::{Addr, Message, ROOT};
+use pcie_link::{Route, Upstream};
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::RwLock;
@@ -370,6 +370,42 @@ impl Walker for Ats {
     }
 }
 
+/// The link is up before the device is in the hierarchy.
+#[test]
+fn a_device_reaches_nothing_before_it_is_in_the_hierarchy() {
+    let mut up = router(&ram(), BTreeMap::new());
+    for addr in [DMA, *MSI.start()] {
+        let write = DeviceRequest::Write {
+            requester: EP,
+            addr,
+            data: vec![1; 4],
+            translated: false,
+        };
+        let route = up.route(&write);
+        assert!(matches!(
+            route,
+            Route::Rejected(CplStatus::UnsupportedRequest)
+        ));
+    }
+}
+
+/// What the requests of a device yet to be made reach.
+fn router(ram: &GuestMemoryMmap, functions: BTreeMap<u8, dma::Memory>) -> Router {
+    Router {
+        device: Arc::default(),
+        routing: Arc::default(),
+        functions: Arc::new(RwLock::new(functions)),
+        translated: dma::memory(ram),
+        ram: ram.clone(),
+        msi_sender: recording_msi_sender().0,
+        msi: MSI,
+        errors: Arc::default(),
+        events: Box::new(|_| ()),
+        serving: Arc::default(),
+        in_flight: None,
+    }
+}
+
 #[test]
 fn translations_come_from_the_functions_mappings() {
     let ram = ram();
@@ -383,20 +419,7 @@ fn translations_come_from_the_functions_mappings() {
         perm: Permissions::Read,
     };
     requester.set([mapping]);
-    let (msi_sender, _) = recording_msi_sender();
-    let mut up = Router {
-        device: Arc::default(),
-        routing: Arc::default(),
-        functions: Arc::new(RwLock::new(BTreeMap::from([(0, mem)]))),
-        translated: dma::memory(&ram),
-        ram: ram.clone(),
-        msi_sender,
-        msi: MSI,
-        errors: Arc::default(),
-        events: Box::new(|_| ()),
-        serving: Arc::default(),
-        in_flight: None,
-    };
+    let mut up = router(&ram, BTreeMap::from([(0, mem)]));
     let mut b = [0; 4];
     assert_eq!(up.translate(EP, 0x10_1000, true), None, "no ATS");
     assert!(!up.read_translated(EP, 0x5000, &mut b));
