@@ -5,22 +5,27 @@ use iommufd_bindings::{
     iommufd_ioas_map_flags_IOMMU_IOAS_MAP_WRITEABLE as WRITEABLE,
 };
 use iommufd_ioctls::IommuFd;
+use log::warn;
 use pci::dma::{Mapper, Mapping};
 use pci_spec as spec;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
-use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
+use vfio_bindings::bindings::vfio::{
+    VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, VFIO_PCI_CONFIG_REGION_INDEX as CONFIG,
+    vfio_irq_set,
+};
 use vfio_ioctls::{DmaMapFlags, VfioDevice, VfioIommufd};
 use vm_memory::{FileOffset, MmapRegion, Permissions};
-use vmm_sys_util::eventfd::EventFd;
+use vmm_sys_util::ioctl::ioctl_with_ptr;
 
-/// `_IO` of VFIO's request 11, which `vfio_bindings` leaves out.
+/// `_IO` of VFIO's requests 10 and 11, which `vfio_bindings` leaves out.
+const VFIO_DEVICE_SET_IRQS: libc::c_ulong = 0x3b6e;
 const VFIO_DEVICE_RESET: libc::Ioctl = 0x3b6f;
 
 /// A function on this host, bound to vfio-pci, without its VFs.
@@ -121,15 +126,12 @@ impl Vfio for Host {
         if fds.is_empty() {
             return self.device.disable_irq(index).map_err(io::Error::other);
         }
-        let fds = (fds.iter())
-            .map(|fd| {
-                let fd = fd.try_clone_to_owned()?;
-                // SAFETY: a new descriptor for the caller's eventfd, which
-                // the `EventFd` owns.
-                Ok(unsafe { EventFd::from_raw_fd(fd.into_raw_fd()) })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        (self.device.enable_irq(index, fds.iter().collect())).map_err(io::Error::other)
+        let given = as_many_as_there_are(fds, |fds| enable_irqs(&self.device, index, fds))?;
+        if given < fds.len() {
+            let wanted = fds.len();
+            warn!("the host has {given} of {wanted} interrupts to give: the rest are lost");
+        }
+        Ok(())
     }
 
     /// Its DMA stops first: not every function can be reset, and Linux gives
@@ -153,6 +155,42 @@ impl Vfio for Host {
 
     fn dma_bufs(&self, index: u32) -> Vec<DmaBuf> {
         dma_buf::export(&self.device, index)
+    }
+}
+
+/// Has `device` signal `fds`, one for each vector of interrupt `index`. If the
+/// host has fewer vectors to give, none is enabled, and this is how many it
+/// has; otherwise 0.
+fn enable_irqs(device: &VfioDevice, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    // A `vfio_irq_set`, and the descriptors after it.
+    let head = size_of::<vfio_irq_set>() as u32;
+    let mut set = vec![
+        head + size_of_val(fds) as u32,
+        VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+        index,
+        0,
+        fds.len() as u32,
+    ];
+    set.extend(fds.iter().map(|fd| fd.as_raw_fd().cast_unsigned()));
+    // SAFETY: the kernel reads as many bytes as the first field says, which
+    // `set` has, and keeps no descriptor.
+    let result = unsafe { ioctl_with_ptr(device, VFIO_DEVICE_SET_IRQS, set.as_ptr()) };
+    usize::try_from(result).map_err(|_| io::Error::last_os_error())
+}
+
+/// Has `enable`, which is as `enable_irqs`, enable the most of `all` that it
+/// can; how many.
+fn as_many_as_there_are<T>(
+    all: &[T],
+    mut enable: impl FnMut(&[T]) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut n = all.len();
+    loop {
+        match enable(&all[..n])? {
+            0 => return Ok(n),
+            fewer if fewer < n => n = fewer,
+            _ => return Err(io::Error::other("the host enables no interrupts")),
+        }
     }
 }
 
@@ -226,5 +264,30 @@ impl Mapper for Dma {
             iova: m.iova,
         };
         (self.iommufd.iommufd().map_iommu_ioas_file(&map)).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of `wanted` vectors a host enables that has as many to give
+    /// as `has` says, each time it is asked.
+    fn enabled(wanted: usize, has: &[usize]) -> io::Result<usize> {
+        let mut has = has.iter();
+        as_many_as_there_are(&vec![(); wanted], |asked| {
+            let has = *has.next().unwrap();
+            Ok(if asked.len() <= has { 0 } else { has })
+        })
+    }
+
+    #[test]
+    fn a_host_short_of_vectors_gives_what_it_has() {
+        assert_eq!(enabled(8, &[8]).unwrap(), 8);
+        assert_eq!(enabled(8, &[4, 4]).unwrap(), 4);
+        // Another device took some in between.
+        assert_eq!(enabled(8, &[4, 2, 2]).unwrap(), 2);
+        let refuses = |_: &[()]| Err(io::ErrorKind::InvalidInput.into());
+        assert!(as_many_as_there_are(&[(); 8], refuses).is_err());
     }
 }
