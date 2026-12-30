@@ -91,6 +91,7 @@ impl VirtioDevice for Console {
 struct Port {
     rx: Virtqueue,
     tx: Virtqueue,
+    /// None once it has ended.
     input: Option<Arc<PipeReader>>,
     out: Output,
     /// Input waits for receive buffers.
@@ -103,11 +104,19 @@ impl Port {
             return;
         };
         let mut starved = false;
+        let mut ended = false;
         self.rx.guard(|vq| {
             while let Some(chain) = vq.pop()? {
                 let mut buf = vec![0; chain.writable_len().min(CHUNK) as usize];
+                if buf.is_empty() {
+                    vq.add_used(chain.head, 0)?;
+                    continue;
+                }
                 let n = match (&*input).read(&mut buf) {
-                    Ok(0) => 0,
+                    Ok(0) => {
+                        ended = true;
+                        0
+                    }
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
                     Err(e) => {
@@ -125,7 +134,11 @@ impl Port {
             starved = readable(&*input) && !vq.notifications(true)?;
             vq.signal()
         });
-        if starved != self.starved {
+        if ended {
+            // It would be readable for ever.
+            poll.watch(&*input, INPUT, EventSet::empty());
+            self.input = None;
+        } else if starved != self.starved {
             let events = if starved {
                 EventSet::empty()
             } else {
@@ -176,6 +189,6 @@ impl Handler for Port {
 
     fn idle(&self) -> bool {
         let input = self.input.as_deref().is_some_and(readable);
-        !(self.tx.kicked() || input && self.rx.kicked())
+        !(self.tx.kicked() || input && (self.rx.kicked() || !self.starved))
     }
 }
