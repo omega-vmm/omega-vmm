@@ -47,8 +47,13 @@ const MSIX_TABLE: Location = Location {
 
 const MSIX_PBA: Location = Location {
     bar: 0,
-    offset: 0x5000,
+    offset: 0x7000,
 };
+
+/// A tap has up to 255 pairs of queues; then there is the control queue,
+/// and the vector for changes of the configuration.
+const VECTORS_MAX: u64 = 2 * 255 + 2;
+const _: () = assert!(MSIX_TABLE.offset + 16 * VECTORS_MAX <= MSIX_PBA.offset);
 
 /// A queue as the driver sets it up in the common configuration.
 #[derive(Clone, Copy, Debug, Default)]
