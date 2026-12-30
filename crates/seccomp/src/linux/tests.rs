@@ -69,6 +69,19 @@ fn an_ioctl_not_listed_kills() {
     assert!(killed("an_ioctl_not_listed_kills", Thread::Net, call));
 }
 
+/// As when it stops, whichever C library it has.
+#[test]
+fn the_vmm_restores_the_terminal() {
+    let call = || {
+        for request in [TCGETS as u32, TCGETS2, TCSETS as u32, TCSETS2] {
+            // SAFETY: an ioctl on a descriptor that is not open fails.
+            unsafe { libc::syscall(SYS_ioctl, -1, request, 0) };
+        }
+    };
+    let name = "the_vmm_restores_the_terminal";
+    assert!(!killed(name, Thread::Vmm, call));
+}
+
 #[test]
 fn the_vmm_sets_up_devices() {
     let call = || {
