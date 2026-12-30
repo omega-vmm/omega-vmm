@@ -1,10 +1,15 @@
-//! Hiding the capabilities of the VFs a PF's SR-IOV enables.
+//! Hiding the capabilities of a function that the guest cannot use.
 
 use pci_spec as spec;
 use std::collections::BTreeMap;
 
-/// Extended capabilities of the functions a PF's SR-IOV enables.
-const HIDDEN: [u16; 2] = [spec::EXT_CAP_SRIOV, spec::EXT_CAP_VF_REBAR];
+/// Those of the VFs that a PF's SR-IOV enables, and Resizable BAR: VFIO drops
+/// what is written to it, and a driver would go on as if a BAR had grown.
+const HIDDEN: [u16; 3] = [
+    spec::EXT_CAP_SRIOV,
+    spec::EXT_CAP_VF_REBAR,
+    spec::EXT_CAP_REBAR,
+];
 
 /// The extended capability headers, by offset, that skip the hidden
 /// capabilities; one at 0x100, where the list must start, becomes a null
@@ -60,7 +65,8 @@ mod tests {
         let headers = unlinked(config(&[
             (0x100, aer, 0x140),
             (0x140, spec::EXT_CAP_SRIOV, 0x180),
-            (0x180, spec::EXT_CAP_VF_REBAR, 0x1c0),
+            (0x180, spec::EXT_CAP_VF_REBAR, 0x1a0),
+            (0x1a0, spec::EXT_CAP_REBAR, 0x1c0),
             (0x1c0, aer, 0),
         ]));
         let want = [(0x100, header(aer, 0x1c0)), (0x1c0, header(aer, 0))];

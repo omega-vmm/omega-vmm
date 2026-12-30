@@ -89,5 +89,7 @@ pub const EXT_CAP_ARI: u16 = 0x0e;
 pub const EXT_CAP_ATS: u16 = 0x0f;
 /// Extended Capability ID: Single Root I/O Virtualization.
 pub const EXT_CAP_SRIOV: u16 = 0x10;
+/// Extended Capability ID: Resizable BAR.
+pub const EXT_CAP_REBAR: u16 = 0x15;
 /// Extended Capability ID: VF Resizable BAR.
 pub const EXT_CAP_VF_REBAR: u16 = 0x24;

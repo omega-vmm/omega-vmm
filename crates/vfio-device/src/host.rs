@@ -20,7 +20,7 @@ use vmm_sys_util::eventfd::EventFd;
 
 /// A function on this host, bound to vfio-pci, without its VFs.
 ///
-/// Configuration space skips its SR-IOV and VF Resizable BAR capabilities.
+/// Configuration space skips its SR-IOV and Resizable BAR capabilities.
 /// Its DMA reaches what the VMM maps into its I/O address space: all of RAM
 /// and the BARs of others like it, or what the guest's IOMMU maps of them.
 pub struct Host {
