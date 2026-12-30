@@ -3,7 +3,7 @@
 
 use crate::{Op, SECTOR, zeroes};
 use io_uring::register::Restriction;
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{IoUring, SubmissionQueue, Submitter, opcode, squeue, types};
 pub(crate) use libc::O_DIRECT;
 use libc::iovec;
 use log::warn;
@@ -16,6 +16,8 @@ use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 /// The most bytes to ask of one system call, which may do less.
 pub const LEN_MAX: u64 = i64::MAX as u64;
@@ -228,13 +230,13 @@ impl Ring {
 
     /// Starts the requests queued.
     pub fn submit(&mut self) {
-        if let Err(e) = self.uring.submit() {
-            warn!("io_uring: {e}");
-        }
+        let (submitter, mut queue, _) = self.uring.split();
+        submit(&submitter, &mut queue);
     }
 
     /// Waits until a request, or a part of one, is done.
-    pub fn wait(&self) -> io::Result<()> {
+    pub fn wait(&mut self) -> io::Result<()> {
+        self.submit();
         self.uring.submit_and_wait(1).map(|_| ())
     }
 
@@ -258,12 +260,37 @@ impl Ring {
                 ranges.remove(&at);
                 return Some((at, -libc::EAGAIN));
             }
-            queue.sync();
-            if let Err(e) = submitter.submit() {
-                warn!("io_uring: {e}");
-            }
+            submit(&submitter, &mut queue);
             None
         })
+    }
+}
+
+/// Has the kernel take all of `queue`. It stops at a request that fails as it
+/// starts, which is done, and takes none while it has no memory for them:
+/// nothing else would have it take the rest.
+fn submit(submitter: &Submitter<'_>, queue: &mut SubmissionQueue<'_>) {
+    const RETRY: Duration = Duration::from_millis(1);
+    let mut warned = false;
+    loop {
+        queue.sync();
+        if queue.is_empty() {
+            return;
+        }
+        match submitter.submit() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                if !warned {
+                    warn!("io_uring: {e}");
+                    warned = true;
+                }
+                if ![Some(libc::EAGAIN), Some(libc::EBUSY)].contains(&e.raw_os_error()) {
+                    return;
+                }
+                thread::sleep(RETRY);
+            }
+        }
     }
 }
 
@@ -328,6 +355,22 @@ mod tests {
         ring.submit_and_wait(1).unwrap();
         let result = ring.completion().next().unwrap().result();
         assert_eq!(result, -libc::EACCES);
+    }
+
+    /// The kernel stops at the first of these, which the ring may not do.
+    #[test]
+    fn a_request_that_fails_as_it_starts_holds_up_no_other() {
+        let mut ring = Ring::new(4).unwrap();
+        let socket = opcode::Socket::new(libc::AF_INET, libc::SOCK_STREAM, 0).build();
+        for at in 0..4 {
+            let entry = socket.clone().user_data(at);
+            // SAFETY: the entry points to nothing.
+            unsafe { ring.uring.submission().push(&entry) }.unwrap();
+        }
+        ring.submit();
+        assert!(ring.uring.submission().is_empty());
+        let done: Vec<_> = ring.completion().collect();
+        assert_eq!(done, [0, 1, 2, 3].map(|at| (at, -libc::EACCES)));
     }
 
     /// tmpfs frees blocks but has no `FALLOC_FL_ZERO_RANGE`.
