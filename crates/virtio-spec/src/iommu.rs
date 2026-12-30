@@ -8,6 +8,7 @@
 pub const F_INPUT_RANGE: u32 = 0;
 pub const F_MAP_UNMAP: u32 = 2;
 pub const F_PROBE: u32 = 4;
+pub const F_MMIO: u32 = 5;
 pub const F_BYPASS_CONFIG: u32 = 6;
 
 /// struct `virtio_iommu_config`: each field's offset.
