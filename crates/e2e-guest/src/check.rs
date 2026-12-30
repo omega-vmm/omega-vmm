@@ -20,11 +20,6 @@ where
     Ok(())
 }
 
-/// Asks the host for step `name`.
-pub fn step(name: &str) {
-    println!("{}", Line::Step(name));
-}
-
 /// Waits up to 20 s for `done`: hot-plug takes 5.
 pub fn until<F: FnMut() -> bool>(what: &str, mut done: F) -> Result<()> {
     for _ in 0..200 {
