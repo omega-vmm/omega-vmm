@@ -7,7 +7,7 @@
 //! one thing, in `frame`s: a `Call` first, then what the `Request` says
 //! follows, and an `Answer` last. Nothing but a connection's own request
 //! ends with it: a process goes on, and another connection can take up its
-//! output where the last left off.
+//! output where the last left off, unless it was started `attached`.
 //!
 //! What the guest can reach through the agent is nothing: it only answers.
 
@@ -25,7 +25,7 @@ pub const PORT: u32 = 9000;
 
 /// The version of all this. The agent refuses a client of another: it may be
 /// in an image older than the client.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// How a connection begins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +85,9 @@ pub struct Start {
     pub user: Option<User>,
     /// Whether it has an input, for `Request::Input`, or an empty one.
     pub stdin: bool,
+    /// Whether to kill it, and those it started, once a connection that
+    /// follows its output ends before it does: as when a terminal closes.
+    pub attached: bool,
     /// When to kill it and those it started.
     pub timeout_ms: Option<u64>,
 }

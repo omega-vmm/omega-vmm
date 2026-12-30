@@ -53,6 +53,7 @@ impl Processes {
 pub(crate) struct Process {
     /// Its process group's too.
     pid: libc::pid_t,
+    pub attached: bool,
     /// None once it is closed.
     pub stdin: Mutex<Option<ChildStdin>>,
     stdout: File,
@@ -83,6 +84,7 @@ impl Process {
             env,
             user,
             stdin,
+            attached,
             timeout_ms,
         } = start;
         let (program, args) = (command.split_first())
@@ -107,6 +109,7 @@ impl Process {
         let mut child = command.spawn()?;
         let process = Arc::new(Self {
             pid: child.id().cast_signed(),
+            attached: *attached,
             stdin: Mutex::new(child.stdin.take()),
             stdout,
             stderr,

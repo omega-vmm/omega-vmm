@@ -193,6 +193,42 @@ fn a_signal_and_a_timeout_end_all_a_process_started() {
 }
 
 #[test]
+fn an_attached_process_ends_with_who_follows_it() {
+    let (_guest, mut client) = Guest::with_agent();
+    let start = |attached| Start {
+        attached,
+        ..sh("sleep 60 & echo up; wait")
+    };
+    let (attached, other) = (start(true), start(false));
+    let attached = client.start(attached).unwrap();
+    let other = client.start(other).unwrap();
+    let peek = |client: &Client, process| {
+        let mut out = Vec::new();
+        let status = client.peek(process, [0, 0], &mut out, &mut Vec::new());
+        (status.unwrap(), out)
+    };
+    // One that only looks may go.
+    while peek(&client, attached).1.is_empty() {}
+    assert_eq!(peek(&client, attached).0, Status::Running);
+
+    client.set_patience(Some(Duration::from_millis(100)));
+    for process in [attached, other] {
+        let cut = client.follow(process, [0, 0], &mut Vec::new(), &mut Vec::new());
+        assert_eq!(lost(cut), "no answer in time");
+    }
+    client.set_patience(Some(Duration::from_secs(20)));
+    let began = Instant::now();
+    while peek(&client, attached).0 == Status::Running {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(peek(&client, attached).0, Status::Killed(9));
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(peek(&client, other).0, Status::Running);
+    client.signal(other, 9).unwrap();
+}
+
+#[test]
 fn the_output_of_the_last_processes_is_kept() {
     let (_guest, client) = Guest::with_agent();
     let first = client.start(sh("echo 1")).unwrap();
@@ -274,7 +310,7 @@ fn another_version_is_refused() {
     };
     let answer = String::from_utf8(answer).unwrap();
     assert!(
-        answer.contains("version 1, and its client of 99"),
+        answer.contains("version 2, and its client of 99"),
         "{answer}"
     );
 }
