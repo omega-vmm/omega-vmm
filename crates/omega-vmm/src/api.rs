@@ -121,13 +121,17 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
     let fabric = &vmm.fabric;
     let path: Vec<&str> = url.trim_matches('/').split('/').collect();
     let reply = match (method, path.as_slice()) {
-        ("GET", ["v1", "vm"]) => Ok((
-            200,
-            json(vm_config::Vm {
+        ("GET", ["v1", "vm"]) => {
+            let vm = vm_config::Vm {
                 pci: fabric.config(),
                 ..vmm.vm.clone()
-            }),
-        )),
+            };
+            // A path of the kernel's may be one that JSON cannot give.
+            match serde_json::to_value(vm) {
+                Ok(vm) => Ok((200, vm)),
+                Err(e) => return error(500, e),
+            }
+        }
         ("GET", ["v1", "vm", "memory"]) => vmm.memory().map(|m| (200, json(m))),
         ("PUT", ["v1", "vm", "memory"]) => serde_json::from_str::<MemoryRequest>(body)
             .map_err(|e| Error::Invalid(e.into()))
@@ -188,6 +192,7 @@ mod tests {
     use pci::recording_msi_sender;
     use seccomp::Seccomp;
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -263,6 +268,16 @@ mod tests {
                    "state": "empty", "device": null})
         );
         assert_eq!(vmm.fabric.port("rp0").unwrap().state, State::Empty);
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_an_error() {
+        let mut vmm = setup();
+        vmm.vm.kernel = std::ffi::OsStr::from_bytes(b"vmlinuz-\xff").into();
+        let (status, body) = handle(&vmm, "GET", "/v1/vm", "");
+        assert_eq!(status, 500);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]
