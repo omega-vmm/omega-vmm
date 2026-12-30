@@ -253,9 +253,37 @@ pub struct Disk {
     /// One per vCPU, up to 16, if not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queues: Option<NonZeroU8>,
-    /// What the guest reads as its serial number, up to 20 bytes.
+    /// What the guest reads as its serial number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial: Option<String>,
+    pub serial: Option<DiskSerial>,
+}
+
+/// The serial number of a disk: up to 20 bytes, none of them 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSerial(String);
+
+impl DiskSerial {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for DiskSerial {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            s.len() <= 20 && !s.contains('\0'),
+            "serial {s:?} is not of up to 20 bytes, without a 0"
+        );
+        Ok(Self(s.into()))
+    }
+}
+
+impl fmt::Display for DiskSerial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// virtio-fs, served over vhost-user, as by virtiofsd.

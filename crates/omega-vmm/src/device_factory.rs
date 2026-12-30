@@ -167,7 +167,7 @@ impl DeviceFactory {
                     readonly: d.readonly,
                     direct: d.direct,
                     queues: d.queues.map_or(self.disk_queues, NonZeroU8::get),
-                    serial: d.serial.clone().unwrap_or_default(),
+                    serial: d.serial.as_ref().map_or(String::new(), ToString::to_string),
                 };
                 self.virtio(Box::new(Blk::new(blk)?), kind)?
             }
