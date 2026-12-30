@@ -29,7 +29,6 @@ const TYPE_OF_LOADER: usize = 0x210;
 const RAMDISK_IMAGE: usize = 0x218;
 const RAMDISK_SIZE: usize = 0x21c;
 const CMD_LINE_PTR: usize = 0x228;
-const CMDLINE_SIZE: usize = 0x238;
 
 /// Loads the kernel, initramfs and command line; returns the entry point.
 pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
@@ -42,8 +41,10 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
     let file = std::fs::read(linux.kernel).with_context(|| path.to_string())?;
     let kernel = BzImage::parse(&file, HIMEM).with_context(|| format!("loading {path}"))?;
     ensure!(
-        mem.write_slice(kernel.code, GuestAddress(kernel.start))
-            .is_ok(),
+        kernel.end <= ram[0].end
+            && mem
+                .write_slice(kernel.code, GuestAddress(kernel.start))
+                .is_ok(),
         "{path} does not fit in the VM's memory"
     );
 
@@ -51,11 +52,11 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
         cmdline.bytes().all(|b| matches!(b, b' '..=b'~')),
         "the command line has more than printable ASCII"
     );
+    let cmdline_max = kernel.cmdline_max.min(CMDLINE_MAX - 1);
     ensure!(
-        cmdline.len() < CMDLINE_MAX,
-        "a command line of {} bytes: Linux takes up to {}",
-        cmdline.len(),
-        CMDLINE_MAX - 1
+        cmdline.len() <= cmdline_max,
+        "a command line of {} bytes: Linux takes up to {cmdline_max}",
+        cmdline.len()
     );
     mem.write_slice(&[cmdline.as_bytes(), b"\0"].concat(), GuestAddress(CMDLINE))?;
 
@@ -65,7 +66,6 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
     set(ACPI_RSDP_ADDR, &rsdp.to_le_bytes());
     set(TYPE_OF_LOADER, &[0xff]);
     set(CMD_LINE_PTR, &(CMDLINE as u32).to_le_bytes());
-    set(CMDLINE_SIZE, &(cmdline.len() as u32 + 1).to_le_bytes());
     if !linux.initramfs.is_empty() {
         let initramfs = Initramfs::open(linux.initramfs)?;
         let len = initramfs.len;

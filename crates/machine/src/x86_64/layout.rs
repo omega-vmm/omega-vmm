@@ -10,6 +10,7 @@ pub const PDPT: u64 = 0xa000;
 /// Four page directories map the first 4 GiB.
 pub const PD: u64 = 0xb000;
 pub const CMDLINE: u64 = 0x20000;
+/// Room for a command line and its NUL.
 pub const CMDLINE_MAX: usize = 4096;
 pub const EBDA: u64 = 0x9fc00;
 pub const ACPI: Range<u64> = 0xe0000..RESET_VECTOR;
