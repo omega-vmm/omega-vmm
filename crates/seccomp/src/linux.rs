@@ -66,6 +66,10 @@ const TUNSETOFFLOAD: u32 = 0x4004_54d0;
 const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
 const TUNSETQUEUE: u32 = 0x4004_54d9;
 
+/// What glibc makes of `tcgetattr`, `isatty` and `tcsetattr` from 2.42 on.
+const TCGETS2: u32 = 0x802c_542a;
+const TCSETS2: u32 = 0x402c_542b;
+
 /// A system call allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
@@ -200,7 +204,9 @@ const VMM: &[Rule] = &[
     ioctl(KVM_IRQFD),
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
+    ioctl(TCGETS2),
     ioctl(TCSETS as u32),
+    ioctl(TCSETS2),
     ioctl(TIOCGWINSZ as u32),
     ioctl(TUNSETIFF),
     ioctl(TUNSETVNETHDRSZ),
