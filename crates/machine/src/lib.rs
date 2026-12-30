@@ -28,7 +28,7 @@ pub use bus::{Bus, Labels, Target};
 pub use device::{OnMmio, OnPorts, Parts, PlatformDevice, Region};
 pub use line::Line;
 pub use linux::Linux;
-pub use machine::{Machine, mmio64};
+pub use machine::{Machine, hotplug_region, mmio64};
 pub use serial::{SerialDevice, SerialInput};
 pub use stop::{Stop, StopReason};
 pub use x86_64::X86_64;

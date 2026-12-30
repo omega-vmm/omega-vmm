@@ -15,6 +15,8 @@ const REMOTE: u8 = 20;
 pub struct Node {
     pub cpus: Vec<u8>,
     pub memory: Vec<Range<u64>>,
+    /// Where memory may be plugged in.
+    pub hotplug: Option<Range<u64>>,
     pub distances: Vec<u8>,
 }
 
@@ -75,6 +77,7 @@ pub fn nodes<T: Topology>(
         nodes.push(Node {
             cpus: n.cpus.0.clone(),
             memory,
+            hotplug: None,
             distances,
         });
     }
