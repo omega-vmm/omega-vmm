@@ -59,8 +59,8 @@ impl Client {
         Ok(process)
     }
 
-    /// Runs a process until it is done. It is `attached`: it does not
-    /// outlast this.
+    /// Runs a process until it is done. It is `attached`: once this follows
+    /// its output, it does not outlast it.
     pub fn run(&self, start: Start) -> Result<Output> {
         let start = Start {
             attached: true,

@@ -61,7 +61,7 @@ pub enum Request {
     Read(PathBuf),
     /// The data frames that follow, up to an empty one, are what the file is
     /// to have in place of what it has. If given, `mode` is its permissions
-    /// after; `Reply::Done`.
+    /// before it has any of them; `Reply::Done`.
     Write { path: PathBuf, mode: Option<u32> },
     /// The names in a directory, sorted; `Reply::Names`.
     List(PathBuf),

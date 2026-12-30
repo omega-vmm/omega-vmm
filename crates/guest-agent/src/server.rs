@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -186,19 +186,29 @@ fn read(mut file: File, path: &Path, connection: &mut UnixStream) -> io::Result<
 }
 
 /// Writes the frames that follow to `path`, each in one write if it can be,
-/// as an attribute in sysfs takes its value.
+/// as an attribute in sysfs takes its value. It has `mode` before any data,
+/// for no one to read what they may not.
 fn write(path: &Path, mode: Option<u32>, connection: &mut UnixStream) -> io::Result<Answer> {
-    let mut file = match File::create(path) {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    let created = options.open(path).and_then(|file| {
+        // The umask may have taken some, or the file have been there.
+        if let Some(mode) = mode {
+            file.set_permissions(Permissions::from_mode(mode))?;
+        }
+        Ok(file)
+    });
+    let mut file = match created {
         Ok(file) => file,
         Err(e) => return Ok(Err(at(path, &e))),
     };
     loop {
         let written = match Frame::read(connection)? {
             Frame::Data(data) if data.is_empty() => {
-                let set = mode.map_or(Ok(()), |mode| {
-                    file.set_permissions(Permissions::from_mode(mode))
-                });
-                return Ok(set.map(|()| Reply::Done).map_err(|e| at(path, &e)));
+                return Ok(Ok(Reply::Done));
             }
             Frame::Data(data) => file.write_all(&data),
             Frame::Message(_) | Frame::Stderr(_) => return Ok(Err(not_data())),
