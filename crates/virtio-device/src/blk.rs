@@ -18,6 +18,7 @@ use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ,
@@ -467,9 +468,7 @@ impl Drop for Requests {
     fn drop(&mut self) {
         let mut ring = self.ring.lock().unwrap();
         while self.in_flight() {
-            if let Err(e) = ring.wait()
-                && e.kind() != io::ErrorKind::Interrupted
-            {
+            if let Err(e) = wait(&ring) {
                 return warn!("disk: {e}");
             }
             for (at, _) in ring.completion() {
@@ -478,6 +477,19 @@ impl Drop for Requests {
                 }
             }
         }
+    }
+}
+
+/// Waits until a request in `ring` may be done. It may not be, if the kernel
+/// is short of memory or has completions it could not yet deliver.
+fn wait(ring: &Ring) -> io::Result<()> {
+    match ring.wait() {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
+            thread::sleep(Duration::from_millis(1));
+            Ok(())
+        }
+        waited => waited,
     }
 }
 
@@ -678,10 +690,8 @@ impl Handler for Requests {
 
     fn finish(&mut self) {
         while self.in_flight() {
-            let waited = self.ring.lock().unwrap().wait();
-            if let Err(e) = waited
-                && e.kind() != io::ErrorKind::Interrupted
-            {
+            let waited = wait(&self.ring.lock().unwrap());
+            if let Err(e) = waited {
                 return warn!("disk: {e}");
             }
             let done = self.complete();
