@@ -110,9 +110,12 @@ impl Write for SerialInput {
                 let serial = &mut self.0.lock().unwrap().0;
                 let room = serial.fifo_capacity().min(buf.len());
                 if room > 0 || buf.is_empty() {
-                    return serial
+                    let queued = serial
                         .enqueue_raw_bytes(&buf[..room])
-                        .map_err(|e| io::Error::other(format!("{e:?}")));
+                        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+                    // In loopback mode the UART is off the line, and hears
+                    // nothing.
+                    return Ok(if queued == 0 { room } else { queued });
                 }
                 Arc::clone(&serial.events().0)
             };
@@ -122,5 +125,27 @@ impl Write for SerialInput {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_goes_on_after_loopback() {
+        const MCR_LOOP: u8 = 0x10;
+        const DATA: u8 = 0;
+        let line = Line::new(|| {});
+        let serial = SerialDevice::new(line, Box::new(io::sink())).unwrap();
+        let serial = Arc::new(Mutex::new(serial));
+        let mut input = SerialInput(Arc::clone(&serial));
+        serial.lock().unwrap().write(MCR, &[MCR_LOOP]);
+        input.write_all(b"lost").unwrap();
+        serial.lock().unwrap().write(MCR, &[MCR_OUT2]);
+        input.write_all(b"k").unwrap();
+        let mut byte = [0];
+        serial.lock().unwrap().read(DATA, &mut byte);
+        assert_eq!(byte, *b"k");
     }
 }

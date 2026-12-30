@@ -2,7 +2,8 @@ use anyhow::Result;
 use machine::StopReason;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use vmm_sys_util::terminal::Terminal;
 
 /// Feeds stdin to a console until it closes. A terminal is raw while this
@@ -38,7 +39,13 @@ impl Stdin {
         } else {
             None
         };
-        std::thread::spawn(move || read_stdin(input, tty, &exit));
+        thread::spawn(move || {
+            if tty {
+                read_keys(io::stdin(), input, &exit);
+            } else {
+                drop(io::copy(&mut io::stdin(), &mut { input }));
+            }
+        });
         Ok(Self { tty: terminal })
     }
 }
@@ -51,24 +58,32 @@ impl Drop for Stdin {
     }
 }
 
-fn read_stdin(mut input: Box<dyn Write + Send>, tty: bool, exit: &Sender<Result<StopReason>>) {
+/// Has `input` take what is typed on `tty`, until that is to stop the VM. A
+/// thread of its own writes, for a guest that reads nothing holds it up, and
+/// is one that a user may well want to stop.
+fn read_keys(
+    mut tty: impl Read,
+    mut input: Box<dyn Write + Send>,
+    exit: &Sender<Result<StopReason>>,
+) {
+    let (typed, to_write) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for data in to_write {
+            if input.write_all(&data).is_err() {
+                return;
+            }
+        }
+    });
     let mut buf = [0; 256];
     let mut keys = Keys::default();
     loop {
-        let n = match io::stdin().read(&mut buf) {
+        let n = match tty.read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        if !tty {
-            if input.write_all(&buf[..n]).is_err() {
-                return;
-            }
-            continue;
-        }
         let (data, stop) = keys.typed(&buf[..n]);
-        if input.write_all(&data).is_err() {
-            return;
-        }
+        // Without a console to take it, Ctrl-A x still stops the VM.
+        drop(typed.send(data));
         if stop {
             drop(exit.send(Ok(StopReason::Stopped)));
             return;
@@ -105,6 +120,29 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console whose guest reads nothing, for as long as the sender is.
+    struct Stuck(mpsc::Receiver<()>);
+
+    impl Write for Stuck {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            while self.0.recv().is_ok() {}
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ctrl_a_x_stops_a_vm_that_reads_nothing() {
+        let (exit, stopped) = mpsc::channel();
+        let (_reads, stuck) = mpsc::channel();
+        let typed = [&[b'a'; 1000][..], b"\x01x"].concat();
+        read_keys(&*typed, Box::new(Stuck(stuck)), &exit);
+        assert_eq!(stopped.try_recv().unwrap().unwrap(), StopReason::Stopped);
+    }
 
     #[test]
     fn ctrl_a_x_stops_the_vm_however_it_is_read() {
