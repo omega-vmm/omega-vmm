@@ -13,6 +13,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const EP: PciId = PciId {
     vendor: 0x1234,
@@ -305,6 +306,37 @@ fn hot_plug_and_attention_button_eject() {
             .is_ok(),
         "slot empty"
     );
+}
+
+/// As Linux does that has yet to find the port, and clears its events then.
+#[test]
+fn a_missed_attention_button_is_pressed_again() {
+    let (msi_sender, _) = recording_msi_sender();
+    let mut rp = Port::root("rp0", 1, msi_sender, false);
+    rp.insert(Endpoint::boxed().0, ());
+    let rc: RootComplex = RootComplex::new(ECAM);
+    rc.change().add(0, rp).unwrap();
+    let root = Bdf::new(0, 1, 0);
+    let slot = read(&rc, root, spec::CAP_PTR) as u16 + pcie::SLOTCTL;
+    let start = Instant::now();
+    // Whether it is pressed, which the guest then clears.
+    let pressed = |after| {
+        let now = start + Duration::from_secs(after);
+        assert!(rc.change().port_mut("rp0").unwrap().unplug_at(now));
+        let value = read(&rc, root, slot);
+        write(&rc, root, slot, value);
+        value >> 16 & pcie::SLOT_ABP != 0
+    };
+    assert!(pressed(0));
+    assert!(!pressed(4), "would take the first back");
+    write(&rc, root, slot, pcie::SLOT_POWER_BLINK);
+    assert!(!pressed(60), "the guest is at work");
+    write(&rc, root, slot, 0);
+    assert!(pressed(60));
+    assert!(!pressed(64), "would take the second back");
+    write(&rc, root, slot, pcie::SLOT_POWER_OFF);
+    let state = rc.change().port_mut("rp0").unwrap().status(None).state;
+    assert_eq!(state, State::Empty);
 }
 
 #[test]

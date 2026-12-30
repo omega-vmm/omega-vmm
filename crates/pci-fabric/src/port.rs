@@ -9,10 +9,15 @@ use pci_spec::{self as spec, acs, pcie};
 use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Buses firmware leaves for each hot-plug slot, so the OS can number a
 /// switch it finds there.
 const SLOT_BUSES: u16 = 16;
+
+/// For how long after the attention button is pressed a second press takes
+/// it back (`PCIe` 6.7.1.5).
+const ATTENTION_BUTTON_ABORT: Duration = Duration::from_secs(5);
 
 /// A root port or switch downstream port: a bridge with a hot-plug slot.
 #[derive(Debug)]
@@ -22,9 +27,9 @@ pub struct Port<C = ()> {
     msi: u16,
     msi_sender: MsiSender,
     occupant: Option<Occupant<C>>,
-    /// The attention button was pressed: the device goes once the guest
-    /// powers the slot off.
-    ejecting: bool,
+    /// When the attention button was last pressed for the device to go,
+    /// which it does once the guest powers the slot off.
+    ejecting: Option<Instant>,
     asserted: bool,
     /// A root port whose requests an IOMMU translates.
     iommu: bool,
@@ -85,7 +90,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             msi,
             msi_sender,
             occupant: None,
-            ejecting: false,
+            ejecting: None,
             asserted: false,
             iommu: false,
             acs: cap,
@@ -101,6 +106,12 @@ impl<C: Debug + Send + 'static> Port<C> {
 
     fn powered(&self) -> bool {
         self.bridge.reg(pcie::SLOTCTL) & pcie::SLOT_POWER_OFF == 0
+    }
+
+    /// Whether the guest has the power indicator say that it is powering the
+    /// slot on or off, or is about to.
+    fn power_blinks(&self) -> bool {
+        self.bridge.reg(pcie::SLOTCTL) & pcie::SLOT_POWER_INDICATOR == pcie::SLOT_POWER_BLINK
     }
 
     fn link_up(&self) -> bool {
@@ -166,16 +177,25 @@ impl<C: Debug + Send + 'static> Port<C> {
     /// Presses the attention button, after which the guest powers the
     /// slot off and the device is gone; a slot already off is emptied at
     /// once. False if the slot is empty.
+    ///
+    /// A guest may miss the press, as Linux does until its driver has the
+    /// port, so asked again this presses again, unless that could take the
+    /// first press back or the guest is at work on the slot.
     pub fn unplug(&mut self) -> bool {
+        self.unplug_at(Instant::now())
+    }
+
+    pub(crate) fn unplug_at(&mut self, now: Instant) -> bool {
         if self.occupant.is_none() {
             return false;
         }
         if !self.powered() {
             self.remove();
-        } else if !self.ejecting {
-            // A second press within 5 s would cancel the first.
+        } else if self.ejecting.is_none_or(|pressed| {
+            now.duration_since(pressed) > ATTENTION_BUTTON_ABORT && !self.power_blinks()
+        }) {
             info!("{}: attention button pressed", self.id);
-            self.ejecting = true;
+            self.ejecting = Some(now);
             self.slot_event(pcie::SLOT_ABP, true);
         }
         self.update_irq();
@@ -236,7 +256,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     fn remove(&mut self) {
         info!("{}: device removed", self.id);
         self.empty();
-        self.ejecting = false;
+        self.ejecting = None;
         self.slot_event(pcie::SLOT_PDS, false);
         self.slot_event(pcie::SLOT_PDC, true);
     }
@@ -252,7 +272,7 @@ impl<C: Debug + Send + 'static> Port<C> {
         info!("{}: link {}", self.id, if up { "up" } else { "down" });
         self.bridge.update(pcie::LINKCTL, pcie::LINK_ACTIVE, up);
         self.slot_event(pcie::SLOT_DLLSC, true);
-        if self.ejecting && !self.powered() {
+        if self.ejecting.is_some() && !self.powered() {
             self.remove();
         }
     }
@@ -281,7 +301,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     pub fn status(&self, at: Option<Bdf>) -> Status {
         let state = match &self.occupant {
             None => State::Empty,
-            Some(_) if self.ejecting => State::Ejecting,
+            Some(_) if self.ejecting.is_some() => State::Ejecting,
             Some(_) if self.link_up() => State::On,
             Some(_) => State::Off,
         };
@@ -381,7 +401,7 @@ impl<C: Debug + Send + 'static> Port<C> {
     pub(crate) fn reset(&mut self) {
         self.bridge.reset();
         self.asserted = false;
-        self.ejecting = false;
+        self.ejecting = None;
         if let Some(o) = &mut self.occupant {
             o.node.reset();
             self.power_on();

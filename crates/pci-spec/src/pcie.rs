@@ -57,6 +57,10 @@ pub const SLOT_HPIE: u32 = 1 << 5;
 pub const SLOT_PDS: u32 = 1 << 6;
 /// Data Link Layer State Changed, in Slot Status.
 pub const SLOT_DLLSC: u32 = 1 << 8;
+/// Power Indicator Control.
+pub const SLOT_POWER_INDICATOR: u32 = 3 << 8;
+/// The power indicator blinks.
+pub const SLOT_POWER_BLINK: u32 = 2 << 8;
 /// Power Controller Control: set for off.
 pub const SLOT_POWER_OFF: u32 = 1 << 10;
 /// Data Link Layer State Changed Enable, in Slot Control.
