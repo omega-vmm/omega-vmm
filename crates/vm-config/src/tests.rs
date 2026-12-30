@@ -116,6 +116,52 @@ fn json_rejects_unknown_fields() {
 }
 
 #[test]
+fn memory_hotplug() {
+    let refused = |more: Value| {
+        let mut vm = json!({"kernel": "bzImage", "memory": "1G", "memory_hotplug": {"max": "8G"}});
+        for (key, value) in more.as_object().unwrap() {
+            vm[key] = value.clone();
+        }
+        let vm: Vm = serde_json::from_value(vm).unwrap();
+        vm.validate().map_err(|e| e.to_string())
+    };
+    assert_eq!(refused(json!({})), Ok(()));
+    let flag = flags::memory_hotplug("max=2G,numa=1").unwrap();
+    assert_eq!((flag.max, flag.numa), (Size(2 << 30), 1));
+    assert!(flags::memory_hotplug("numa=1").is_err());
+    let nodes = json!([{"cpus": "0", "memory": "512M"}, {"memory": "512M"}]);
+    let node = json!({"max": "2G", "numa": 1});
+    assert_eq!(
+        refused(json!({"memory_hotplug": node, "numa": nodes})),
+        Ok(())
+    );
+    let fs = json!([{"type": "root_port", "id": "rp0", "device":
+        {"type": "fs", "socket": "a.sock", "tag": "t"}}]);
+    for (more, why) in [
+        (
+            json!({"memory": "8G"}),
+            "memory hot-plug up to 8G: the VM has 8G from the start",
+        ),
+        (
+            json!({"memory": "1000M"}),
+            "memory hot-plug up to 8G: it must be a multiple of 128M more than \
+             the 1000M from the start",
+        ),
+        (
+            json!({"memory_hotplug": node}),
+            "memory hot-plug: no NUMA node 1",
+        ),
+        (
+            json!({"iommu": "intel"}),
+            "memory hot-plug takes --iommu virtio, not intel",
+        ),
+        (json!({"pci": fs}), NO_FS),
+    ] {
+        assert_eq!(refused(more), Err(why.to_owned()));
+    }
+}
+
+#[test]
 fn a_vms_parts_agree() {
     let refused = |vm: Value| {
         let vm: Vm = serde_json::from_value(vm).unwrap();

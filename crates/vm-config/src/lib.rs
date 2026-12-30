@@ -8,6 +8,7 @@ mod cpus;
 mod device;
 pub mod flags;
 mod mac;
+mod memory;
 mod numa;
 mod port;
 mod serde_string;
@@ -21,6 +22,7 @@ pub use device::{
     port_id,
 };
 pub use mac::Mac;
+pub use memory::{Memory, MemoryHotplug, MemoryRequest, NO_FS};
 pub use numa::{CpuList, Node};
 pub use pci_spec::aer::Error as PortError;
 pub use pcie_link::Addr;

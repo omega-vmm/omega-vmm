@@ -3,11 +3,11 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use omega_remote::request;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use vm_config::flags::Devices;
-use vm_config::{PortError, State, Status};
+use vm_config::{Memory, MemoryRequest, PortError, Size, State, Status};
 
 /// Control a running omega-vmm through its REST API (omega-vmm --api-socket), which
 /// `curl --unix-socket` reaches too.
@@ -26,6 +26,17 @@ enum Command {
     /// Press the power button, and wait for the guest to shut down.
     Shutdown {
         /// Return once the button is pressed.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Print how much memory the VM has and may have as JSON; or have the
+    /// guest go to SIZE, as far as omega-vmm --memory-hotplug lets it, and
+    /// wait until it has. A guest gives back only what it can free.
+    Memory {
+        size: Option<Size>,
+        /// Return once the guest is asked.
         #[arg(long)]
         no_wait: bool,
         #[arg(long, value_name = "SECONDS", default_value_t = 60)]
@@ -93,6 +104,11 @@ fn run() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        Command::Memory {
+            size,
+            no_wait,
+            timeout,
+        } => memory(socket, size, no_wait, timeout)?,
         Command::Ports => {
             let ports: Vec<Status> =
                 serde_json::from_value(request(socket, "GET", "/v1/ports", None)?)?;
@@ -140,6 +156,32 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn memory(socket: &Path, size: Option<Size>, no_wait: bool, timeout: u64) -> Result<()> {
+    let path = "/v1/vm/memory";
+    let Some(size) = size else {
+        let memory = request(socket, "GET", path, None)?;
+        println!("{}", serde_json::to_string_pretty(&memory)?);
+        return Ok(());
+    };
+    let requested = serde_json::to_value(MemoryRequest { requested: size })?;
+    request(socket, "PUT", path, Some(&requested))?;
+    if no_wait {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    loop {
+        let memory: Memory = serde_json::from_value(request(socket, "GET", path, None)?)?;
+        if memory.size == size {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            let has = memory.size;
+            bail!("the guest has {has} of memory after {timeout} s, and may yet go on to {size}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn print_ports(ports: &[Status]) {

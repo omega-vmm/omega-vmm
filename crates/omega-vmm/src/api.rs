@@ -3,6 +3,8 @@
 //! and gives it up by DELETE.
 //!
 //!   GET    /v1/vm                  the VM, as `omega-vmm --config` takes it
+//!   GET    /v1/vm/memory           how much it has, may have and was asked to
+//!   PUT    /v1/vm/memory           ask the guest to have as much as `requested`
 //!   POST   /v1/vm/power-button     press it, for the guest to shut down
 //!   GET    /v1/metrics             what it counts, for Prometheus
 //!   GET    /v1/ports               every port, in tree order
@@ -31,7 +33,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
-use vm_config::PortError;
+use virtio_device::HotplugMemory;
+use vm_config::{MemoryRequest, PortError};
 
 /// Larger than any device's JSON.
 const BODY_MAX: u64 = 1 << 20;
@@ -44,6 +47,7 @@ pub(crate) struct Vmm {
     pub factory: DeviceFactory,
     /// As it was started.
     pub vm: vm_config::Vm,
+    pub hotplug_memory: Option<Arc<HotplugMemory>>,
     /// Presses the button when raised.
     pub power_button: Line,
     pub metrics: Arc<Metrics>,
@@ -124,6 +128,11 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
                 ..vmm.vm.clone()
             }),
         )),
+        ("GET", ["v1", "vm", "memory"]) => vmm.memory().map(|m| (200, json(m))),
+        ("PUT", ["v1", "vm", "memory"]) => serde_json::from_str::<MemoryRequest>(body)
+            .map_err(|e| Error::Invalid(e.into()))
+            .and_then(|request| vmm.request_memory(request.requested))
+            .map(|m| (202, json(m))),
         ("POST", ["v1", "vm", "power-button"]) => {
             vmm.power_button.raise();
             info!("power button pressed");
@@ -145,7 +154,7 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
         (
             _,
             ["v1", "vm" | "metrics" | "ports"]
-            | ["v1", "vm", "power-button"]
+            | ["v1", "vm", "memory" | "power-button"]
             | ["v1", "ports", _]
             | ["v1", "ports", _, "device" | "errors"],
         ) => {
@@ -171,16 +180,18 @@ fn json(value: impl Serialize) -> Value {
 mod tests {
     use super::*;
     use crate::host;
+    use guest_ram::HotplugBlocks;
     use hypervisor::Arch;
     use machine::Arch as _;
     use omega_remote::request;
+    use pci::dma::Ram;
     use pci::recording_msi_sender;
     use seccomp::Seccomp;
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use std::time::Duration;
-    use vm_config::{Iommu, RootPort, Size, State};
+    use vm_config::{Iommu, MemoryHotplug, RootPort, Size, State};
     use vm_memory::GuestAddress;
 
     fn setup() -> Vmm {
@@ -212,6 +223,7 @@ mod tests {
             initramfs: Vec::new(),
             cmdline: "console=ttyS0".into(),
             memory: Size(1 << 30),
+            memory_hotplug: None,
             shared_memory: false,
             cpus: "2".parse().unwrap(),
             nested: None,
@@ -224,6 +236,7 @@ mod tests {
             host,
             factory,
             vm,
+            hotplug_memory: None,
             power_button: Line::new(|| {}),
             metrics: Arc::default(),
         }
@@ -317,6 +330,59 @@ mod tests {
         refused("sw0.1", &fs, "would bypass the IOMMU");
         // Its memory is not shared.
         refused("rp1", &fs, "takes --shared-memory");
+    }
+
+    #[derive(Debug)]
+    struct NoVcpus;
+
+    impl HotplugBlocks for NoVcpus {
+        fn map(&self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn unmap(&self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_guest_is_asked_for_a_size() {
+        const GIB: u64 = 1 << 30;
+        let mut vmm = setup_with(Features::linux::<Arch>(), false);
+        let url = "/v1/vm/memory";
+        let none = json!({"error": "this VM has no --memory-hotplug"});
+        assert_eq!(handle(&vmm, "GET", url, ""), (400, none));
+
+        let region = 4 * GIB..5 * GIB;
+        let all = guest_ram::private(&[0..0x1000, region.clone()]).unwrap();
+        let ram = Ram::with_hotplug(all, region.clone(), 2 << 20);
+        let memory = HotplugMemory::new(ram, region, 2 << 20, Arc::new(NoVcpus), 0);
+        vmm.hotplug_memory = Some(Arc::new(memory));
+        let max = Size(2 * GIB);
+        vmm.vm.memory_hotplug = Some(MemoryHotplug { max, numa: 0 });
+        let ask = |size: &str| {
+            let body = json!({ "requested": size }).to_string();
+            handle(&vmm, "PUT", url, &body)
+        };
+        let asked = json!({"boot": "1G", "max": "2G", "requested": "1536M", "size": "1G"});
+        assert_eq!(ask("1536M"), (202, asked.clone()));
+        assert_eq!(handle(&vmm, "GET", url, ""), (200, asked));
+        for (size, why) in [
+            ("3G", "3G of memory: this VM can have from 1G to 2G"),
+            ("512M", "512M of memory: this VM can have from 1G to 2G"),
+            (
+                "1025M",
+                "1025M of memory: it must be a multiple of 2M more than 1G",
+            ),
+        ] {
+            assert_eq!(ask(size), (400, json!({ "error": why })));
+        }
+        assert_eq!(ask("1G").0, 202);
+        assert_eq!(handle(&vmm, "PUT", url, r#"{"size": "2G"}"#).0, 400);
+        assert_eq!(handle(&vmm, "DELETE", url, "").0, 405);
+
+        let fs = r#"{"type": "fs", "socket": "/none.sock", "tag": "share"}"#;
+        let (_, refused) = handle(&vmm, "PUT", "/v1/ports/rp0/device", fs);
+        assert_eq!(refused, json!({ "error": vm_config::NO_FS }));
     }
 
     #[test]

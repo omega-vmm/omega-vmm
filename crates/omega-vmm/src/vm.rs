@@ -4,7 +4,7 @@ use crate::prometheus::Metrics;
 use crate::terminal::Stdin;
 use crate::{api, host, signals};
 use anyhow::{Context, Result, ensure};
-use hypervisor::{Arch, Exits, Hypervisor, Memory, Vm as _};
+use hypervisor::{Arch, Exits, Hotplug, Hypervisor, Memory, Vm as _};
 use log::info;
 use machine::{
     Arch as _, Bus, Linux, Machine, Parts, SerialDevice, SerialInput, Stop, StopReason,
@@ -16,8 +16,8 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use virtio_device::Console;
-use vm_config::ConsoleOutput;
+use virtio_device::{Console, HotplugMemory, Mem};
+use vm_config::{ConsoleOutput, CpuList, Node};
 
 /// How a VM is run, which is nothing to its guest.
 #[derive(Clone, Debug, clap::Args)]
@@ -66,6 +66,8 @@ pub struct Vm {
     machine: Machine<Arch>,
     uart: Option<Arc<Mutex<SerialDevice>>>,
     devices: Devices,
+    /// What may be plugged in, if any.
+    hotplug_memory: Option<Arc<HotplugMemory>>,
     /// Last, for the devices use it.
     hypervisor: Hypervisor,
     exits: Exits,
@@ -89,12 +91,14 @@ impl Vm {
         host::validate(&config, seccomp, host::HERE)?;
         config.validate()?;
         let topology = <Arch as machine::Arch>::Topology::new(config.cpus)?;
-        let numa = numa::nodes(&config.numa, topology, &Arch::ram(config.memory.0))?;
 
         let exits = mpsc::channel();
         signals::stop_vm(exits.0.clone())?;
         let shared = config.shared_memory || config.pci.iter().any(vm_config::Device::maps_memory);
-        let hypervisor = Hypervisor::new(config.memory.0, 0, shared, config.nested, topology)?;
+        let (memory, hotplug) = (config.memory.0, config.memory_hotplug.as_ref());
+        let room = hotplug.map_or(0, |h| h.max.0 - memory);
+        let hypervisor = Hypervisor::new(memory, room, shared, config.nested, topology)?;
+        let numa = nodes(&config, topology, hypervisor.memory())?;
         let Memory { dma, mmio64, .. } = hypervisor.memory();
         let fabric = Fabric::new(Arch::MAP.ecam, mmio64.clone(), hypervisor.doorbells());
         let devices = Devices(Arc::clone(&fabric));
@@ -124,6 +128,11 @@ impl Vm {
                 input = Some(Input(Box::new(pipe)));
             }
         }
+        let hotplug_memory = hotplug_memory(&config, &hypervisor);
+        if let Some(memory) = &hotplug_memory {
+            let device = Box::new(Mem::new(Arc::clone(memory)));
+            fabric.add(factory.virtio(device, PortType::Integrated)?)?;
+        }
         fabric.boot(&factory, config.pci.clone(), config.iommu)?;
 
         let parts = Parts {
@@ -146,6 +155,7 @@ impl Vm {
                 host: host::HERE,
                 factory,
                 vm: config.clone(),
+                hotplug_memory: hotplug_memory.clone(),
                 power_button: hypervisor.line(Arch::MAP.power_button_irq)?,
                 metrics: Arc::clone(metrics),
             };
@@ -162,6 +172,7 @@ impl Vm {
             machine,
             uart,
             devices,
+            hotplug_memory,
             hypervisor,
             exits,
         })
@@ -210,9 +221,48 @@ impl Vm {
         if let Some(uart) = &self.uart {
             uart.lock().unwrap().reset();
         }
+        if let Some(memory) = &self.hotplug_memory {
+            memory.unplug_all()?;
+        }
         self.hypervisor.reset()?;
         self.boot()
     }
+}
+
+/// The NUMA nodes that `config` gives, with where memory may be plugged in;
+/// for which to be in ACPI's tables, without any there is one of everything.
+fn nodes(
+    config: &vm_config::Vm,
+    topology: <Arch as machine::Arch>::Topology,
+    memory: &Memory,
+) -> Result<Vec<numa::Node>> {
+    let ram = Arch::ram(config.memory.0);
+    let (Some(given), Some(place)) = (&config.memory_hotplug, &memory.hotplug) else {
+        return numa::nodes(&config.numa, topology, &ram);
+    };
+    let one = [Node {
+        cpus: CpuList((0..topology.count()).collect()),
+        memory: config.memory,
+        distances: Vec::new(),
+    }];
+    let all = if config.numa.is_empty() {
+        &one[..]
+    } else {
+        &config.numa
+    };
+    let mut nodes = numa::nodes(all, topology, &ram)?;
+    nodes[usize::from(given.numa)].hotplug = Some(place.region.clone());
+    Ok(nodes)
+}
+
+/// The memory that may be plugged in, if any.
+fn hotplug_memory(config: &vm_config::Vm, hypervisor: &Hypervisor) -> Option<Arc<HotplugMemory>> {
+    let memory = hypervisor.memory();
+    let Hotplug { region, block_size } = memory.hotplug.clone()?;
+    let node = config.memory_hotplug.as_ref()?.numa.into();
+    let (ram, blocks) = (memory.dma.clone(), hypervisor.hotplug_blocks());
+    let memory = HotplugMemory::new(ram, region, block_size, blocks, node);
+    Some(Arc::new(memory))
 }
 
 /// Removes every device when dropped, however the VM ends: the API may hold
