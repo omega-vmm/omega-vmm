@@ -125,12 +125,6 @@ impl crate::Vm for Vm {
             !el2 || get(ffi::hv_vm_config_get_el2_supported, "nested virtualization")?,
             "--nested on: this Mac has no nested virtualization, which takes an M3 or later"
         );
-        let page = host::page_size()?;
-        ensure!(
-            size.is_multiple_of(page),
-            "{size} bytes of memory: it must be a multiple of the host's {} KiB pages",
-            page >> 10
-        );
         let ipa_bits = get(
             ffi::hv_vm_config_get_max_ipa_size,
             "the guest's address size",
