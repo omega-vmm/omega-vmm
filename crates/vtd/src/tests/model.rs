@@ -205,8 +205,8 @@ struct Checked {
 fn function(ram: &GuestMemoryMmap, caching: bool) -> (dma::Memory, Told) {
     let told = Told::default();
     let mapper = caching.then(|| -> Box<dyn dma::Mapper> { Box::new(told.clone()) });
-    let requester = Requester::new(ram.clone(), mapper);
-    (dma::Memory::new(ram, requester), told)
+    let requester = Requester::new(ram.clone(), mapper).unwrap();
+    (dma::Memory::new(requester), told)
 }
 
 impl Checked {

@@ -5,6 +5,7 @@ use pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
 use pci::dma::{BarMemory, Requester};
 use pci::{Access, MsiSender};
 use pci_spec::{self as spec, pcie};
+use std::io;
 use std::sync::Arc;
 use vm_memory::GuestMemoryMmap;
 
@@ -97,8 +98,8 @@ impl Function {
         vf: bool,
         msi_sender: &MsiSender,
         ram: &GuestMemoryMmap,
-    ) -> Self {
-        let dma = Arc::new(Requester::new(ram.clone(), Some(dev.mapper())));
+    ) -> io::Result<Self> {
+        let dma = Arc::new(Requester::new(ram.clone(), Some(dev.mapper()))?);
         let d = dev.as_mut();
         let (id, class) = (d.config_u32(spec::ID), d.config_u32(spec::CLASS));
         let pci = PciId {
@@ -127,7 +128,7 @@ impl Function {
         }
         let irqs = Irqs::new(d, msi_sender);
         let shared = Shared::new(d, &bars);
-        Self {
+        Ok(Self {
             dev,
             dma,
             vf,
@@ -137,7 +138,7 @@ impl Function {
             command: 0,
             vf_mem: false,
             irqs,
-        }
+        })
     }
 
     pub(super) fn reset(&mut self) {

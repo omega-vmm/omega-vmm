@@ -37,6 +37,7 @@ vtd.workspace = true
 vfio-device.workspace = true
 
 [dev-dependencies]
+guest-ram.workspace = true
 guest-client.workspace = true
 omega-remote.workspace = true
 pci-spec.workspace = true

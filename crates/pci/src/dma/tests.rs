@@ -25,30 +25,57 @@ enum Op {
     },
 }
 
-#[derive(Debug, Default, Clone)]
-struct Recorder(Arc<Mutex<Vec<Op>>>);
+/// Picks what a `Recorder` fails to do.
+type Fails = fn(&Op) -> bool;
+
+/// Records what it does, and fails to do what `fails` picks.
+#[derive(Debug, Clone)]
+struct Recorder {
+    ops: Arc<Mutex<Vec<Op>>>,
+    fails: Arc<Mutex<Fails>>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self {
+            ops: Arc::default(),
+            fails: Arc::new(Mutex::new(|_| false)),
+        }
+    }
+}
 
 impl Recorder {
     fn take(&self) -> Vec<Op> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.ops.lock().unwrap())
+    }
+
+    fn fail(&self, which: Fails) {
+        *self.fails.lock().unwrap() = which;
+    }
+
+    fn record(&self, op: Op) -> io::Result<()> {
+        if self.fails.lock().unwrap()(&op) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        self.ops.lock().unwrap().push(op);
+        Ok(())
     }
 }
 
 impl Mapper for Recorder {
     fn map(&mut self, m: &Mapping, at: FileOffset) -> io::Result<()> {
         let (iova, len, perm) = (m.iova, m.len, m.perm);
-        self.0.lock().unwrap().push(Op::Map {
+        let offset = at.start();
+        self.record(Op::Map {
             iova,
             len,
-            offset: at.start(),
+            offset,
             perm,
-        });
-        Ok(())
+        })
     }
 
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
-        self.0.lock().unwrap().push(Op::Unmap { iova, len });
-        Ok(())
+        self.record(Op::Unmap { iova, len })
     }
 
     fn maps_bars(&self) -> bool {
@@ -56,14 +83,13 @@ impl Mapper for Recorder {
     }
 
     fn map_bar(&mut self, m: &Mapping, dma_buf: &File, offset: u64) -> io::Result<()> {
-        self.0.lock().unwrap().push(Op::MapBar {
+        self.record(Op::MapBar {
             iova: m.iova,
             len: m.len,
             fd: dma_buf.as_raw_fd(),
             offset,
             perm: m.perm,
-        });
-        Ok(())
+        })
     }
 }
 
@@ -74,8 +100,8 @@ const HIGH: u64 = 0x10_0000;
 fn setup() -> (Memory, Recorder) {
     let ram = guest_ram::shared(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
     let rec = Recorder::default();
-    let r = Requester::new(ram.clone(), Some(Box::new(rec.clone())));
-    (Memory::new(&ram, r), rec)
+    let r = Requester::new(ram, Some(Box::new(rec.clone()))).unwrap();
+    (Memory::new(r), rec)
 }
 
 fn map(iova: u64, len: u64, gpa: u64, perm: Permissions) -> Mapping {
@@ -108,6 +134,34 @@ fn a_function_reaches_all_ram_at_first() {
             .unwrap(),
         7
     );
+}
+
+#[test]
+fn a_function_reaches_all_ram_or_is_not_made() {
+    let ram = guest_ram::shared(&[0..LOW, HIGH..HIGH + LOW]).unwrap();
+    let rec = Recorder::default();
+    rec.fail(|op| matches!(op, Op::Map { iova: HIGH, .. }));
+    let failed = Requester::new(ram, Some(Box::new(rec))).unwrap_err();
+    assert_eq!(failed.kind(), io::ErrorKind::OutOfMemory);
+}
+
+#[test]
+fn only_what_was_mapped_is_unmapped() {
+    let (mem, rec) = setup();
+    rec.take();
+    let r = mem.iommu();
+    rec.fail(|op| matches!(op, Op::Map { iova: 0x1000, .. }));
+    r.set([
+        map(0x1000, 0x1000, 0, Permissions::Read),
+        map(0x3000, 0x1000, 0, Permissions::Read),
+    ]);
+    rec.take();
+    r.set([]);
+    let unmapped = Op::Unmap {
+        iova: 0x3000,
+        len: 0x1000,
+    };
+    assert_eq!(rec.take(), [unmapped]);
 }
 
 #[test]
