@@ -7,13 +7,21 @@ mod cpuid;
 use super::{Exit, Handled};
 use crate::exit_durations::Access;
 use anyhow::{Result, bail, ensure};
-use kvm_bindings::{CpuId, KVM_PIT_SPEAKER_DUMMY, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config};
+use kvm_bindings::{
+    CpuId, KVM_PIT_SPEAKER_DUMMY, KVMIO, Msrs, kvm_msi, kvm_msr_entry, kvm_pit_config,
+    kvm_reinject_control,
+};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 pub(super) use machine::x86_64::X86_64 as Arch;
 use machine::x86_64::boot::registers;
 use machine::x86_64::{Firmware, Topology};
 use machine::{Bus, PlatformDevice, StopReason, Topology as _};
 use pci::MsiSender;
+use std::io;
+use vmm_sys_util::ioctl::ioctl_with_ref;
+use vmm_sys_util::ioctl_io_nr;
+
+ioctl_io_nr!(KVM_REINJECT_CONTROL, KVMIO, 0x71);
 
 const TSS_ADDRESS: usize = 0xfffb_d000;
 const IA32_MISC_ENABLE: u32 = 0x1a0;
@@ -54,7 +62,20 @@ pub(super) fn create(kvm: &Kvm, _: &Cpu, _: Topology) -> Result<(VmFd, Vcpus)> {
         flags: KVM_PIT_SPEAKER_DUMMY,
         ..Default::default()
     })?;
+    drop_missed_ticks(&vm)?;
     Ok((vm, Vcpus))
+}
+
+/// Has the PIT not make up for ticks the guest was late to take, which only
+/// an OS that keeps time by counting them needs: to know when one is taken,
+/// KVM would do without AVIC, AMD's virtual interrupt controller.
+fn drop_missed_ticks(vm: &VmFd) -> io::Result<()> {
+    let control = kvm_reinject_control::default();
+    // SAFETY: the ioctl only reads the `kvm_reinject_control` given.
+    if unsafe { ioctl_with_ref(vm, KVM_REINJECT_CONTROL(), &control) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Each vCPU's KVM ID is its APIC ID; vCPU 0, the boot CPU, starts at
