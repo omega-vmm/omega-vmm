@@ -19,6 +19,7 @@ guest-client = { path = "crates/guest-client" }
 guest-ram = { path = "crates/guest-ram" }
 hypervisor = { path = "crates/hypervisor" }
 io-uring = "0.7.17"
+iommufd-bindings = "0.2.0"
 iommufd-ioctls = "0.5.0"
 libc = "0.2.191"
 log = "0.4.35"

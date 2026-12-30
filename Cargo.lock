@@ -586,10 +586,12 @@ dependencies = [
 name = "pci-fabric"
 version = "0.0.0"
 dependencies = [
+ "guest-ram",
  "log",
  "metrics",
  "pci",
  "pci-spec",
+ "vm-memory",
 ]
 
 [[package]]
@@ -932,6 +934,7 @@ name = "vfio-device"
 version = "0.0.0"
 dependencies = [
  "guest-ram",
+ "iommufd-bindings",
  "iommufd-ioctls",
  "libc",
  "log",

@@ -6,6 +6,7 @@ publish.workspace = true
 
 # Empty on other hosts, for the workspace to build there.
 [target.'cfg(target_os = "linux")'.dependencies]
+iommufd-bindings.workspace = true
 iommufd-ioctls.workspace = true
 libc.workspace = true
 log.workspace = true

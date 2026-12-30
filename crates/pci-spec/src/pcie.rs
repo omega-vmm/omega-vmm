@@ -32,6 +32,8 @@ pub const SURPRISE_DOWN_REPORTING: u32 = 1 << 19;
 /// Device Control 2: ARI Forwarding Enable.
 pub const ARI_FORWARDING: u32 = 1 << 5;
 
+/// Device Control: Initiate Function Level Reset.
+pub const INITIATE_FLR: u32 = 1 << 15;
 /// Device Control: Correctable Error Reporting Enable; `DETECTED_SHIFT`
 /// up, in Device Status, Correctable Error Detected.
 pub const COR_ERR: u32 = 1 << 0;

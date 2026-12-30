@@ -1,7 +1,7 @@
 use crate::Vfio;
 use crate::function::Function;
 use log::debug;
-use pci::dma::Requester;
+use pci::dma::{BarMemory, Requester};
 use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::PciDevice;
 use pci_spec as spec;
@@ -146,6 +146,11 @@ impl PciDevice for VfioDevice {
             let id = at.id().wrapping_add(1 + n as u16);
             out.push((Bdf::from_id(id), Arc::clone(&vf.dma)));
         }
+    }
+
+    fn bar_memory(&self, out: &mut Vec<BarMemory>) {
+        self.pf.bar_memory(out);
+        (self.vfs[..self.active].iter()).for_each(|vf| vf.bar_memory(out));
     }
 }
 

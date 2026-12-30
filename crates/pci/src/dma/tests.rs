@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use vm_memory::{Bytes, GuestMemory};
 
@@ -13,6 +14,14 @@ enum Op {
     Unmap {
         iova: u64,
         len: u64,
+    },
+    /// At `offset` in the dma-buf with this descriptor.
+    MapBar {
+        iova: u64,
+        len: u64,
+        fd: RawFd,
+        offset: u64,
+        perm: Permissions,
     },
 }
 
@@ -39,6 +48,21 @@ impl Mapper for Recorder {
 
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()> {
         self.0.lock().unwrap().push(Op::Unmap { iova, len });
+        Ok(())
+    }
+
+    fn maps_bars(&self) -> bool {
+        true
+    }
+
+    fn map_bar(&mut self, m: &Mapping, dma_buf: &File, offset: u64) -> io::Result<()> {
+        self.0.lock().unwrap().push(Op::MapBar {
+            iova: m.iova,
+            len: m.len,
+            fd: dma_buf.as_raw_fd(),
+            offset,
+            perm: m.perm,
+        });
         Ok(())
     }
 }
@@ -334,4 +358,144 @@ fn io_in_flight_may_walk_while_a_change_waits() {
     assert!(reads(2), "cached");
     mem.iommu().invalidate(&(0..u64::MAX));
     assert!(!reads(2));
+}
+
+/// 64 KiB of a BAR at `gpa`.
+fn bar_at(gpa: u64) -> BarMemory {
+    BarMemory {
+        gpa,
+        len: BAR_LEN,
+        dma_buf: Arc::new(File::open("/dev/null").unwrap()),
+        epoch: 0,
+    }
+}
+
+const BAR_LEN: u64 = 0x1_0000;
+const BAR: u64 = 0xc000_0000;
+
+/// `b` mapped whole at its own address.
+fn mapped(b: &BarMemory) -> Op {
+    Op::MapBar {
+        iova: b.gpa,
+        len: b.len,
+        fd: b.dma_buf.as_raw_fd(),
+        offset: 0,
+        perm: Permissions::ReadWrite,
+    }
+}
+
+const fn unmapped(b: &BarMemory) -> Op {
+    Op::Unmap {
+        iova: b.gpa,
+        len: b.len,
+    }
+}
+
+#[test]
+fn a_function_that_bypasses_reaches_bars_where_they_are() {
+    let (mem, rec) = setup();
+    rec.take();
+    let r = mem.iommu();
+    let (a, b) = (bar_at(BAR), bar_at(BAR + BAR_LEN));
+    r.reach_bars(vec![a.clone(), b.clone()]);
+    assert_eq!(rec.take(), [mapped(&a), mapped(&b)]);
+    r.reach_bars(vec![b.clone(), a.clone()]);
+    assert_eq!(rec.take().len(), 0, "the same");
+    assert!(
+        mem.read_obj::<u8>(GuestAddress(BAR)).is_err(),
+        "not the VMM"
+    );
+
+    let moved = BarMemory {
+        gpa: BAR + 4 * BAR_LEN,
+        ..a.clone()
+    };
+    r.reach_bars(vec![moved.clone(), b.clone()]);
+    assert_eq!(rec.take(), [unmapped(&a), mapped(&moved)]);
+    r.reach_bars(vec![b.clone()]);
+    assert_eq!(rec.take(), [unmapped(&moved)]);
+
+    r.set([]);
+    assert_eq!(rec.take().last(), Some(&unmapped(&b)), "behind an IOMMU");
+    r.reach_bars(vec![a.clone()]);
+    assert_eq!(rec.take(), [], "which maps none");
+    r.bypass();
+    assert_eq!(rec.take().last(), Some(&mapped(&a)));
+}
+
+/// Each time with the old mapping gone first, though none has moved.
+#[test]
+fn a_bar_is_mapped_again_once_its_mappings_are_dead() {
+    let (mem, rec) = setup();
+    rec.take();
+    let r = mem.iommu();
+    let before = bar_at(BAR);
+    let reset = BarMemory {
+        epoch: 1,
+        ..before.clone()
+    };
+    let another = bar_at(BAR);
+    r.reach_bars(vec![before.clone()]);
+    r.reach_bars(vec![reset.clone()]);
+    r.reach_bars(vec![another.clone()]);
+    assert_eq!(
+        rec.take(),
+        [
+            mapped(&before),
+            unmapped(&before),
+            mapped(&reset),
+            unmapped(&reset),
+            mapped(&another),
+        ]
+    );
+}
+
+#[test]
+fn behind_an_iommu_a_function_reaches_what_is_mapped_of_a_bar() {
+    let (mem, rec) = setup();
+    let r = mem.iommu();
+    r.set([
+        map(0x1000, 0x2000, BAR + 0x3000, Permissions::Write),
+        map(0x4000, 0x2000, BAR + BAR_LEN - 0x1000, Permissions::Read),
+        map(0x6000, 0x1000, BAR, Permissions::No),
+    ]);
+    rec.take();
+    let b = bar_at(BAR);
+    let mapped = Op::MapBar {
+        iova: 0x1000,
+        len: 0x2000,
+        fd: b.dma_buf.as_raw_fd(),
+        offset: 0x3000,
+        perm: Permissions::Write,
+    };
+    let unmapped = Op::Unmap {
+        iova: 0x1000,
+        len: 0x2000,
+    };
+    r.reach_bars(vec![b.clone()]);
+    assert_eq!(rec.take(), [mapped], "neither past its end nor no access");
+    r.reach_bars(Vec::new());
+    assert_eq!(rec.take(), [unmapped]);
+    r.unmap(0x1000);
+    assert_eq!(rec.take(), [], "gone already");
+    r.reach_bars(vec![b]);
+    r.map(map(0x1000, 0x2000, BAR + 0x3000, Permissions::Write));
+    assert_eq!(rec.take(), [mapped]);
+    r.unmap(0x1000);
+    assert_eq!(rec.take(), [unmapped]);
+}
+
+/// As a guest may place them.
+#[test]
+fn a_bar_over_ram_or_another_is_not_reached() {
+    let (mem, rec) = setup();
+    rec.take();
+    let first = bar_at(BAR);
+    mem.iommu().reach_bars(vec![
+        bar_at(LOW - 0x1000),
+        first.clone(),
+        bar_at(BAR + 0x1000),
+        bar_at(BAR - 0x1000),
+    ]);
+    assert_eq!(rec.take(), [mapped(&first)]);
 }

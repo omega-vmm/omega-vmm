@@ -67,6 +67,8 @@ pub const BAR_IO: u32 = 0b1;
 pub const BAR_64: u32 = 0b100;
 /// A memory BAR's Prefetchable bit.
 pub const BAR_PREFETCHABLE: u32 = 0b1000;
+/// Capability ID: Power Management.
+pub const CAP_PM: u8 = 0x01;
 /// Capability ID: MSI.
 pub const CAP_MSI: u8 = 0x05;
 /// Capability ID: Vendor Specific.
@@ -75,6 +77,8 @@ pub const CAP_VENDOR: u8 = 0x09;
 pub const CAP_PCIE: u8 = 0x10;
 /// Capability ID: MSI-X.
 pub const CAP_MSIX: u8 = 0x11;
+/// Capability ID: Advanced Features.
+pub const CAP_AF: u8 = 0x13;
 /// Extended Capability ID: Advanced Error Reporting.
 pub const EXT_CAP_AER: u16 = 0x01;
 /// Extended Capability ID: Access Control Services.

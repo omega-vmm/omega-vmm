@@ -10,6 +10,7 @@
 
 mod caps;
 mod device;
+mod dma_buf;
 mod function;
 mod host;
 mod irqs;
@@ -19,6 +20,7 @@ mod vectors;
 mod vfio;
 
 pub use device::VfioDevice;
+pub use dma_buf::DmaBuf;
 pub use host::Host;
 pub use user::Client;
 pub use vfio::Vfio;

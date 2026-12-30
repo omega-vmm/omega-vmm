@@ -1,3 +1,4 @@
+use crate::DmaBuf;
 use log::warn;
 use pci::dma::Mapper;
 use std::fmt;
@@ -17,6 +18,10 @@ pub trait Vfio: Send + fmt::Debug {
     fn reset(&mut self) -> io::Result<()>;
     /// Tells the device of each mapping its DMA may use.
     fn mapper(&self) -> Box<dyn Mapper>;
+    /// The parts of BAR `index` that the DMA of others can be given.
+    fn dma_bufs(&self, _index: u32) -> Vec<DmaBuf> {
+        Vec::new()
+    }
 
     /// The DW of configuration space at `reg`; all ones if it cannot be read.
     fn config_u32(&mut self, reg: u16) -> u32 {

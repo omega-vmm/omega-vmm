@@ -26,9 +26,36 @@ functions. See [`examples/sriov.sh`](../examples/sriov.sh).
 
 ## Peer-to-peer DMA
 
-Packets are routed as PCI Express specifies: by address and ACS through
-switches, by Requester ID on the way back, and through the Root Complex and
-its IOMMU. Linux can use a device's Controller Memory Buffer as p2pmem.
+A device can reach another's BARs if both are of the same one of these kinds:
+
+- **On [PCIe links](#pcie-links)**: packets are routed as PCI Express
+  specifies, by address and ACS through switches, by Requester ID on the way
+  back, and through the Root Complex and its IOMMU. Linux can use a device's
+  Controller Memory Buffer as p2pmem.
+- **[Passed through](#passthrough) from the host with VFIO**: needs a host
+  with Linux 6.19 or later, built with `CONFIG_PCI_P2PDMA`. On an older one
+  the devices work, but not peer-to-peer, and omega-vmm logs a warning once
+  there are two. **This has not yet been tested on hardware.**
+
+No other pair can: not one of each kind, nor virtio or vfio-user devices,
+whose DMA reaches only guest memory.
+
+The packets of a passed-through device take the host's fabric, not the
+guest's, so omega-vmm has the host's IOMMU map the BARs of its peers where the
+guest places them:
+
+- Only a BAR that every port above it forwards to is mapped, and only for a
+  device whose ports are all bus masters.
+- Behind a guest IOMMU, only what the guest maps there is mapped. ACS
+  redirection in the guest is thus never bypassed: it sends requests to the
+  Root Complex, which without an IOMMU sends them on to the same peer.
+- Pages that hold an MSI-X table or its pending bits are left out, as are BARs
+  smaller than a page of the host's.
+
+Whether the host carries packets from one device to the other is up to its
+hardware: not every Root Complex does between its root ports. The guest's
+drivers must agree too. Linux's p2pdma wants both devices below one switch,
+without ACS redirection, unless it knows the Root Complex or CPU to be able.
 
 ## IOMMU
 
