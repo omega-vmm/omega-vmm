@@ -95,14 +95,11 @@ fn run() -> Result<()> {
             if no_wait {
                 return Ok(());
             }
-            let deadline = Instant::now() + Duration::from_secs(timeout);
             // omega-vmm exits once the guest has shut down.
-            while UnixStream::connect(socket).is_ok() {
-                if Instant::now() > deadline {
-                    bail!("the guest did not shut down in {timeout} s");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            wait(timeout, || {
+                let up = UnixStream::connect(socket).is_ok();
+                Ok(up.then(|| format!("the guest did not shut down in {timeout} s")))
+            })?;
         }
         Command::Memory {
             size,
@@ -133,17 +130,11 @@ fn run() -> Result<()> {
             if no_wait {
                 return Ok(());
             }
-            let deadline = Instant::now() + Duration::from_secs(timeout);
-            loop {
+            wait(timeout, || {
                 let status: Status = serde_json::from_value(request(socket, "GET", &path, None)?)?;
-                if status.state == State::Empty {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    bail!("the guest did not power {port} off in {timeout} s");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+                let on = status.state != State::Empty;
+                Ok(on.then(|| format!("the guest did not power {port} off in {timeout} s")))
+            })?;
         }
         Command::InjectError { port, error } => {
             let error = error.name().into();
@@ -170,18 +161,26 @@ fn memory(socket: &Path, size: Option<Size>, no_wait: bool, timeout: u64) -> Res
     if no_wait {
         return Ok(());
     }
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    loop {
+    wait(timeout, || {
         let memory: Memory = serde_json::from_value(request(socket, "GET", path, None)?)?;
-        if memory.size == size {
-            return Ok(());
-        }
+        let has = memory.size;
+        Ok((has != size).then(|| {
+            format!("the guest has {has} of memory after {timeout} s, and may yet go on to {size}")
+        }))
+    })
+}
+
+/// Waits until `pending` has nothing left to wait for; fails with what it
+/// last had after `timeout` seconds.
+fn wait(timeout: u64, mut pending: impl FnMut() -> Result<Option<String>>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    while let Some(why) = pending()? {
         if Instant::now() > deadline {
-            let has = memory.size;
-            bail!("the guest has {has} of memory after {timeout} s, and may yet go on to {size}");
+            bail!(why);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
 }
 
 fn print_ports(ports: &[Status]) {
