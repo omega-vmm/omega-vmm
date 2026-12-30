@@ -2,7 +2,7 @@
 //! vsock does.
 
 use guest_agent::frame::{self, Frame};
-use guest_agent::{Agent, PORT};
+use guest_agent::{Agent, Call, PORT, Request, VERSION};
 use guest_client::{Client, ClientError, Start, Status};
 use std::fs;
 use std::io::{Read, Write};
@@ -233,11 +233,18 @@ fn the_output_of_the_last_processes_is_kept() {
     let (_guest, client) = Guest::with_agent();
     let first = client.start(sh("echo 1")).unwrap();
     let running = client.start(sh("sleep 60")).unwrap();
+    let long = client.start(sh("sleep 60")).unwrap();
     for _ in 0..70 {
         client.run(sh(":")).unwrap();
     }
     let gone = client.follow(first, [0, 0], &mut Vec::new(), &mut Vec::new());
     assert_eq!(refused(gone), format!("no process {first}"));
+    // The last to be done, not to be started.
+    client.signal(long, 9).unwrap();
+    let follow = |id| client.follow(id, [0, 0], &mut Vec::new(), &mut Vec::new());
+    follow(long).unwrap();
+    client.run(sh(":")).unwrap();
+    follow(long).unwrap();
     // But no process is forgotten before it is done.
     client.signal(running, 9).unwrap();
 }
@@ -270,6 +277,38 @@ fn files_are_read_and_written() {
         refused(client.resolve(&none)),
     ] {
         assert!(why.starts_with(&none.display().to_string()), "{why}");
+    }
+}
+
+/// From the first, whether the file is new or there already.
+#[test]
+fn a_file_has_its_mode_before_its_data() {
+    let agent = Agent::default();
+    let guest = Guest::new(move |stream| drop(agent.serve(stream)));
+    let old = guest.path("old");
+    fs::write(&old, "was").unwrap();
+    for path in [guest.path("new"), old] {
+        let mut stream = UnixStream::connect(guest.path("vsock")).unwrap();
+        writeln!(stream, "CONNECT {PORT}").unwrap();
+        stream.read_exact(&mut [0; 5]).unwrap();
+        let request = Request::Write {
+            path: path.clone(),
+            mode: Some(0o600),
+        };
+        let call = Call {
+            version: VERSION,
+            request,
+        };
+        frame::write_message(&mut stream, &call).unwrap();
+        frame::write_data(&mut stream, b"secret").unwrap();
+        // Not yet all of it.
+        let began = Instant::now();
+        while fs::read(&path).unwrap_or_default() != b"secret" {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
     }
 }
 

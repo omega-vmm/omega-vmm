@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How many of those that are done are kept, for who has yet to read their
+/// How many of those that are done are kept, the last to be, for who has yet to read their
 /// output.
 const DONE_MAX: usize = 64;
 
@@ -34,11 +34,11 @@ impl Processes {
         table.last += 1;
         let id = table.last;
         table.processes.insert(id, process);
-        let done: Vec<u64> = (table.processes.iter())
-            .filter(|(_, p)| p.state().status != Status::Running)
-            .map(|(id, _)| *id)
+        let mut done: Vec<(Instant, u64)> = (table.processes.iter())
+            .filter_map(|(id, p)| Some((p.state().ended?, *id)))
             .collect();
-        for id in done.iter().take(done.len().saturating_sub(DONE_MAX)) {
+        done.sort_unstable();
+        for (_, id) in done.iter().take(done.len().saturating_sub(DONE_MAX)) {
             table.processes.remove(id);
         }
         Ok(id)
@@ -68,6 +68,8 @@ pub(crate) struct State {
     pub stdout: u64,
     pub stderr: u64,
     pub status: Status,
+    /// When it was done, if it is.
+    pub ended: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +119,7 @@ impl Process {
                 stdout: 0,
                 stderr: 0,
                 status: Status::Running,
+                ended: None,
             }),
             changed: Condvar::new(),
         });
@@ -194,6 +197,7 @@ impl Process {
                 .or_else(|| status.signal().map(Status::Killed))
                 .unwrap_or(Status::Exited(-1))
         });
+        state.ended = Some(Instant::now());
         self.changed.notify_all();
     }
 
