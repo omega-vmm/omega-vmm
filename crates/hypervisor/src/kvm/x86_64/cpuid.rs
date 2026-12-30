@@ -17,6 +17,14 @@ const SVM: u32 = 1 << 2;
 /// The leaf of SVM's own features.
 const SVM_FEATURES: u32 = 0x8000_000a;
 
+/// AMX in leaf 7: `AMX_BF16`, `AMX_TILE` and `AMX_INT8` in subleaf 0's EDX,
+/// `AMX_FP16` in subleaf 1's EAX, and `AMX_COMPLEX` in its EDX.
+const AMX: u32 = 1 << 22 | 1 << 24 | 1 << 25;
+const AMX_FP16: u32 = 1 << 21;
+const AMX_COMPLEX: u32 = 1 << 8;
+/// The leaves of AMX's tiles and of its multiplier.
+const AMX_LEAVES: [u32; 2] = [0x1d, 0x1e];
+
 /// CPUID for every vCPU, before its topology. With `nested` the guest can
 /// run KVM guests, which it otherwise can where the host allows it.
 pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
@@ -33,6 +41,7 @@ pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
             e.ecx |= HYPERVISOR | deadline;
         }
     }
+    hide_amx(&mut cpuid);
     match nested {
         Some(true) => ensure!(
             has_virtualization(&cpuid),
@@ -91,6 +100,23 @@ fn has_virtualization(cpuid: &CpuId) -> bool {
     })
 }
 
+/// KVM offers AMX's instructions whether or not the guest can have their
+/// state, which leaf 0xd leaves out: a process has to ask Linux for that,
+/// and the VMM does not.
+fn hide_amx(cpuid: &mut CpuId) {
+    cpuid.retain(|e| !AMX_LEAVES.contains(&e.function));
+    for e in cpuid.as_mut_slice() {
+        match (e.function, e.index) {
+            (7, 0) => e.edx &= !AMX,
+            (7, 1) => {
+                e.eax &= !AMX_FP16;
+                e.edx &= !AMX_COMPLEX;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// KVM then refuses the guest VMX and SVM, not only hides them.
 fn hide_virtualization(cpuid: &mut CpuId) {
     cpuid.retain(|e| e.function != SVM_FEATURES);
@@ -123,6 +149,36 @@ mod tests {
             assert!(!has_virtualization(&cpuid));
             assert_eq!(cpuid.as_slice(), [entry(function, !bit)]);
         }
+    }
+
+    #[test]
+    fn hides_amx_alone() {
+        let entry = |function, index, eax, edx| kvm_cpuid_entry2 {
+            function,
+            index,
+            eax,
+            edx,
+            ..Default::default()
+        };
+        let all = [
+            (7, 0),
+            (7, 1),
+            (7, 2),
+            (0x1c, 0),
+            (0x1d, 0),
+            (0x1d, 1),
+            (0x1e, 0),
+        ];
+        let all = all.map(|(function, index)| entry(function, index, !0, !0));
+        let mut cpuid = CpuId::from_entries(&all).unwrap();
+        hide_amx(&mut cpuid);
+        let expected = [
+            entry(7, 0, !0, 0xfcbf_ffff),
+            entry(7, 1, 0xffdf_ffff, 0xffff_feff),
+            entry(7, 2, !0, !0),
+            entry(0x1c, 0, !0, !0),
+        ];
+        assert_eq!(cpuid.as_slice(), expected);
     }
 
     /// Every field, as Linux makes do with a wrong one.
