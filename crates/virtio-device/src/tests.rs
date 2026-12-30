@@ -51,8 +51,8 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, Permissions};
 
 /// A device alone with RAM at `HOST`, which it reaches at `IOVA`.
 #[derive(Debug)]
-struct Bench {
-    dev: VirtioPci,
+pub(crate) struct Bench {
+    pub(crate) dev: VirtioPci,
     mem: GuestMemoryMmap,
     msis: Msis,
     /// The far end of a network device's wire.
@@ -77,25 +77,34 @@ impl Bench {
     fn new(dev: Box<dyn VirtioDevice>) -> Self {
         let mem =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(HOST), HOST_SIZE as usize)]).unwrap();
+        let bench = Self::with_ram(dev, &mem, mem.clone());
+        bench.requester().set([mapping(HOST, HOST_SIZE, HOST)]);
+        bench
+    }
+
+    /// The device reaches `ram`, and the driver `mem`.
+    pub(crate) fn with_ram(
+        dev: Box<dyn VirtioDevice>,
+        ram: &GuestMemoryMmap,
+        mem: GuestMemoryMmap,
+    ) -> Self {
         let (msi_sender, msis) = recording_msi_sender();
         let dev = VirtioPci::new(
             dev,
             PortType::Integrated,
-            &mem,
+            ram,
             msi_sender,
             Seccomp::default(),
         )
         .unwrap();
-        let bench = Self {
+        Self {
             dev,
             mem,
             msis,
             wire: None,
             wire_header: VNET_HDR_LEN,
             settles: true,
-        };
-        bench.requester().set([mapping(HOST, HOST_SIZE, HOST)]);
-        bench
+        }
     }
 
     fn requester(&self) -> Arc<Requester> {

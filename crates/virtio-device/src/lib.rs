@@ -1,7 +1,8 @@
 //! Virtio devices the VMM implements itself, on the virtio 1.4 PCI
 //! transport. Each runs its queues on worker threads from `DRIVER_OK` to
 //! reset; a write to a queue's notify address signals its eventfd, which
-//! KVM signals itself once the address is a `Doorbell`.
+//! KVM signals itself once the address is a `Doorbell`. `VhostUser` has
+//! another process run the queues, on those same eventfds.
 
 mod blk;
 mod console;
@@ -12,6 +13,8 @@ mod net;
 mod queue;
 mod rng;
 mod transport;
+#[cfg(target_os = "linux")]
+mod vhost_user;
 mod vsock;
 mod worker;
 
@@ -26,6 +29,8 @@ pub use queue::Virtqueue;
 pub(crate) use queue::{Broken, DescriptorChain, IoVecs, pieces};
 pub use rng::Rng;
 pub use transport::VirtioPci;
+#[cfg(target_os = "linux")]
+pub use vhost_user::{VhostUser, VhostUserConfig};
 pub use vsock::Vsock;
 pub use worker::Workers;
 pub(crate) use worker::{Handler, Poll, readable};

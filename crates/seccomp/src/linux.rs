@@ -138,6 +138,8 @@ const NET_SOCKET: &[Rule] = &[
 
 const NET_CTRL: &[Rule] = &[ioctl(TUNSETQUEUE)];
 
+const VHOST_USER: &[Rule] = &[Any(SYS_recvfrom), Any(SYS_sendmsg)];
+
 const VSOCK: &[Rule] = &[
     ioctl(FIONBIO as u32),
     Any(SYS_accept4),
@@ -221,7 +223,7 @@ const VMM: &[Rule] = &[
 /// than killed.
 const OPEN: &[Rule] = &[Any(SYS_openat)];
 
-const WORKERS: [&[Rule]; 8] = [
+const WORKERS: [&[Rule]; 9] = [
     WORKER,
     arch::WORKER,
     BLK,
@@ -229,6 +231,7 @@ const WORKERS: [&[Rule]; 8] = [
     NET,
     NET_SOCKET,
     NET_CTRL,
+    VHOST_USER,
     VSOCK,
 ];
 
@@ -243,6 +246,7 @@ impl Thread {
             Self::Net => &[WORKER, arch::WORKER, NET],
             Self::NetSocket => &[WORKER, arch::WORKER, NET_SOCKET],
             Self::NetCtrl => &[WORKER, arch::WORKER, NET_CTRL],
+            Self::VhostUser => &[WORKER, arch::WORKER, VHOST_USER],
             Self::Vsock => &[WORKER, arch::WORKER, VSOCK],
         };
         [RUNTIME, OPEN, arch::OPEN, &own.concat()].concat()

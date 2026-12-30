@@ -22,6 +22,9 @@ virtio-queue = "0.18.0"
 virtio-spec.workspace = true
 vm-memory.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+vmm-sys-util.workspace = true
+
 [dev-dependencies]
 guest-ram.workspace = true
 pci-testing.workspace = true

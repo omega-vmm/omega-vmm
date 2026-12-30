@@ -5,12 +5,15 @@ use std::io;
 
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_spec::features::bit;
-use virtio_spec::platform::REQUIRED;
 
-/// What every device offers: the features the platform requires, and the
-/// ring features `Virtqueue` implements.
-pub(crate) const COMMON_FEATURES: u64 =
-    REQUIRED | bit(VIRTIO_RING_F_EVENT_IDX) | bit(VIRTIO_RING_F_INDIRECT_DESC);
+/// The ring features `Virtqueue` implements.
+pub(crate) const RING_FEATURES: u64 =
+    bit(VIRTIO_RING_F_EVENT_IDX) | bit(VIRTIO_RING_F_INDIRECT_DESC);
+
+/// What every device whose queues are `Virtqueue`s offers: the features the
+/// platform requires, and those of its rings.
+#[cfg(test)]
+pub(crate) const COMMON_FEATURES: u64 = virtio_spec::platform::REQUIRED | RING_FEATURES;
 
 /// What a virtio device is beyond its transport.
 pub trait VirtioDevice: Send + fmt::Debug {
@@ -22,6 +25,10 @@ pub trait VirtioDevice: Send + fmt::Debug {
     fn class_code(&self) -> u32;
     fn features(&self) -> u64 {
         0
+    }
+    /// Those of `RING_FEATURES` that what serves the queues has.
+    fn ring_features(&self) -> u64 {
+        RING_FEATURES
     }
     /// The most entries each queue takes.
     fn queue_max_sizes(&self) -> &[u16];

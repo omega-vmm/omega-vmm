@@ -1,7 +1,7 @@
 //! The virtio 1.4 PCI transport: a device as a PCI function, with its
 //! structures in BAR0.
 
-use crate::device::{COMMON_FEATURES, read};
+use crate::device::read;
 use crate::interrupt::Interrupt;
 use crate::{VirtioDevice, Virtqueue, Workers};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
@@ -199,7 +199,7 @@ impl VirtioPci {
     }
 
     fn device_features(&self) -> u64 {
-        self.dev.features() | COMMON_FEATURES
+        self.dev.features() | self.dev.ring_features() | REQUIRED
     }
 
     fn status(&self) -> u8 {
