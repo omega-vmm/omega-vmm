@@ -23,7 +23,7 @@ pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
     // KVM may have the timer and leave it out of its CPUID. A guest without
     // it waits to measure how fast the local APIC's own timer is.
-    let deadline = if kvm.check_extension(Cap::TscDeadlineTimer) {
+    let deadline = if kvm.check_extension(Cap::TscDeadlineTimer) && std::env::var_os("NO_DEADLINE").is_none() {
         TSC_DEADLINE
     } else {
         0

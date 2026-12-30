@@ -72,7 +72,9 @@ pub(super) fn start(
         let mut cpuid = cpu.cpuid.clone();
         cpuid::set_topology(&mut cpuid, topology, n)?;
         vcpu.set_cpuid2(&cpuid)?;
-        enable_fast_strings(&vcpu)?;
+        if std::env::var_os("NO_STRINGS").is_none() {
+            enable_fast_strings(&vcpu)?;
+        }
         if n == 0 {
             boot::set_registers(&vcpu, &registers(entry))?;
         }

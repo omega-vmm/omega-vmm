@@ -1,0 +1,27 @@
+name: FailEntry probe
+on:
+  push:
+    branches: [fail-entry-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(cat apt-requirements.txt)
+      - run: tools/enable-kvm.sh
+      - run: cargo xtask vmm && cargo xtask guest
+      - run: bash probe.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.machine }}
+          path: out
