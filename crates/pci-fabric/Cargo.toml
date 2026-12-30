@@ -10,5 +10,9 @@ metrics.workspace = true
 pci.workspace = true
 pci-spec.workspace = true
 
+[dev-dependencies]
+guest-ram.workspace = true
+vm-memory.workspace = true
+
 [lints]
 workspace = true

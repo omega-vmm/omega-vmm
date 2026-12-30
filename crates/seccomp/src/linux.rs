@@ -52,6 +52,7 @@ const VFIO_DEVICE_GET_REGION_INFO: u32 = 0x3b6c;
 const VFIO_DEVICE_GET_IRQ_INFO: u32 = 0x3b6d;
 const VFIO_DEVICE_SET_IRQS: u32 = 0x3b6e;
 const VFIO_DEVICE_RESET: u32 = 0x3b6f;
+const VFIO_DEVICE_FEATURE: u32 = 0x3b75;
 const VFIO_DEVICE_BIND_IOMMUFD: u32 = 0x3b76;
 const VFIO_DEVICE_ATTACH_IOMMUFD_PT: u32 = 0x3b77;
 const VFIO_DEVICE_DETACH_IOMMUFD_PT: u32 = 0x3b78;
@@ -59,6 +60,7 @@ const IOMMU_DESTROY: u32 = 0x3b80;
 const IOMMU_IOAS_ALLOC: u32 = 0x3b81;
 const IOMMU_IOAS_MAP: u32 = 0x3b85;
 const IOMMU_IOAS_UNMAP: u32 = 0x3b86;
+const IOMMU_IOAS_MAP_FILE: u32 = 0x3b8f;
 const TUNSETIFF: u32 = 0x4004_54ca;
 const TUNSETOFFLOAD: u32 = 0x4004_54d0;
 const TUNSETVNETHDRSZ: u32 = 0x4004_54d8;
@@ -119,6 +121,7 @@ const BLK: &[Rule] = &[Any(SYS_io_uring_enter)];
 
 const IOMMU: &[Rule] = &[
     ioctl(IOMMU_IOAS_MAP),
+    ioctl(IOMMU_IOAS_MAP_FILE),
     ioctl(IOMMU_IOAS_UNMAP),
     Any(SYS_recvmsg),
     Any(SYS_sendmsg),
@@ -195,6 +198,7 @@ const VMM: &[Rule] = &[
     ioctl(VFIO_DEVICE_GET_INFO),
     ioctl(VFIO_DEVICE_GET_REGION_INFO),
     ioctl(VFIO_DEVICE_GET_IRQ_INFO),
+    ioctl(VFIO_DEVICE_FEATURE),
     ioctl(VFIO_DEVICE_BIND_IOMMUFD),
     ioctl(VFIO_DEVICE_ATTACH_IOMMUFD_PT),
     ioctl(IOMMU_IOAS_ALLOC),

@@ -7,7 +7,7 @@
 use crate::Peer;
 use crate::device::Slot;
 use metrics::{Count, Counter, Value};
-use pci::dma::Requester;
+use pci::dma::{BarMemory, Requester};
 use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use pci_spec::acs;
 use pci_spec::aer::Error;
@@ -130,6 +130,16 @@ pub struct AcsViolation {
     pub completed: bool,
 }
 
+/// A device that does its own DMA, or whose memory others' may reach.
+#[derive(Debug, Default)]
+struct Master {
+    functions: Vec<Arc<Requester>>,
+    /// Whether its requests get to the Root Complex.
+    forwarded: bool,
+    /// What the Root Complex's requests reach of its BARs.
+    memory: Vec<BarMemory>,
+}
+
 struct Request<'a> {
     link: &'a Arc<dyn Peer>,
     requester: Bdf,
@@ -146,6 +156,17 @@ const UR: Destination = Destination::UnsupportedRequest;
 impl Bridge {
     pub(crate) fn forwards(&self, addr: u64) -> bool {
         self.windows.iter().any(|w| w.contains(&addr))
+    }
+
+    /// What of `below` is still reached through this.
+    fn restrict(&self, below: &mut [Master]) {
+        for m in below {
+            m.forwarded &= self.bus_master && self.buses.is_some();
+            m.memory.retain(|b| {
+                let last = b.gpa + (b.len - 1);
+                (self.windows.iter()).any(|w| w.contains(&b.gpa) && w.contains(&last))
+            });
+        }
     }
 
     fn has_bus(&self, bus: u8) -> bool {
@@ -232,6 +253,30 @@ impl Routing {
                 if matches!(d, Node::Port { iommu: true, .. }) {
                     d.requesters(at, &mut out);
                 }
+            }
+        }
+        out
+    }
+
+    /// Each function that can be given other devices' memory, and what of it
+    /// its requests reach through the Root Complex.
+    ///
+    /// ACS does not change that: without P2P Request Redirect, a switch
+    /// routes the same requests to the same peer itself. Only if the ports
+    /// above the switch are no bus masters does a request reach a peer and
+    /// not the Root Complex, and this leaves that out.
+    pub fn bar_access(&self) -> Vec<(Arc<Requester>, Vec<BarMemory>)> {
+        let mut all = Vec::new();
+        self.devices().for_each(|d| d.masters(&mut all));
+        let mut out = Vec::new();
+        for (i, m) in all.iter().enumerate() {
+            let peers = all
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| m.forwarded && i != j);
+            let memory: Vec<_> = peers.flat_map(|(_, p)| &p.memory).cloned().collect();
+            for f in &m.functions {
+                out.push((Arc::clone(f), memory.clone()));
             }
         }
         out
@@ -385,6 +430,54 @@ impl Node {
             }
             Self::Link(l) => l.requesters(this, out),
             Self::Device(d) => drop(d.with(|d| d.requesters(this, out))),
+        }
+    }
+
+    fn masters(&self, out: &mut Vec<Master>) {
+        let from = out.len();
+        match self {
+            Self::Port {
+                bridge,
+                below,
+                unlinked,
+                ..
+            } => {
+                if let Some(unlinked) = unlinked {
+                    unlinked.masters(out);
+                    for m in &mut out[from..] {
+                        m.forwarded = false;
+                        m.memory.clear();
+                    }
+                }
+                if let Some(below) = below {
+                    below.masters(out);
+                    bridge.restrict(&mut out[from..]);
+                }
+            }
+            Self::Switch { upstream, ports } => {
+                for port in ports {
+                    port.masters(out);
+                }
+                upstream.restrict(&mut out[from..]);
+            }
+            Self::Link(_) => {}
+            Self::Device(d) => {
+                let mut m = Master {
+                    forwarded: true,
+                    ..Master::default()
+                };
+                let mut functions = Vec::new();
+                d.with(|d| {
+                    // By any ID: only who they are matters.
+                    d.requesters(Bdf::new(0, 0, 0), &mut functions);
+                    d.bar_memory(&mut m.memory);
+                });
+                functions.retain(|(_, f)| f.maps_bars());
+                m.functions = functions.into_iter().map(|(_, f)| f).collect();
+                if !m.functions.is_empty() || !m.memory.is_empty() {
+                    out.push(m);
+                }
+            }
         }
     }
 

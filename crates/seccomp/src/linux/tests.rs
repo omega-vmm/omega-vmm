@@ -78,6 +78,23 @@ fn the_vmm_sets_up_devices() {
     assert!(!killed("the_vmm_sets_up_devices", Thread::Vmm, call));
 }
 
+/// As when the guest places a BAR of one of the host's devices, which the
+/// DMA of another then reaches.
+#[test]
+fn a_vcpu_maps_a_dma_buf() {
+    // SAFETY: an ioctl on a descriptor that is not open fails.
+    let call = || _ = unsafe { libc::syscall(SYS_ioctl, -1, IOMMU_IOAS_MAP_FILE, 0) };
+    assert!(!killed("a_vcpu_maps_a_dma_buf", Thread::Vcpu, call));
+}
+
+/// The VMM did, when it opened the device.
+#[test]
+fn a_vcpu_makes_no_dma_buf() {
+    // SAFETY: as above.
+    let call = || _ = unsafe { libc::syscall(SYS_ioctl, -1, VFIO_DEVICE_FEATURE, 0) };
+    assert!(killed("a_vcpu_makes_no_dma_buf", Thread::Vcpu, call));
+}
+
 /// The thread that waits for SIGTERM may yet have to when the filter comes.
 #[test]
 fn the_vmm_waits_for_a_signal() {

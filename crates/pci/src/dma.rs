@@ -1,6 +1,9 @@
 //! What each function reaches by DMA: all of guest RAM, until an IOMMU
 //! attaches the function to a domain and it reaches that domain's mappings.
 //!
+//! A host's device, which does its own DMA, also reaches the BARs of the
+//! others that the hierarchy lets it, by the same addresses or mappings.
+//!
 //! With Address Translation Services, the IOMMU also gives the function
 //! those mappings to cache, and it reaches guest RAM by the translated
 //! addresses.
@@ -13,6 +16,7 @@ use in_flight::AllReaders;
 use log::warn;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -134,6 +138,34 @@ pub struct Mapping {
     pub perm: Permissions,
 }
 
+/// Memory in a BAR of a host's device, for the DMA of others.
+#[derive(Clone, Debug)]
+pub struct BarMemory {
+    /// The guest physical address it is at.
+    pub gpa: u64,
+    /// In bytes.
+    pub len: u64,
+    /// The dma-buf that is this memory.
+    pub dma_buf: Arc<File>,
+    /// Changes when the mappings made of `dma_buf` before are dead: the kernel
+    /// revokes them for good when the device is reset or its memory is off.
+    pub epoch: u64,
+}
+
+impl PartialEq for BarMemory {
+    fn eq(&self, other: &Self) -> bool {
+        (self.gpa, self.len, self.epoch) == (other.gpa, other.len, other.epoch)
+            && Arc::ptr_eq(&self.dma_buf, &other.dma_buf)
+    }
+}
+
+impl BarMemory {
+    const fn overlaps(&self, start: u64, len: u64) -> bool {
+        // To the last byte: the end may be 2^64.
+        self.gpa <= start + (len - 1) && start <= self.gpa + (self.len - 1)
+    }
+}
+
 /// Where a device that does its own DMA, such as a vfio-user server, hears
 /// of mappings: as offsets into the file behind guest RAM.
 pub trait Mapper: Send + fmt::Debug {
@@ -141,6 +173,14 @@ pub trait Mapper: Send + fmt::Debug {
     fn map(&mut self, m: &Mapping, at: FileOffset) -> io::Result<()>;
     /// Takes away the mapping of the `len` bytes at `iova`.
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
+    /// Whether the device can be given memory in others' BARs.
+    fn maps_bars(&self) -> bool {
+        false
+    }
+    /// Adds `m`, whose memory is at `offset` in `dma_buf`.
+    fn map_bar(&mut self, _m: &Mapping, _dma_buf: &File, _offset: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// An IOMMU's tables, in which it looks up a function's translations as the
@@ -177,6 +217,7 @@ pub struct Requester {
     /// The mappings are those of `bypass`; changes with `state` locked.
     bypass: AtomicBool,
     device_tlb: Option<Box<dyn DeviceTlb>>,
+    maps_bars: bool,
     mappings_max: usize,
     /// Held for a whole change, `state` only while it changes mappings: I/O
     /// the change waits for may need `state` to look up more.
@@ -191,6 +232,8 @@ struct State {
     mapper: Option<Box<dyn Mapper>>,
     /// Where to look up what `mappings` lacks, if it is only a cache.
     walker: Option<Box<dyn Walker>>,
+    /// What the mapper can map besides RAM; none overlap it or another.
+    bars: Vec<BarMemory>,
 }
 
 impl Requester {
@@ -198,12 +241,14 @@ impl Requester {
     pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> Self {
         let r = Self {
             mappings_max: mappings_max(&ram),
+            maps_bars: mapper.as_ref().is_some_and(|m| m.maps_bars()),
             ram,
             iotlb: RwLock::default(),
             state: Mutex::new(State {
                 mappings: BTreeMap::new(),
                 mapper,
                 walker: None,
+                bars: Vec::new(),
             }),
             bypass: AtomicBool::new(false),
             device_tlb: None,
@@ -274,6 +319,54 @@ impl Requester {
         });
     }
 
+    /// Whether `reach_bars` has any effect.
+    pub const fn maps_bars(&self) -> bool {
+        self.maps_bars
+    }
+
+    /// Has the function reach `bars`, and no other device's memory: at its
+    /// guest physical address if the function bypasses the IOMMU, or else
+    /// where the IOMMU maps it. Of any that overlap, RAM and then the first
+    /// is reached.
+    pub fn reach_bars(&self, bars: Vec<BarMemory>) {
+        if !self.maps_bars {
+            return;
+        }
+        let mut now: Vec<BarMemory> = Vec::with_capacity(bars.len());
+        for b in bars {
+            let ram = |r: &<GuestMemoryMmap as GuestMemoryBackend>::R| {
+                b.overlaps(r.start_addr().0, r.len())
+            };
+            if !self.ram.iter().any(ram) && !now.iter().any(|n| b.overlaps(n.gpa, n.len)) {
+                now.push(b);
+            }
+        }
+        self.change(|s| {
+            if s.bars == now {
+                return false;
+            }
+            let was = std::mem::replace(&mut s.bars, now);
+            let changed: Vec<Mapping> = (s.mappings.values())
+                .filter(|m| bar(&was, m) != bar(&s.bars, m))
+                .copied()
+                .collect();
+            for m in changed.iter().filter(|m| bar(&was, m).is_some()) {
+                unmap(s, m);
+            }
+            for m in &changed {
+                if bar(&s.bars, m).is_some() {
+                    self.tell(s, m);
+                }
+            }
+            if self.bypass.load(Ordering::Acquire) {
+                let identity = self.identity(s);
+                self.replace(s, &(0..u64::MAX), identity);
+            }
+            // Only the device reaches them: no I/O of the VMM's is in flight.
+            false
+        });
+    }
+
     /// Has `f` change the mappings, and if it says it took any away, waits
     /// for the I/O that may have looked them up.
     fn change(&self, f: impl FnOnce(&mut State) -> bool) {
@@ -313,7 +406,8 @@ impl Requester {
         };
         match walker.walk(range) {
             Translations::Bypass => {
-                self.replace(s, &(0..u64::MAX), self.identity());
+                let identity = self.identity(s);
+                self.replace(s, &(0..u64::MAX), identity);
                 self.bypass.store(true, Ordering::Release);
             }
             Translations::Mappings(m) => {
@@ -325,13 +419,17 @@ impl Requester {
         }
     }
 
-    fn identity(&self) -> impl Iterator<Item = Mapping> {
-        self.ram.iter().map(|r| Mapping {
-            iova: r.start_addr().0,
-            len: r.len(),
-            gpa: r.start_addr().0,
-            perm: Permissions::ReadWrite,
-        })
+    fn identity(&self, s: &State) -> Vec<Mapping> {
+        let ram = self.ram.iter().map(|r| (r.start_addr().0, r.len()));
+        let bars = s.bars.iter().map(|b| (b.gpa, b.len));
+        ram.chain(bars)
+            .map(|(gpa, len)| Mapping {
+                iova: gpa,
+                len,
+                gpa,
+                perm: Permissions::ReadWrite,
+            })
+            .collect()
     }
 
     /// Has the function's Address Translation Cache, if it has one, drop
@@ -351,7 +449,8 @@ impl Requester {
     pub fn bypass(&self) {
         self.change(|s| {
             s.walker = None;
-            let removed = self.replace(s, &(0..u64::MAX), self.identity());
+            let identity = self.identity(s);
+            let removed = self.replace(s, &(0..u64::MAX), identity);
             self.bypass.store(true, Ordering::Release);
             removed
         });
@@ -440,19 +539,28 @@ impl Requester {
             m.perm,
         ));
         drop(iotlb);
-        if let Some(mapper) = &mut s.mapper
-            && m.perm != Permissions::No
-        {
-            match self.backing(&m) {
-                Some(at) => {
-                    if let Err(e) = mapper.map(&m, at) {
-                        warn!("DMA map {m:x?}: {e}");
-                    }
-                }
-                None => warn!("DMA map {m:x?}: not guest RAM"),
-            }
-        }
+        self.tell(s, &m);
         s.mappings.insert(m.iova, m);
+    }
+
+    /// Has the mapper, if there is one, add `m`.
+    fn tell(&self, s: &mut State, m: &Mapping) {
+        let Some(mapper) = &mut s.mapper else {
+            return;
+        };
+        if m.perm == Permissions::No {
+            return;
+        }
+        let told = if let Some(at) = self.backing(m) {
+            mapper.map(m, at)
+        } else if let Some(b) = bar(&s.bars, m) {
+            mapper.map_bar(m, &b.dma_buf, m.gpa - b.gpa)
+        } else {
+            return warn!("DMA map {m:x?}: neither guest RAM nor a BAR it reaches");
+        };
+        if let Err(e) = told {
+            warn!("DMA map {m:x?}: {e}");
+        }
     }
 
     fn remove(&self, s: &mut State, m: &Mapping) {
@@ -461,12 +569,8 @@ impl Requester {
             .write()
             .unwrap()
             .invalidate_mapping(range, m.len as usize);
-        if let Some(mapper) = &mut s.mapper
-            && m.perm != Permissions::No
-            && self.backing(m).is_some()
-            && let Err(e) = mapper.unmap(m.iova, m.len)
-        {
-            warn!("DMA unmap {m:x?}: {e}");
+        if self.backing(m).is_some() || bar(&s.bars, m).is_some() {
+            unmap(s, m);
         }
     }
 
@@ -476,6 +580,24 @@ impl Requester {
         let at = m.gpa - r.start_addr().0;
         let f = r.file_offset()?;
         (at + m.len <= r.len()).then(|| FileOffset::from_arc(Arc::clone(f.arc()), f.start() + at))
+    }
+}
+
+/// The one of `bars` that all of `m` is in.
+fn bar<'a>(bars: &'a [BarMemory], m: &Mapping) -> Option<&'a BarMemory> {
+    bars.iter().find(|b| {
+        let at = m.gpa.checked_sub(b.gpa);
+        at.is_some_and(|at| at < b.len && m.len <= b.len - at)
+    })
+}
+
+/// Has the mapper, if there is one, take away `m`, which it was told of.
+fn unmap(s: &mut State, m: &Mapping) {
+    if let Some(mapper) = &mut s.mapper
+        && m.perm != Permissions::No
+        && let Err(e) = mapper.unmap(m.iova, m.len)
+    {
+        warn!("DMA unmap {m:x?}: {e}");
     }
 }
 

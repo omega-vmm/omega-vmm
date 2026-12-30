@@ -1,10 +1,16 @@
-use crate::{Vfio, caps};
+use crate::{DmaBuf, Vfio, caps, dma_buf};
+use iommufd_bindings::{
+    iommu_ioas_map_file, iommufd_ioas_map_flags_IOMMU_IOAS_MAP_FIXED_IOVA as FIXED_IOVA,
+    iommufd_ioas_map_flags_IOMMU_IOAS_MAP_READABLE as READABLE,
+    iommufd_ioas_map_flags_IOMMU_IOAS_MAP_WRITEABLE as WRITEABLE,
+};
 use iommufd_ioctls::IommuFd;
 use pci::dma::{Mapper, Mapping};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::File;
 use std::io;
-use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::Arc;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
@@ -15,8 +21,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// A function on this host, bound to vfio-pci, without its VFs.
 ///
 /// Configuration space skips its SR-IOV and VF Resizable BAR capabilities.
-/// Its DMA reaches what the VMM maps into its I/O address space: all of RAM,
-/// or what the guest's IOMMU maps.
+/// Its DMA reaches what the VMM maps into its I/O address space: all of RAM
+/// and the BARs of others like it, or what the guest's IOMMU maps of them.
 pub struct Host {
     device: VfioDevice,
     iommufd: Arc<VfioIommufd>,
@@ -108,6 +114,10 @@ impl Vfio for Host {
             mmaps: BTreeMap::new(),
         })
     }
+
+    fn dma_bufs(&self, index: u32) -> Vec<DmaBuf> {
+        dma_buf::export(&self.device, index)
+    }
 }
 
 /// A function's I/O address space.
@@ -155,5 +165,30 @@ impl Mapper for Dma {
         let end = iova.saturating_add(len);
         self.mmaps.retain(|at, _| !(iova..end).contains(at));
         Ok(())
+    }
+
+    fn maps_bars(&self) -> bool {
+        true
+    }
+
+    /// The kernel takes the memory away again, for good, when the device it
+    /// is of is reset, turns its memory off or is closed; `unmap` is still to
+    /// follow.
+    fn map_bar(&mut self, m: &Mapping, dma_buf: &File, offset: u64) -> io::Result<()> {
+        let access = match m.perm {
+            Permissions::Read => READABLE,
+            Permissions::Write => WRITEABLE,
+            Permissions::No | Permissions::ReadWrite => READABLE | WRITEABLE,
+        };
+        let map = iommu_ioas_map_file {
+            size: size_of::<iommu_ioas_map_file>() as u32,
+            flags: FIXED_IOVA | access,
+            ioas_id: self.iommufd.ioas().id(),
+            fd: dma_buf.as_raw_fd(),
+            start: offset,
+            length: m.len,
+            iova: m.iova,
+        };
+        (self.iommufd.iommufd().map_iommu_ioas_file(&map)).map_err(io::Error::other)
     }
 }

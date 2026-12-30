@@ -67,8 +67,9 @@ enum Iommu {
 ///
 /// A change is done once the call that makes it returns: a register write,
 /// or a device plugged in or out. The hierarchy changes first, and then,
-/// with it unlocked, the doorbells and the IOMMU follow. They follow what the
-/// hierarchy is by then, so of two changes at once the later prevails.
+/// with it unlocked, the doorbells, what the host's devices reach of each
+/// other and the IOMMU follow. They follow what the hierarchy is by then, so
+/// of two changes at once the later prevails.
 #[derive(Debug)]
 pub(crate) struct Fabric {
     root: RootComplex<vm_config::Device>,
@@ -84,7 +85,8 @@ pub(crate) struct Fabric {
     doorbells: Mutex<Vec<Doorbell>>,
     /// The IOMMU, if a root port has one.
     iommu: OnceLock<Iommu>,
-    /// For one thread at a time to tell the IOMMU of its functions.
+    /// For one thread at a time to tell the IOMMU of its functions, and
+    /// those of what they reach.
     translated: Mutex<()>,
 }
 
@@ -205,10 +207,14 @@ impl Fabric {
     }
 
     /// Has the hypervisor signal the doorbells that are now reached, and no
-    /// others, and the IOMMU translate the functions there now are.
+    /// others, the host's devices reach the BARs they now may, and the IOMMU
+    /// translate the functions there now are.
     fn follow(&self) {
         self.sync_doorbells();
         let _translated = self.translated.lock().unwrap();
+        for (function, bars) in self.root.routing().get().bar_access() {
+            function.reach_bars(bars);
+        }
         let now = || self.root.routing().get().translated();
         match self.iommu.get() {
             Some(Iommu::Virtio { endpoints, .. }) => endpoints.sync(now()),
@@ -418,17 +424,22 @@ mod tests {
     use super::*;
     use hypervisor::Arch;
     use machine::Arch as _;
-    use pci::recording_msi_sender;
+    use pci::config_space::{ConfigSpace, PciId};
+    use pci::dma::{BarMemory, Mapper, Mapping, Requester};
+    use pci::{ConfigRequest, recording_msi_sender};
+    use pci_fabric::PciDevice;
     use pci_spec::{self as spec, BRIDGE_SBR, CMD_BUS_MASTER, CMD_MEM, pcie};
     use pcie_link::tlp::DeviceRequest;
     use pcie_link::{Addr, Message, Stream};
     use seccomp::Seccomp;
     use serde_json::json;
+    use std::fs::File;
+    use std::io;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap};
 
     const COMMAND: u64 = spec::COMMAND as u64;
     const BAR0: u64 = spec::BAR0 as u64;
@@ -596,7 +607,7 @@ mod tests {
     }
 
     /// A write of the device on the link's to memory.
-    fn dma(link: &mut Stream, addr: u64, value: u32) -> std::io::Result<()> {
+    fn dma(link: &mut Stream, addr: u64, value: u32) -> io::Result<()> {
         let data = value.to_le_bytes().to_vec();
         let write = DeviceRequest::Write {
             requester: LINKED,
@@ -749,5 +760,151 @@ mod tests {
                 mover.unwrap();
             }
         });
+    }
+
+    /// Where a function's I/O address space has a BAR mapped.
+    #[derive(Clone, Debug, Default)]
+    struct Space(Arc<Mutex<BTreeSet<u64>>>);
+
+    impl Mapper for Space {
+        fn map(&mut self, _: &Mapping, _: FileOffset) -> io::Result<()> {
+            Ok(())
+        }
+        fn unmap(&mut self, iova: u64, _: u64) -> io::Result<()> {
+            self.0.lock().unwrap().remove(&iova);
+            Ok(())
+        }
+        fn maps_bars(&self) -> bool {
+            true
+        }
+        fn map_bar(&mut self, m: &Mapping, _: &File, _: u64) -> io::Result<()> {
+            assert!(self.0.lock().unwrap().insert(m.iova), "twice");
+            Ok(())
+        }
+    }
+
+    /// Stands in for a device of the host's, with 1 MiB of memory at BAR0.
+    #[derive(Debug)]
+    struct Passed {
+        cfg: ConfigSpace,
+        dma: Arc<Requester>,
+        dma_buf: Arc<File>,
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    impl Passed {
+        fn new() -> (Self, Space) {
+            let id = PciId {
+                vendor: 0x1234,
+                device: 1,
+                class: 0x0012_0000,
+                revision: 0,
+            };
+            let mut cfg = ConfigSpace::endpoint(id, 0, 0);
+            cfg.bar(spec::BAR0, MIB, 0);
+            let ram = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let space = Space::default();
+            let dma = Requester::new(ram, Some(Box::new(space.clone())));
+            let passed = Self {
+                cfg,
+                dma: Arc::new(dma),
+                dma_buf: Arc::new(File::open("/dev/null").unwrap()),
+            };
+            (passed, space)
+        }
+    }
+
+    impl PciDevice for Passed {
+        fn config_request(&mut self, _: ConfigRequest, off: u16, access: Access<'_>) -> bool {
+            self.cfg.access(off, access);
+            true
+        }
+        fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
+            false
+        }
+        fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+            out.push((at, Arc::clone(&self.dma)));
+        }
+        fn bar_memory(&self, out: &mut Vec<BarMemory>) {
+            let gpa = self.cfg.bar_address(spec::BAR0);
+            if self.cfg.mem_enabled() && gpa != 0 {
+                out.push(BarMemory {
+                    gpa,
+                    len: MIB,
+                    dma_buf: Arc::clone(&self.dma_buf),
+                    epoch: 0,
+                });
+            }
+        }
+    }
+
+    /// Each reaches the other's BAR where it is, by the time the write that
+    /// moves it returns, for as long as it is there.
+    #[test]
+    fn hosts_devices_reach_each_others_bars_as_the_guest_places_them() {
+        let pci = json!([{"type": "root_port", "id": "rp0"}, {"type": "root_port", "id": "rp1"}]);
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let fabric = boot(pci, &mem, Arc::new(()));
+        let [a, b] = ["rp0", "rp1"].map(|id| {
+            let (device, space) = Passed::new();
+            let config = json!({"type": "disk", "path": "/dev/null"});
+            let config = serde_json::from_value(config).unwrap();
+            let device: Box<dyn PciDevice> = Box::new(device);
+            (fabric.change_port(id, |port| port.insert(device, config))).unwrap();
+            space
+        });
+        let reached = |s: &Space| s.0.lock().unwrap().iter().copied().collect::<Vec<_>>();
+
+        let ports = [Bdf::new(0, 1, 0), Bdf::new(0, 2, 0)];
+        // Of two places for its BAR.
+        let place = |n: u64, away: u64| Arch::MAP.mmio32.start + (2 * n + away) * MIB;
+        let buses = ports.map(|port| {
+            let mut buses = [0; 4];
+            let function = Arch::MAP.ecam.start + (u64::from(port.id()) << 12);
+            fabric.mmio_read(MmioAddress(function), 0x18, &mut buses);
+            buses[1]
+        });
+        let devices = buses.map(|bus| Bdf::new(bus, 0, 0));
+        for n in [0, 1] {
+            let (base, limit) = (place(n, 0) >> 16, place(n, 1) >> 16);
+            let port = ports[n as usize];
+            write(&fabric, port, 0x20, (limit << 16 | base) as u32);
+            write(&fabric, port, COMMAND, CMD_MEM | CMD_BUS_MASTER);
+            write(&fabric, devices[n as usize], BAR0, place(n, 0) as u32);
+        }
+        assert!(reached(&a).is_empty() && reached(&b).is_empty());
+        for device in devices {
+            write(&fabric, device, COMMAND, CMD_MEM);
+        }
+        assert_eq!(reached(&a), [place(1, 0)]);
+        assert_eq!(reached(&b), [place(0, 0)]);
+
+        // Both at once, as two vCPUs may.
+        thread::scope(|s| {
+            for (n, peer) in [(0, &b), (1, &a)] {
+                let fabric = &fabric;
+                s.spawn(move || {
+                    for i in 1..=500 {
+                        let to = place(n, i % 2);
+                        write(fabric, devices[n as usize], BAR0, to as u32);
+                        assert_eq!(reached(peer), [to]);
+                    }
+                });
+            }
+        });
+
+        write(&fabric, ports[0], COMMAND, CMD_MEM);
+        assert_eq!(reached(&a), [0; 0], "its port is no bus master");
+        assert_eq!(reached(&b), [place(0, 0)]);
+        write(&fabric, ports[0], COMMAND, CMD_MEM | CMD_BUS_MASTER);
+        assert_eq!(reached(&a), [place(1, 0)]);
+        write(&fabric, devices[1], COMMAND, 0);
+        assert_eq!(reached(&a), [0; 0], "its memory is off");
+
+        let slot = capability(&fabric, ports[0]) + u64::from(pcie::SLOTCTL);
+        write(&fabric, ports[0], slot, pcie::SLOT_POWER_OFF);
+        assert_eq!(fabric.change_port("rp0", Port::unplug), Some(true));
+        assert_eq!(reached(&b), [0; 0], "it is gone");
     }
 }

@@ -1,6 +1,9 @@
 use super::*;
-use crate::ErrorMessage;
+use crate::{ErrorMessage, PciDevice};
+use pci::dma::{Mapper, Mapping};
+use std::fs::File;
 use std::io;
+use vm_memory::FileOffset;
 
 /// A device that never says anything. Of a size, so that no two are one.
 #[derive(Debug)]
@@ -184,4 +187,141 @@ fn the_root_complex_routes_down_by_address_and_completions_by_id() {
             .is_some_and(|l| Arc::ptr_eq(&l, &b))
     );
     assert!(r.requester(Bdf::new(2, 0, 0)).is_none(), "the switch");
+}
+
+/// A host's device: it can be given others' memory, and has some at `bar`.
+#[derive(Debug)]
+struct Passed {
+    dma: Arc<Requester>,
+    bar: u64,
+}
+
+#[derive(Debug)]
+struct Iommufd;
+
+impl Mapper for Iommufd {
+    fn map(&mut self, _: &Mapping, _: FileOffset) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&mut self, _: u64, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn maps_bars(&self) -> bool {
+        true
+    }
+}
+
+impl PciDevice for Passed {
+    fn config_request(&mut self, _: ConfigRequest, _: u16, _: Access<'_>) -> bool {
+        false
+    }
+    fn memory_request(&mut self, _: u64, _: Access<'_>) -> bool {
+        false
+    }
+    fn requesters(&self, at: Bdf, out: &mut Vec<(Bdf, Arc<Requester>)>) {
+        out.push((at, Arc::clone(&self.dma)));
+    }
+    fn bar_memory(&self, out: &mut Vec<BarMemory>) {
+        out.push(BarMemory {
+            gpa: self.bar,
+            len: 0x1000,
+            dma_buf: Arc::new(File::open("/dev/null").unwrap()),
+            epoch: 0,
+        });
+    }
+}
+
+fn passed(bar: u64) -> Node {
+    let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
+    let dma = Arc::new(Requester::new(ram, Some(Box::new(Iommufd))));
+    Node::Device(Arc::new(Slot::new(Box::new(Passed { dma, bar }))))
+}
+
+const C: Bdf = Bdf::new(6, 0, 0);
+const C_BAR: u64 = 0xd000_0000;
+const MIB: u64 = 1 << 20;
+
+/// A and B below a switch, and C below a root port of its own, with each
+/// port's ACS Control `acs`; what each then reaches, once `change` is made
+/// to the root ports, of which the first has the switch.
+fn reached(acs: u32, change: fn(&mut [Node])) -> [Vec<u64>; 3] {
+    let ports = vec![
+        port("sw0.0", A_BAR..=A_BAR + MIB - 1, A.bus, acs, passed(A_BAR)),
+        port("sw0.1", B_BAR..=B_BAR + MIB - 1, B.bus, acs, passed(B_BAR)),
+    ];
+    let upstream = bridge(A_BAR..=B_BAR + MIB - 1, 2..=4);
+    let mut roots = [
+        port(
+            "rp0",
+            A_BAR..=B_BAR + MIB - 1,
+            1,
+            acs,
+            Node::Switch { upstream, ports },
+        ),
+        port("rp1", C_BAR..=C_BAR + MIB - 1, C.bus, acs, passed(C_BAR)),
+    ];
+    change(&mut roots);
+    let access = Routing::new(roots.into()).bar_access();
+    let addresses = access
+        .iter()
+        .map(|(_, bars)| bars.iter().map(|b| b.gpa).collect());
+    addresses.collect::<Vec<_>>().try_into().unwrap()
+}
+
+fn bridge_of(port: &mut Node) -> &mut Bridge {
+    let Node::Port { bridge, .. } = port else {
+        panic!("{port:?}");
+    };
+    bridge
+}
+
+/// The bridge of A's port, below `rp0`.
+fn above_a(rp0: &mut Node) -> &mut Bridge {
+    let Node::Port { below, .. } = rp0 else {
+        panic!("{rp0:?}");
+    };
+    let Some(Node::Switch { ports, .. }) = below.as_deref_mut() else {
+        panic!("no switch");
+    };
+    bridge_of(&mut ports[0])
+}
+
+#[test]
+fn hosts_devices_reach_each_other_whatever_acs_redirects() {
+    let all = [vec![B_BAR, C_BAR], vec![A_BAR, C_BAR], vec![A_BAR, B_BAR]];
+    for acs in [0, acs::P2P_REQUEST_REDIRECT, acs::SOURCE_VALIDATION] {
+        assert_eq!(reached(acs, |_| ()), all);
+    }
+}
+
+#[test]
+fn hosts_devices_reach_only_what_every_port_forwards() {
+    let off = reached(0, |r| {
+        above_a(&mut r[0]).bus_master = false;
+    });
+    assert_eq!(off, [vec![], vec![A_BAR, C_BAR], vec![A_BAR, B_BAR]]);
+    let off = reached(0, |r| bridge_of(&mut r[0]).bus_master = false);
+    assert_eq!(off, [vec![], vec![], vec![A_BAR, B_BAR]]);
+    let off = reached(0, |r| bridge_of(&mut r[1]).windows.clear());
+    assert_eq!(off, [vec![B_BAR], vec![A_BAR], vec![A_BAR, B_BAR]]);
+    let part = reached(0, |r| {
+        bridge_of(&mut r[1]).windows = vec![C_BAR..=C_BAR + 0x7ff];
+    });
+    assert_eq!(part, [vec![B_BAR], vec![A_BAR], vec![A_BAR, B_BAR]]);
+    let unnumbered = reached(0, |r| bridge_of(&mut r[1]).buses = None);
+    assert_eq!(unnumbered[2], [0; 0]);
+}
+
+/// Also told so: it may have reached some before.
+#[test]
+fn a_hosts_device_whose_link_is_down_reaches_nothing() {
+    let down = reached(0, |r| {
+        if let Node::Port {
+            below, unlinked, ..
+        } = &mut r[1]
+        {
+            std::mem::swap(below, unlinked);
+        }
+    });
+    assert_eq!(down, [vec![B_BAR], vec![A_BAR], vec![]]);
 }

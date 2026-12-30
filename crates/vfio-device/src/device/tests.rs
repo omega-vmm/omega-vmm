@@ -1,6 +1,7 @@
 use super::*;
+use crate::DmaBuf;
 use pci::config_space::{ConfigSpace, PciId, PortType};
-use pci::dma::{Mapper, Mapping};
+use pci::dma::{BarMemory, Mapper, Mapping};
 use pci::{Msis, recording_msi_sender};
 use pci_spec::{self as spec, BAR0};
 use std::collections::BTreeMap;
@@ -103,6 +104,16 @@ impl Vfio for Fake {
 
     fn mapper(&self) -> Box<dyn Mapper> {
         Box::new(FakeDma(Arc::clone(&self.state)))
+    }
+
+    /// As if of BAR0 but for its MSI-X table: smaller pages than any host's.
+    fn dma_bufs(&self, index: u32) -> Vec<DmaBuf> {
+        assert_eq!(index, 0, "the only memory BAR");
+        let file = Arc::new(File::open("/dev/null").unwrap());
+        vec![DmaBuf {
+            range: 0..0x800,
+            file,
+        }]
     }
 }
 
@@ -269,4 +280,90 @@ fn sriov_enables_vfs_behind_the_pf() {
     assert_eq!(read(&mut d, VF1, 0), None);
     assert_eq!(vf1_state.lock().unwrap().resets, 1);
     assert!(!mem_write(&mut d, 0xd000_1004, &[7]));
+}
+
+fn bar_memory(d: &VfioDevice) -> Vec<BarMemory> {
+    let mut out = Vec::new();
+    d.bar_memory(&mut out);
+    out
+}
+
+fn addresses(d: &VfioDevice) -> Vec<(u64, u64)> {
+    bar_memory(d).iter().map(|b| (b.gpa, b.len)).collect()
+}
+
+const BAR: u32 = 0xc000_0000;
+
+/// A device whose BAR0 others' DMA can be given, where BAR0 is.
+fn sharing(pf: Box<dyn Vfio>) -> VfioDevice {
+    let mut d = device(pf, Vec::new(), &recording_msi_sender().0);
+    write(&mut d, BAR0, BAR);
+    write(&mut d, spec::COMMAND, spec::CMD_MEM);
+    d
+}
+
+#[test]
+fn bar_memory_is_where_the_bar_is() {
+    let mut d = sharing(fake(0xbeef).0);
+    let at = u64::from(BAR);
+    assert_eq!(addresses(&d), [(at, 0x800)]);
+    write(&mut d, BAR0, BAR + 0x1000);
+    assert_eq!(addresses(&d), [(at + 0x1000, 0x800)]);
+    write(&mut d, spec::COMMAND, spec::CMD_BUS_MASTER);
+    assert_eq!(addresses(&d), [], "memory decode is off");
+    write(&mut d, spec::COMMAND, spec::CMD_MEM);
+    assert_eq!(addresses(&d), [(at + 0x1000, 0x800)]);
+    d.reset();
+    assert_eq!(addresses(&d), []);
+}
+
+/// After whatever has the kernel revoke the dma-bufs, and after nothing
+/// else: to map them again interrupts DMA.
+#[test]
+fn bar_memory_is_new_once_the_kernel_revoked_it() {
+    let (mut pf, _) = fake(0xbeef);
+    let pcie = spec::find_cap(|reg| pf.config_u32(reg), spec::CAP_PCIE).unwrap();
+    let mut d = sharing(pf);
+    let mut last = bar_memory(&d);
+    let mut same = |d: &VfioDevice| {
+        let now = bar_memory(d);
+        now == std::mem::replace(&mut last, now.clone())
+    };
+    write(&mut d, spec::COMMAND, spec::CMD_MEM | spec::CMD_BUS_MASTER);
+    write(&mut d, pcie + spec::pcie::DEVCTL, 0xf);
+    write(&mut d, BAR0, BAR);
+    assert!(same(&d));
+
+    write(&mut d, pcie + spec::pcie::DEVCTL, spec::pcie::INITIATE_FLR);
+    assert!(!same(&d), "a Function Level Reset");
+    write(&mut d, spec::COMMAND, 0);
+    write(&mut d, spec::COMMAND, spec::CMD_MEM);
+    assert!(!same(&d), "off and on, though none looked meanwhile");
+    d.reset();
+    write(&mut d, BAR0, BAR);
+    write(&mut d, spec::COMMAND, spec::CMD_MEM);
+    assert!(!same(&d), "a reset");
+}
+
+#[test]
+fn a_function_in_d3hot_has_no_bar_memory() {
+    let id = PciId {
+        vendor: 0x1234,
+        device: 1,
+        class: 0x0012_0000,
+        revision: 1,
+    };
+    let mut cfg = ConfigSpace::endpoint(id, 0x1234, 1);
+    cfg.bar(BAR0, 0x1000, 0);
+    cfg.bar(BAR0 + 4, 0x80, spec::BAR_IO);
+    let pm = cfg.cap(spec::CAP_PM, 8);
+    let state = Arc::default();
+    let mut d = sharing(Box::new(Fake { cfg, state }));
+    let awake = bar_memory(&d);
+    assert_eq!(awake.len(), 1);
+    write(&mut d, pm + 4, 3);
+    assert_eq!(addresses(&d), []);
+    write(&mut d, pm + 4, 0);
+    assert_eq!(bar_memory(&d).len(), 1);
+    assert_ne!(bar_memory(&d), awake, "to be mapped again");
 }

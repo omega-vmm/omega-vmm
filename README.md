@@ -20,7 +20,8 @@ machine, and exchange PCI Express packets with the guest over a socket.
 ## Features
 
 - **PCI Express**: switches, native hot-plug, Advanced Error Reporting,
-  SR-IOV and peer-to-peer DMA
+  SR-IOV and [peer-to-peer DMA](docs/pci-express.md#peer-to-peer-dma) between
+  devices of some kinds
 - **Virtio devices**: network, block, vsock, console and rng
 - **Shared directories**: virtio-fs, served by virtiofsd over vhost-user
 - **IOMMU**: virtio-iommu, or an emulated Intel VT-d

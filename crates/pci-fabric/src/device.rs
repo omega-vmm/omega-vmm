@@ -1,5 +1,5 @@
 use metrics::Count;
-use pci::dma::Requester;
+use pci::dma::{BarMemory, Requester};
 use pci::{Access, Bdf, ConfigRequest, Doorbell};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,9 @@ pub trait PciDevice: Send + fmt::Debug {
     /// Appends each function of this device, which is at `at`, that masters
     /// DMA, by its Requester ID.
     fn requesters(&self, _at: Bdf, _out: &mut Vec<(Bdf, Arc<Requester>)>) {}
+    /// Appends the memory in this device's BARs that others' DMA can be
+    /// given.
+    fn bar_memory(&self, _out: &mut Vec<BarMemory>) {}
     /// Says whether the ports above forward requests from this device: each
     /// is a bus master.
     fn set_forwarded(&mut self, _forwarded: bool) {}
