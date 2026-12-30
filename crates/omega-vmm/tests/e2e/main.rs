@@ -491,6 +491,12 @@ fn net_on_a_tap() {
     let names = queues.map(|q| q.unwrap().file_name().into_string().unwrap());
     assert_eq!(names.filter(|name| name.starts_with("rx-")).count(), 2);
     vm.power_off();
+
+    // And the same tap with one.
+    let vm = Vm::boot("--root-port id=rp0 --net tap=omega-mq0,bus=rp0");
+    vm.sh("ip link set eth0 up");
+    check_net(&vm);
+    vm.power_off();
 }
 
 /// 1 MiB each way, on a connection of the host's and one of the guest's.
