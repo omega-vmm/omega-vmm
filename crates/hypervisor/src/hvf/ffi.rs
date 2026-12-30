@@ -49,6 +49,7 @@ unsafe extern "C" {
     pub(super) fn hv_vm_create(config: Config) -> Return;
     pub(super) fn hv_vm_destroy() -> Return;
     pub(super) fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> Return;
+    pub(super) fn hv_vm_unmap(ipa: u64, size: usize) -> Return;
 
     pub(super) fn hv_gic_config_create() -> Config;
     pub(super) fn hv_gic_config_set_distributor_base(config: Config, ipa: u64) -> Return;

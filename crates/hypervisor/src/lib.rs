@@ -20,7 +20,7 @@ pub use hvf::Vm as Hypervisor;
 pub use kvm::Vm as Hypervisor;
 pub use metrics::Metrics;
 pub use vcpu::{Exit, Vcpu};
-pub use vm::{Exits, Memory, Vm};
+pub use vm::{Exits, Hotplug, Memory, Vm};
 
 /// The architecture of the guests that the hypervisor runs.
 pub type Arch = <Hypervisor as Vm>::Arch;
