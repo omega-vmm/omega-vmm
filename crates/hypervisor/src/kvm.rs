@@ -11,6 +11,7 @@ use aarch64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x86_64 as arch;
 
+use crate::descriptor_limit;
 use crate::exit_durations::Access;
 use crate::failures::Failures;
 use crate::vcpu::{self, Exit};
@@ -77,6 +78,7 @@ impl crate::Vm for Vm {
         topology: Topology,
     ) -> Result<Self> {
         interrupt_vcpus()?;
+        descriptor_limit::raise(u64::MAX)?;
         let kvm = Kvm::new().map_err(|e| match e.errno() {
             libc::ENOENT => anyhow!("no /dev/kvm: is KVM enabled?"),
             libc::EACCES => anyhow!("no access to /dev/kvm: add yourself to the kvm group"),

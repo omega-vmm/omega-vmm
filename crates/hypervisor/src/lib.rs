@@ -2,6 +2,7 @@
 //! a [`Vm`] with a [`Vcpu`], and one is compiled in; the vCPUs' threads are
 //! the same for both.
 
+mod descriptor_limit;
 mod exit_durations;
 mod failures;
 #[cfg(target_os = "macos")]
