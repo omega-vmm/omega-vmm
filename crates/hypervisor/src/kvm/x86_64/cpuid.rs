@@ -7,6 +7,8 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, Kvm};
 use machine::x86_64::{Leaf, Topology};
+use std::arch::x86_64::{__cpuid, CpuidResult};
+use std::ops::RangeInclusive;
 
 /// Leaf 1's ECX.
 const VMX: u32 = 1 << 5;
@@ -25,6 +27,9 @@ const AMX_COMPLEX: u32 = 1 << 8;
 /// The leaves of AMX's tiles and of its multiplier.
 const AMX_LEAVES: [u32; 2] = [0x1d, 0x1e];
 
+/// The leaves of the processor's name, such as "Intel(R) Xeon(R) ...".
+const NAME: RangeInclusive<u32> = 0x8000_0002..=0x8000_0004;
+
 /// CPUID for every vCPU, before its topology. With `nested` the guest can
 /// run KVM guests, which it otherwise can where the host allows it.
 pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
@@ -42,6 +47,7 @@ pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
         }
     }
     hide_amx(&mut cpuid);
+    set_name(&mut cpuid, __cpuid);
     match nested {
         Some(true) => ensure!(
             has_virtualization(&cpuid),
@@ -51,6 +57,16 @@ pub(super) fn supported(kvm: &Kvm, nested: Option<bool>) -> Result<CpuId> {
         None => {}
     }
     Ok(cpuid)
+}
+
+/// Gives the processor the name it has on `host`, which KVM leaves blank.
+fn set_name(cpuid: &mut CpuId, host: impl Fn(u32) -> CpuidResult) {
+    for e in cpuid.as_mut_slice() {
+        if NAME.contains(&e.function) {
+            let CpuidResult { eax, ebx, ecx, edx } = host(e.function);
+            (e.eax, e.ebx, e.ecx, e.edx) = (eax, ebx, ecx, edx);
+        }
+    }
 }
 
 /// How many bits wide physical addresses are.
@@ -179,6 +195,35 @@ mod tests {
             entry(0x1c, 0, !0, !0),
         ];
         assert_eq!(cpuid.as_slice(), expected);
+    }
+
+    #[test]
+    fn the_processor_has_its_name_on_the_host() {
+        let functions = [
+            0x8000_0001,
+            0x8000_0002,
+            0x8000_0003,
+            0x8000_0004,
+            0x8000_0005,
+        ];
+        let blank = functions.map(|function| kvm_cpuid_entry2 {
+            function,
+            ..Default::default()
+        });
+        let mut cpuid = CpuId::from_entries(&blank).unwrap();
+        set_name(&mut cpuid, |n| CpuidResult {
+            eax: n,
+            ebx: 1,
+            ecx: 2,
+            edx: 3,
+        });
+        let entries = cpuid.as_slice();
+        let named = entries.iter().map(|e| (e.eax, e.ebx, e.ecx, e.edx));
+        let expected = functions.map(|n| match n {
+            0x8000_0002..=0x8000_0004 => (n, 1, 2, 3),
+            _ => (0, 0, 0, 0),
+        });
+        assert!(named.eq(expected));
     }
 
     /// Every field, as Linux makes do with a wrong one.

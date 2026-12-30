@@ -122,6 +122,14 @@ fn cpu_topology_and_numa() {
     assert_eq!(shared(2), last(2));
     if X86_64 {
         assert_eq!(read(&format!("{cpu}/topology/die_id")), "1");
+        let model = |cpuinfo: &str| {
+            let mut lines = cpuinfo.lines();
+            lines
+                .find(|l| l.starts_with("model name"))
+                .map(str::to_owned)
+        };
+        let host = fs::read_to_string("/proc/cpuinfo").unwrap();
+        assert_eq!(model(&read("/proc/cpuinfo")), model(&host));
         // On some arm64 hosts Linux shows none: docs/platforms.md.
         assert_eq!(shared(3), last(4));
     }
