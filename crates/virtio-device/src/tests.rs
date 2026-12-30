@@ -26,9 +26,9 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_WRITE_ZEROES,
-    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD,
-    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_WRITE_ZEROES,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
+    VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_WRITE_ZEROES,
 };
 use virtio_bindings::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_bindings::virtio_ids::{
@@ -818,6 +818,25 @@ mod blk_device {
             std::thread::yield_now();
         }
         (d, buf, disk)
+    }
+
+    /// The host may have no fsync for the file, as it has none for a pipe,
+    /// or for one on a file system that cannot be written.
+    #[test]
+    fn a_read_only_disk_has_nothing_to_flush() {
+        let config = BlkConfig {
+            path: "pipe".into(),
+            readonly: true,
+            direct: false,
+            queues: 1,
+            serial: String::new(),
+        };
+        let (file, _disk) = std::io::pipe().unwrap();
+        let file = File::from(OwnedFd::from(file));
+        let blk = Blk::with(config, file, SECTOR as u64).unwrap();
+        let bench = Bench::new(Box::new(blk));
+        let mut d = Driver::ready(bench, REQUIRED | bit(VIRTIO_BLK_F_FLUSH));
+        assert_eq!(d.request(VIRTIO_BLK_T_FLUSH, 0, &[]), (VIRTIO_BLK_S_OK, 1));
     }
 
     #[test]

@@ -546,6 +546,8 @@ impl Disk {
         let (write, len) = match kind {
             VIRTIO_BLK_T_IN => (false, writable),
             VIRTIO_BLK_T_OUT => (true, readable - HEADER),
+            // Nothing was written, and the host may have no fsync for the file.
+            VIRTIO_BLK_T_FLUSH if self.readonly => return done(vq, VIRTIO_BLK_S_OK, 1),
             VIRTIO_BLK_T_FLUSH => return Ok(Some(slot(vq, Op::Flush))),
             VIRTIO_BLK_T_DISCARD | VIRTIO_BLK_T_WRITE_ZEROES => {
                 return match self.range(vq, chain, kind, features) {
