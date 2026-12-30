@@ -216,6 +216,77 @@ fn disk_blocks_are_freed() {
     vm.power_off();
 }
 
+#[test]
+fn memory_hotplug() {
+    let image = image("vmm0");
+    check_memory_hotplug(&disk(&image, "vmm0"));
+}
+
+/// VFIO maps what comes for a device that does its own DMA, and lets go of
+/// what goes, with an IOMMU or without.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "nested_guests_have_disks runs it in a guest"]
+fn guest_memory_hotplug() {
+    for iommu in ["on", "off"] {
+        check_memory_hotplug(&format!(
+            "--root-port id=rp0,iommu={iommu} --vfio device=0000:01:00.0,bus=rp0"
+        ));
+    }
+}
+
+/// Memory comes, is used, for the DMA of the disk that `args` give too, and
+/// goes back to the host; a guest that reboots has what was last requested.
+fn check_memory_hotplug(args: &str) {
+    let mut vm = Vm::boot_to_reboot(&format!("--memory 512M --memory-hotplug max=2560M {args}"));
+    // For Linux to keep nothing there that it cannot move.
+    let prepare = "echo online_movable > /sys/devices/system/memory/auto_online_blocks";
+    let total = |vm: &Vm| -> u64 {
+        let kib = vm.sh("awk '/^MemTotal/ {print $2}' /proc/meminfo");
+        kib.parse::<u64>().unwrap() / 1024
+    };
+    // On macOS less when that is short of memory, and compresses some.
+    let resident = |vm: &Vm| -> u64 {
+        // busybox's ps, in a guest, takes no process.
+        let script = format!(
+            "ps -o rss= -p {0} 2>/dev/null || awk '/^VmRSS/ {{print $2}}' /proc/{0}/status",
+            vm.pid()
+        );
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+        let kib = String::from_utf8(out.stdout).unwrap();
+        kib.trim().parse::<u64>().unwrap() / 1024
+    };
+    vm.sh(prepare);
+    assert!(total(&vm) < 512);
+    vm.remote("memory 2560M").unwrap();
+    assert!(total(&vm) > 2300);
+
+    // More than it booted with; Linux has the disk write to what came.
+    vm.wait("test -b /dev/vda");
+    vm.sh("mkdir /m && mount -t tmpfs -o size=2G tmpfs /m");
+    vm.sh("dd if=/dev/zero of=/m/file bs=1M count=1024 2>/dev/null");
+    vm.sh("dd if=/dev/vda of=/m/disk bs=2M iflag=direct 2>/dev/null && cmp /dev/vda /m/disk");
+    let used = resident(&vm);
+    assert!(used > 1024 || cfg!(target_os = "macos"), "{used} MiB");
+    vm.sh("cmp -n 1073741824 /m/file /dev/zero && umount /m");
+    vm.remote("memory 512M").unwrap();
+    assert!(total(&vm) < 512);
+    // What it booted with, all touched by now, and what omega-vmm needs.
+    let left = resident(&vm);
+    assert!(left < 800, "{left} MiB of {used}");
+    assert!(vm.metrics().contains("virtio_mem_plugged_bytes 0\n"));
+
+    vm.remote("memory 1G").unwrap();
+    let boot = vm.agent.boot_id().unwrap();
+    vm.stop("reboot");
+    vm.wait_boot(&boot);
+    vm.remote("memory 1G").unwrap();
+    assert!(total(&vm) > 900);
+    let refused = vm.remote("memory 3G").unwrap_err();
+    assert!(refused.contains("from 512M to 2560M"), "{refused}");
+    vm.power_off();
+}
+
 /// Reads more from a virtio-rng than it gives a request, twice, and again
 /// from another, plugged in once the first is out.
 #[test]
@@ -665,7 +736,7 @@ fn boot_nesting(args: &str) -> Vm {
 fn nested_guests_have_disks() {
     let image = image("");
     let vm = boot_nesting(&format!(
-        "--cpus 2 --memory 2G --root-port id=rp0,iommu=on {},bus=rp0",
+        "--cpus 2 --memory 6G --root-port id=rp0,iommu=on {},bus=rp0",
         disk(&image, "vmm0")
     ));
     let boot = |device: &str| {
@@ -691,6 +762,11 @@ fn nested_guests_have_disks() {
          echo ${PWD##*/}",
     );
     boot(&format!("--vfio device={address}"));
+    // The tests are in the nested image of arm64 only.
+    #[cfg(target_arch = "aarch64")]
+    vm.sh("ip link set lo up
+         E2E_BUILD=/nested E2E_BIN=/bin /nested/e2e/e2e-bin guest_memory_hotplug --exact \
+         --ignored --nocapture >/dev/console 2>&1");
     vm.power_off();
 }
 

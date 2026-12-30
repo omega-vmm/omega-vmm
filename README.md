@@ -27,6 +27,8 @@ machine, and exchange PCI Express packets with the guest over a socket.
 - **IOMMU**: virtio-iommu, or an emulated Intel VT-d
 - **Device passthrough**: VFIO and vfio-user
 - **CPU and memory topology**: sockets, dies, cores, threads and NUMA nodes
+- **Memory hot-plug**: a running guest's memory grows and
+  [shrinks](docs/management.md#memory-hot-plug), with virtio-mem
 - **Nested virtualization**: guests can run VMs of their own
 - **Management**: a REST API, a command-line client and Prometheus metrics
 - **Sandboxing**: a seccomp filter for each thread
