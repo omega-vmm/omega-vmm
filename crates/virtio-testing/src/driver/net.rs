@@ -2,7 +2,7 @@
 //! queue and in on a receive queue, of queue pair 0 (5.1.2).
 
 use crate::{Buf, Driver};
-use pci_testing::{Function, Wire};
+use pci_testing::{Function, HOST, Wire};
 use std::collections::HashMap;
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4,
@@ -48,7 +48,13 @@ pub struct Net<F> {
 impl<F: Function + Wire> Net<F> {
     /// With every feature offered but guest offloads.
     pub fn new(dev: F) -> Self {
-        let mut d = Driver::new(dev);
+        Self::new_in(dev, HOST)
+    }
+
+    /// `new`, its rings and buffers in the host's RAM from `ram`, as
+    /// `Driver::new_in`.
+    pub fn new_in(dev: F, ram: u64) -> Self {
+        let mut d = Driver::new_in(dev, ram);
         let offered = d.device_features();
         d.start(offered & !GUEST_OFFLOADS);
         Self {
