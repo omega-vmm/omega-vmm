@@ -39,6 +39,7 @@ pub fn shared(ranges: &[Range<u64>]) -> io::Result<GuestMemoryMmap> {
         offset += len;
     }
     file.set_len(offset)?;
+    host::fix_size(&file)?;
     let ram = GuestMemoryMmap::from_ranges_with_files(&regions).map_err(io::Error::other)?;
     host::advise_huge_pages(&ram);
     Ok(ram)
@@ -129,6 +130,17 @@ mod tests {
             );
             assert_eq!(read(half.start - BASE), 1, "of other memory");
         }
+    }
+
+    #[test]
+    fn no_other_process_can_resize_shared_memory() {
+        let ram = shared(&[0..LEN, BASE..BASE + LEN]).unwrap();
+        let region = ram.find_region(GuestAddress(0)).unwrap();
+        let file = region.file_offset().unwrap().file();
+        for len in [0, LEN, LEN * 4] {
+            assert!(file.set_len(len).is_err(), "{len}");
+        }
+        assert_eq!(file.metadata().unwrap().len(), LEN * 2);
     }
 
     #[test]
