@@ -11,12 +11,13 @@ use aarch64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x86_64 as arch;
 
-use crate::Memory;
 use crate::exit_durations::Access;
 use crate::failures::Failures;
 use crate::vcpu::{self, Exit};
+use crate::{Hotplug, Memory};
 use anyhow::{Context, Result, anyhow};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
+use guest_ram::HotplugBlocks;
 use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use libc::c_int;
@@ -26,7 +27,7 @@ use pci::{Doorbell, Doorbells, MsiSender};
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::signal::{Killable, SIGRTMIN};
 
 /// What KVM keeps of the VM, which a reset makes anew.
@@ -68,7 +69,13 @@ impl crate::Vm for Vm {
     type Arch = arch::Arch;
     type Vcpu = Vcpu;
 
-    fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self> {
+    fn new(
+        size: u64,
+        hotplug: u64,
+        shared: bool,
+        nested: Option<bool>,
+        topology: Topology,
+    ) -> Result<Self> {
         interrupt_vcpus()?;
         let kvm = Kvm::new().map_err(|e| match e.errno() {
             libc::ENOENT => anyhow!("no /dev/kvm: is KVM enabled?"),
@@ -76,7 +83,8 @@ impl crate::Vm for Vm {
             _ => anyhow!("opening /dev/kvm: {e}"),
         })?;
         let cpu = arch::Cpu::new(&kvm, nested)?;
-        let memory = Memory::new::<arch::Arch>(size, shared, cpu.physical_address_bits()?)?;
+        let memory =
+            Memory::new::<arch::Arch>(size, hotplug, shared, cpu.physical_address_bits()?)?;
         let machine = create(&kvm, &cpu, topology, &memory.ram)?;
         Ok(Self {
             kvm,
@@ -109,6 +117,15 @@ impl crate::Vm for Vm {
 
     fn devices(&self) -> Vec<PlatformDevice> {
         arch::devices(self.msi_sender())
+    }
+
+    fn hotplug_blocks(&self) -> Arc<dyn HotplugBlocks> {
+        Arc::new(Slots {
+            machine: Arc::clone(&self.machine),
+            all: self.memory.dma.all().clone(),
+            hotplug: self.memory.hotplug.clone().expect("a hot-plug region"),
+            first: self.memory.ram.num_regions() as u32,
+        })
     }
 
     fn doorbells(&self) -> Arc<dyn Doorbells> {
@@ -187,6 +204,47 @@ impl Doorbells for IoEventFds {
             .unregister_ioevent(&doorbell.fd, &addr, NoDatamatch);
         drop(machine);
         self.check(doorbell, result);
+    }
+}
+
+/// A memory slot for each block plugged in, after those of the RAM that the
+/// guest boots with.
+#[derive(Debug)]
+struct Slots {
+    machine: Arc<RwLock<Machine>>,
+    all: GuestMemoryMmap,
+    hotplug: Hotplug,
+    first: u32,
+}
+
+impl Slots {
+    /// Gives the slot of the block at `gpa` `size` bytes, or with none,
+    /// deletes it.
+    fn set(&self, gpa: u64, size: u64) -> io::Result<()> {
+        let host = self.all.get_host_address(GuestAddress(gpa));
+        let n = (gpa - self.hotplug.region.start) / self.hotplug.block_size;
+        let region = kvm_userspace_memory_region {
+            slot: self.first + n as u32,
+            flags: 0,
+            guest_phys_addr: gpa,
+            memory_size: size,
+            userspace_addr: host.map_err(io::Error::other)? as u64,
+        };
+        let machine = self.machine.read().unwrap();
+        // SAFETY: the mapping lives in the `Vm`'s `memory`, which outlives
+        // KVM's VM.
+        unsafe { machine.fd.set_user_memory_region(region) }?;
+        Ok(())
+    }
+}
+
+impl HotplugBlocks for Slots {
+    fn map(&self, gpa: u64) -> io::Result<()> {
+        self.set(gpa, self.hotplug.block_size)
+    }
+
+    fn unmap(&self, gpa: u64) -> io::Result<()> {
+        self.set(gpa, 0)
     }
 }
 

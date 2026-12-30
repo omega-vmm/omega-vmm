@@ -94,15 +94,15 @@ impl Vm {
         let exits = mpsc::channel();
         signals::stop_vm(exits.0.clone())?;
         let shared = config.shared_memory || config.pci.iter().any(vm_config::Device::maps_memory);
-        let hypervisor = Hypervisor::new(config.memory.0, shared, config.nested, topology)?;
-        let Memory { ram, mmio64 } = hypervisor.memory();
+        let hypervisor = Hypervisor::new(config.memory.0, 0, shared, config.nested, topology)?;
+        let Memory { dma, mmio64, .. } = hypervisor.memory();
         let fabric = Fabric::new(Arch::MAP.ecam, mmio64.clone(), hypervisor.doorbells());
         let devices = Devices(Arc::clone(&fabric));
         let factory = DeviceFactory::new(
             &fabric,
             &Arch::MAP,
             hypervisor.msi_sender(),
-            ram,
+            dma,
             seccomp,
             topology.count().min(host::HERE.disk_queues),
         );

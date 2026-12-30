@@ -17,6 +17,7 @@ use crate::failures::Failures;
 use anyhow::{Result, ensure};
 use event::eventfd::EventFd;
 use ffi::{Return, check};
+use guest_ram::HotplugBlocks;
 use log::warn;
 use machine::aarch64::layout::{FDT, GICD, GICR, MSI_FRAME, MSI_IRQS};
 use machine::aarch64::{Aarch64, Conduit, Firmware, Topology};
@@ -24,10 +25,11 @@ use machine::{Line, Topology as _};
 use pci::{Doorbell, Doorbells, MsiSender};
 use power::{Power, Start};
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 use vcpu::Shared;
 pub use vcpu::{Kicker, Seed, Vcpu};
-use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 /// The first macOS whose framework has a GIC.
 const MACOS: u32 = 15;
@@ -48,6 +50,33 @@ impl Doorbells for Registry {
         if (doorbells.get(&doorbell.addr)).is_some_and(|fd| Arc::ptr_eq(fd, &doorbell.fd)) {
             doorbells.remove(&doorbell.addr);
         }
+    }
+}
+
+/// The blocks of memory plugged in, each a mapping.
+#[derive(Debug)]
+struct Blocks {
+    machine: Arc<RwLock<Machine>>,
+    all: GuestMemoryMmap,
+    block_size: usize,
+}
+
+impl HotplugBlocks for Blocks {
+    fn map(&self, gpa: u64) -> io::Result<()> {
+        let host = self.all.get_host_address(GuestAddress(gpa));
+        let host = host.map_err(io::Error::other)?;
+        let _machine = self.machine.read().unwrap();
+        // SAFETY: the mapping is RAM's alone, and dropping the `Vm` destroys
+        // the framework's before it goes.
+        let mapped = unsafe { ffi::hv_vm_map(host.cast(), gpa, self.block_size, ffi::MEMORY_RWX) };
+        check(mapped, "mapping memory plugged in").map_err(io::Error::other)
+    }
+
+    fn unmap(&self, gpa: u64) -> io::Result<()> {
+        let _machine = self.machine.read().unwrap();
+        // SAFETY: it takes any address, and fails if there is no VM.
+        let unmapped = unsafe { ffi::hv_vm_unmap(gpa, self.block_size) };
+        check(unmapped, "unmapping memory").map_err(io::Error::other)
     }
 }
 
@@ -72,7 +101,13 @@ impl crate::Vm for Vm {
     type Arch = Aarch64;
     type Vcpu = Vcpu;
 
-    fn new(size: u64, shared: bool, nested: Option<bool>, topology: Topology) -> Result<Self> {
+    fn new(
+        size: u64,
+        hotplug: u64,
+        shared: bool,
+        nested: Option<bool>,
+        topology: Topology,
+    ) -> Result<Self> {
         let version = host::version()?;
         ensure!(
             version >= MACOS,
@@ -100,7 +135,7 @@ impl crate::Vm for Vm {
             ffi::hv_vm_config_get_max_ipa_size,
             "the guest's address size",
         )?;
-        let memory = Memory::new::<Aarch64>(size, shared, ipa_bits)?;
+        let memory = Memory::new::<Aarch64>(size, hotplug, shared, ipa_bits)?;
         let vm = Self {
             machine: Arc::new(RwLock::new(Machine(false))),
             doorbells: Arc::default(),
@@ -137,6 +172,20 @@ impl crate::Vm for Vm {
                     bad.log(format_args!("MSI {addr:#x} {data:#x}: {e}"));
                 }
             }
+        })
+    }
+
+    fn hotplug_blocks(&self) -> Arc<dyn HotplugBlocks> {
+        let block_size = self
+            .memory
+            .hotplug
+            .as_ref()
+            .expect("a hot-plug region")
+            .block_size;
+        Arc::new(Blocks {
+            machine: Arc::clone(&self.machine),
+            all: self.memory.dma.all().clone(),
+            block_size: block_size as usize,
         })
     }
 
