@@ -234,9 +234,9 @@ impl Ring {
         submit(&submitter, &mut queue);
     }
 
-    /// Waits until a request, or a part of one, is done.
-    pub fn wait(&mut self) -> io::Result<()> {
-        self.submit();
+    /// Starts what is still queued, and waits until a request, or a part of
+    /// one, is done; not if the kernel does not take all that is queued.
+    pub fn wait(&self) -> io::Result<()> {
         self.uring.submit_and_wait(1).map(|_| ())
     }
 
