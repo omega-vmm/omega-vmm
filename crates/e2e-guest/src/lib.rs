@@ -9,6 +9,7 @@ pub mod check;
 pub mod disk;
 pub mod mem;
 pub mod nvme;
+pub mod p2p;
 pub mod pci;
 pub mod sys;
 pub mod tap;

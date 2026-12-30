@@ -35,7 +35,8 @@ A device can reach another's BARs if both are of the same one of these kinds:
 - **[Passed through](#passthrough) from the host with VFIO**: needs a host
   with Linux 6.19 or later, built with `CONFIG_PCI_P2PDMA`. On an older one
   the devices work, but not peer-to-peer, and omega-vmm logs a warning once
-  there are two. **This has not yet been tested on hardware.**
+  there are two. **This has been tested only with emulated devices, in a
+  [nested guest](testing.md#peer-to-peer-dma), not yet on hardware.**
 
 No other pair can: not one of each kind, nor virtio or vfio-user devices,
 whose DMA reaches only guest memory.

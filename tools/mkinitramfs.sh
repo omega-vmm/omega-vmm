@@ -1,11 +1,16 @@
 #!/bin/bash
 # The guest image: busybox, crates/e2e-guest/init, the e2e tests as e2e-guest and
-# guest-agent, and the kernel modules crates/e2e-guest/kernel-modules names.
+# guest-agent, and the kernel modules crates/e2e-guest/kernel-modules names, of
+# the kernel most tests boot or with p2p, of `tools/fetch.sh p2p`'s.
 set -euo pipefail
 
-out=${1:?usage: $0 <out.cpio>}
+out=${1:?usage: $0 <out.cpio> [p2p]}
 top=$(cd "$(dirname "$0")/.." && pwd)
 source "$top/tools/common.sh"
+if [[ ${2:-} == p2p ]]; then
+    KVER=$P2P_KVER
+    kroot=$top/build/kernel/$KVER/root
+fi
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 

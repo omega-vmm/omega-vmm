@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
-use vfio_ioctls::{DmaMapFlags, VfioIommufd};
+use vfio_ioctls::{DmaMapFlags, VfioIommufd, VfioOps};
 
 pub const PAGE: usize = 4096;
 
@@ -66,6 +66,11 @@ impl Pages {
 
     /// Lets the devices in `ioas` read and write these pages at `iova`.
     pub fn map(&self, ioas: &VfioIommufd, iova: u64) -> Result<()> {
+        self.map_in(ioas, iova)
+    }
+
+    /// `map`, in either kind of I/O address space.
+    pub fn map_in(&self, ioas: &dyn VfioOps, iova: u64) -> Result<()> {
         let flags = DmaMapFlags::READ | DmaMapFlags::WRITE;
         // SAFETY: every access to the pages is volatile, and the IOMMU keeps
         // them pinned while mapped, even past `self`.
