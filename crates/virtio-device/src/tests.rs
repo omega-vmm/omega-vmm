@@ -323,6 +323,25 @@ mod console {
 
     virtio_testing::virtio_conformance!(VIRTIO);
 
+    /// A worker that settles has nothing left to do: one that went on
+    /// looking at the pipe never would.
+    #[test]
+    fn input_that_ends_leaves_the_worker_idle() {
+        let (console, input) = Console::new(Box::new(std::io::sink()), true).unwrap();
+        let mut input = input.unwrap();
+        let mut d = Driver::ready(Bench::new(Box::new(console)), REQUIRED);
+        let bufs = [0, 16, 16].map(|len| d.buffer(len, true));
+        for buf in bufs {
+            d.add(0, &[buf]);
+        }
+        d.kick(0);
+        input.write_all(b"last").unwrap();
+        drop(input);
+        d.dev.dev.settle();
+        let used: Vec<_> = d.drain(0).into_iter().map(|(_, len)| len).collect();
+        assert_eq!(used, [0, 4]);
+    }
+
     /// Whether a transmitted chain of `bufs` breaks the ring.
     fn breaks_the_ring(bufs: &[Buf]) -> bool {
         let mut d = Driver::ready(console_bench(), REQUIRED);
