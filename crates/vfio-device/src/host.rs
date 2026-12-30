@@ -6,17 +6,22 @@ use iommufd_bindings::{
 };
 use iommufd_ioctls::IommuFd;
 use pci::dma::{Mapper, Mapping};
+use pci_spec as spec;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use vfio_bindings::bindings::vfio::VFIO_PCI_CONFIG_REGION_INDEX as CONFIG;
 use vfio_ioctls::{DmaMapFlags, VfioDevice, VfioIommufd};
 use vm_memory::{FileOffset, MmapRegion, Permissions};
 use vmm_sys_util::eventfd::EventFd;
+
+/// `_IO` of VFIO's request 11, which `vfio_bindings` leaves out.
+const VFIO_DEVICE_RESET: libc::Ioctl = 0x3b6f;
 
 /// A function on this host, bound to vfio-pci, without its VFs.
 ///
@@ -25,6 +30,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// and the BARs of others like it, or what the guest's IOMMU maps of them.
 pub struct Host {
     device: VfioDevice,
+    /// `device`'s own, for `VfioDevice` tells of no error in using it.
+    file: File,
     iommufd: Arc<VfioIommufd>,
     /// The extended capability headers that skip the hidden capabilities.
     headers: BTreeMap<u16, u32>,
@@ -56,17 +63,33 @@ impl Host {
         let iommufd = Arc::new(iommufd);
         let device = VfioDevice::new(&sysfs, Arc::<VfioIommufd>::clone(&iommufd), true)
             .map_err(io::Error::other)?;
+        // SAFETY: the device keeps its descriptor open.
+        let file = unsafe { BorrowedFd::borrow_raw(device.as_raw_fd()) };
+        let file = File::from(file.try_clone_to_owned()?);
         let mut config = [0; 4096];
-        device.region_read(CONFIG, &mut config, 0);
+        // One that is not PCI Express has the first 256 bytes alone.
+        let len = config.len().min(device.get_region_size(CONFIG) as usize);
+        file.read_exact_at(&mut config[..len], device.get_region_offset(CONFIG))?;
         let headers = caps::unlinked(|reg| {
             let at = usize::from(reg);
             u32::from_le_bytes(config[at..at + 4].try_into().unwrap())
         });
         Ok(Self {
             device,
+            file,
             iommufd,
             headers,
         })
+    }
+
+    /// Where in `file` the `len` bytes at `off` of region `index` are.
+    fn place(&self, index: u32, off: u64, len: usize) -> io::Result<u64> {
+        let end = off.checked_add(len as u64);
+        if end.is_none_or(|end| end > self.device.get_region_size(index)) {
+            let e = format!("region {index} has no {len} bytes at {off:#x}");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
+        Ok(self.device.get_region_offset(index) + off)
     }
 }
 
@@ -76,7 +99,13 @@ impl Vfio for Host {
     }
 
     fn read(&mut self, index: u32, off: u64, data: &mut [u8]) -> io::Result<()> {
-        self.device.region_read(index, data, off);
+        if index == CONFIG && off >= self.region_size(CONFIG) {
+            // No extended capabilities, where there is no space for any.
+            data.fill(0);
+            return Ok(());
+        }
+        let at = self.place(index, off, data.len())?;
+        self.file.read_exact_at(data, at)?;
         if index == CONFIG {
             caps::overlay(&self.headers, off, data);
         }
@@ -84,8 +113,8 @@ impl Vfio for Host {
     }
 
     fn write(&mut self, index: u32, off: u64, data: &[u8]) -> io::Result<()> {
-        self.device.region_write(index, data, off);
-        Ok(())
+        let at = self.place(index, off, data.len())?;
+        self.file.write_all_at(data, at)
     }
 
     fn set_irqs(&mut self, index: u32, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -103,9 +132,16 @@ impl Vfio for Host {
         (self.device.enable_irq(index, fds.iter().collect())).map_err(io::Error::other)
     }
 
+    /// Its DMA stops first: not every function can be reset, and Linux gives
+    /// one that can its Command register back.
     fn reset(&mut self) -> io::Result<()> {
-        self.device.reset();
-        Ok(())
+        let stopped = self.write(CONFIG, spec::COMMAND.into(), &[0; 2]);
+        // SAFETY: the request takes no argument.
+        let reset = unsafe { libc::ioctl(self.file.as_raw_fd(), VFIO_DEVICE_RESET) };
+        if reset < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stopped
     }
 
     fn mapper(&self) -> Box<dyn Mapper> {
@@ -141,9 +177,8 @@ impl Mapper for Dma {
         let (flags, prot) = match m.perm {
             Permissions::Read => (read, libc::PROT_READ),
             Permissions::Write => (write, libc::PROT_READ | libc::PROT_WRITE),
-            Permissions::No | Permissions::ReadWrite => {
-                (read | write, libc::PROT_READ | libc::PROT_WRITE)
-            }
+            Permissions::ReadWrite => (read | write, libc::PROT_READ | libc::PROT_WRITE),
+            Permissions::No => return Ok(()),
         };
         let len = usize::try_from(m.len).map_err(io::Error::other)?;
         let mmap =
@@ -178,7 +213,8 @@ impl Mapper for Dma {
         let access = match m.perm {
             Permissions::Read => READABLE,
             Permissions::Write => WRITEABLE,
-            Permissions::No | Permissions::ReadWrite => READABLE | WRITEABLE,
+            Permissions::ReadWrite => READABLE | WRITEABLE,
+            Permissions::No => return Ok(()),
         };
         let map = iommu_ioas_map_file {
             size: size_of::<iommu_ioas_map_file>() as u32,
