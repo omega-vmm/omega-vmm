@@ -8,10 +8,8 @@
 //!   GET    /v1/ports               every port, in tree order
 //!   GET    /v1/ports/{id}          one port
 //!   GET    /v1/ports/{id}/device   what is in it
-//!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it;
-//!                                  into an occupied port, in place of its
-//!                                  device: the link is down until the guest
-//!                                  powers the slot off and on
+//!   PUT    /v1/ports/{id}/device   hot-plug a device, and anything below it,
+//!                                  into an empty port
 //!   DELETE /v1/ports/{id}/device   press the attention button; the port is
 //!                                  `ejecting` until the guest powers it off
 //!   POST   /v1/ports/{id}/errors   the port detects an error, such as
@@ -156,6 +154,7 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
     reply.unwrap_or_else(|e| {
         let status = match e {
             Error::NoPort(_) | Error::Empty(_) => 404,
+            Error::Occupied(_) => 409,
             Error::Invalid(_) => 400,
         };
         error(status, e)
@@ -273,6 +272,20 @@ mod tests {
             Value::Null
         );
         assert_eq!(handle(&vmm, "GET", "/v1/ports/sw0.1", "").0, 404);
+    }
+
+    #[test]
+    fn an_occupied_port_takes_no_other_device() {
+        let vmm = setup();
+        let switch = |id| json!({"type": "switch", "id": id, "ports": [null]});
+        let put = |id| handle(&vmm, "PUT", "/v1/ports/rp0/device", &switch(id).to_string());
+
+        assert_eq!(put("old").0, 201);
+        let (code, body) = put("new");
+        assert_eq!(code, 409, "{body}");
+        assert_eq!(body["error"], "rp0 is occupied: unplug its device first");
+        let (_, device) = handle(&vmm, "GET", "/v1/ports/rp0/device", "");
+        assert_eq!(device, switch("old"));
     }
 
     #[test]

@@ -105,7 +105,7 @@ fuzz_target!(|ops: Vec<Op>| {
             Op::Io { port, access } => access.access(|a| root.pio(0xcf8 + u16::from(port % 8), a)),
             Op::Plug { port } => {
                 if let Some(port) = root.change().port_mut(id(port)) {
-                    port.replace(console(&ram, &msi_sender), ());
+                    drop(port.plug(console(&ram, &msi_sender), ()));
                 }
             }
             Op::Unplug { port } => {

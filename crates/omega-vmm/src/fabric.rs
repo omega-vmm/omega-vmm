@@ -28,6 +28,7 @@ use vtd::RemappingUnit;
 pub(crate) enum Error {
     NoPort(String),
     Empty(String),
+    Occupied(String),
     Invalid(anyhow::Error),
 }
 
@@ -36,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Self::NoPort(id) => write!(f, "no port {id}"),
             Self::Empty(id) => write!(f, "{id} is empty"),
+            Self::Occupied(id) => write!(f, "{id} is occupied: unplug its device first"),
             Self::Invalid(e) => write!(f, "{e:#}"),
         }
     }
@@ -238,7 +240,7 @@ impl Fabric {
         iommu: vm_config::Iommu,
     ) -> anyhow::Result<()> {
         pci.iter_mut().for_each(vm_config::Device::give_macs);
-        self.check_ids(&pci, None)?;
+        self.check_ids(&pci)?;
         let built = pci
             .iter()
             .map(|dev| factory.build(dev, Placement::RootBus))
@@ -334,17 +336,9 @@ impl Fabric {
         device.ok_or_else(|| Error::Empty(id.into()))
     }
 
-    /// Checks that `devices` add no port of an ID there is, but those of
-    /// `replacing`, which they take the place of.
-    pub(crate) fn check_ids(
-        &self,
-        devices: &[vm_config::Device],
-        replacing: Option<&vm_config::Device>,
-    ) -> anyhow::Result<()> {
+    /// Checks that `devices` add no port of an ID there is.
+    pub(crate) fn check_ids(&self, devices: &[vm_config::Device]) -> anyhow::Result<()> {
         let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
-        for id in replacing.into_iter().flat_map(vm_config::Device::port_ids) {
-            ids.remove(&id);
-        }
         for id in devices.iter().flat_map(vm_config::Device::port_ids) {
             ensure!(ids.insert(id.clone()), "two ports are {id}");
         }
