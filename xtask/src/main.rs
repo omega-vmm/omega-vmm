@@ -35,7 +35,7 @@ enum Task {
     Vmm,
     /// The guest image build/guest.cpio, with the e2e tests.
     Guest,
-    /// Boot guests to test the VMM, with the tests of crates/e2e-harness.
+    /// Boot guests to test the VMM, with crates/omega-vmm/tests/e2e.
     E2e {
         /// Runs the tests with this in their names. Two sets need more, and
         /// run only by name: nested, guests of guests, and ubuntu, Ubuntu's
@@ -45,13 +45,6 @@ enum Task {
             trailing_var_arg = true,
             allow_hyphen_values = true
         )]
-        args: Vec<OsString>,
-    },
-    /// Measure the VMM's virtio devices, beside another build's: see
-    /// `bench --help`.
-    #[command(disable_help_flag = true)]
-    Bench {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
     /// Boot Ubuntu's cloud image from virtio-blk and give its console
@@ -71,7 +64,6 @@ fn main() -> Result<()> {
         Task::Vmm => vmm(),
         Task::Guest => guest(),
         Task::E2e { args } => e2e(&args),
-        Task::Bench { args } => bench(&args),
         Task::Ubuntu => {
             vmm()?;
             script("tools/fetch.sh", ["ubuntu"])?;
@@ -94,7 +86,7 @@ fn lint() -> Result<()> {
 fn clippy(target: Option<&str>) -> Result<()> {
     // The tests that boot guests are no target unless named, and with
     // --all-targets not even then.
-    for targets in [&["--all-targets"][..], &["--test", "vm"]] {
+    for targets in [&["--all-targets"][..], &["--test", "e2e"]] {
         let mut command = at_top("cargo");
         command.arg("clippy").args(targets);
         if let Some(target) = target {
@@ -149,34 +141,21 @@ fn e2e(args: &[OsString]) -> Result<()> {
     vmm()?;
     guest()?;
     let mut test = at_top("cargo");
-    test.args(["test", "-p", "e2e-harness", "--test", "vm", "--"]);
+    test.args(["test", "-p", "omega-vmm", "--test", "e2e", "--"]);
     let args = match args.split_first() {
         Some((name, args)) if name == "nested" => {
             script("tools/mknested.sh", ["build/nested.cpio"])?;
-            test.args(["nested::", "--include-ignored"]);
+            test.args(["nested", "--include-ignored"]);
             args
         }
         Some((name, args)) if name == "ubuntu" => {
             script("tools/fetch.sh", ["ubuntu"])?;
-            test.args(["ubuntu::", "--include-ignored"]);
+            test.args(["ubuntu", "--include-ignored"]);
             args
         }
         _ => args,
     };
     run(test.args(args))
-}
-
-fn bench(args: &[OsString]) -> Result<()> {
-    vmm()?;
-    guest()?;
-    cargo(["build", "--release", "-p", "e2e-bench"])?;
-    // In the caller's directory, to which the paths it is given are relative.
-    let mut bench = Command::new(Path::new(TOP).join("target/release/e2e-bench"));
-    if !MACOS {
-        // Its disk is to be in memory.
-        bench.env("TMPDIR", "/dev/shm");
-    }
-    run(bench.args(args))
 }
 
 fn cargo<const N: usize>(args: [&str; N]) -> Result<()> {

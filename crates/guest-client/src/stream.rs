@@ -45,7 +45,7 @@ impl Stream {
     }
 
     /// Tries `io` until it is done or the deadline is past.
-    fn patiently<F>(&self, mut io: F) -> io::Result<usize>
+    fn until_deadline<F>(&self, mut io: F) -> io::Result<usize>
     where
         F: FnMut(&UnixStream) -> io::Result<usize>,
     {
@@ -64,13 +64,13 @@ impl Stream {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.patiently(|mut socket| socket.read(buf))
+        self.until_deadline(|mut socket| socket.read(buf))
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.patiently(|mut socket| socket.write(buf))
+        self.until_deadline(|mut socket| socket.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {

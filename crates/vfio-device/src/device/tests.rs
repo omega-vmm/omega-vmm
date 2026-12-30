@@ -110,7 +110,7 @@ impl Vfio for Fake {
 struct FakeDma(Arc<Mutex<State>>);
 
 impl Mapper for FakeDma {
-    fn map(&mut self, m: &Mapping, _file: &File, _offset: u64) -> io::Result<()> {
+    fn map(&mut self, m: &Mapping, _: vm_memory::FileOffset) -> io::Result<()> {
         self.0.lock().unwrap().dma.push((m.iova, m.len));
         Ok(())
     }

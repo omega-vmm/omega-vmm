@@ -49,6 +49,8 @@ pub struct Status {
     pub slot: u16,
     /// The buses below, once numbered.
     pub buses: Option<RangeInclusive<u8>>,
+    /// Whether an IOMMU translates the requests from below, for a root port.
+    pub iommu: bool,
     pub state: State,
 }
 
@@ -288,6 +290,7 @@ impl<C: Debug + Send + 'static> Port<C> {
             address: at,
             slot: (self.bridge.reg(pcie::SLOTCAP) >> 19) as u16,
             buses: self.bridge.buses(),
+            iommu: self.iommu,
             state,
         }
     }
@@ -322,10 +325,6 @@ impl<C: Debug + Send + 'static> Port<C> {
             return Some(self);
         }
         self.occupant.as_mut()?.node.port_mut(id)
-    }
-
-    pub(crate) const fn iommu(&self) -> bool {
-        self.iommu
     }
 
     pub(crate) fn routing(&self) -> routing::Node {

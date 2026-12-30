@@ -59,8 +59,8 @@ cargo xtask ubuntu
 
 Log in as `ubuntu` with the password `ubuntu`. Press Ctrl-A x to quit.
 
-To boot a kernel and disk of your own, with a bzImage or vmlinux on x86-64 or an
-Image on arm64:
+To boot a kernel and disk of your own, with a bzImage on x86-64 or an Image on
+arm64:
 
 ```sh
 target/release/omega-vmm \
@@ -102,7 +102,7 @@ The crates are in [`crates/`](crates), each in a directory of its name:
 | `metrics` | Counters, histograms and Prometheus's text format |
 | `event`, `tap`, `unix-socket`, `guest-ram`, `disk-io`, `seccomp` | What Linux and macOS each do their own way: event primitives, tap interfaces, sockets, guest RAM, disk I/O, seccomp filters |
 | `guest-agent`, `guest-client` | What runs programs and moves files in a guest for the host, over vsock, and the host's side of it |
-| `e2e-*` | End-to-end tests |
+| `e2e-*` | What the end-to-end tests run in a guest, and its output's format |
 
 A crate's suffix is its role: `-spec` has a standard's definitions, `-device` a
 device the guest sees, and `-testing` what drives one in tests.

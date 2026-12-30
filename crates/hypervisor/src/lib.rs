@@ -18,7 +18,7 @@ pub use exit_durations::Access;
 pub use hvf::Vm as Hypervisor;
 #[cfg(target_os = "linux")]
 pub use kvm::Vm as Hypervisor;
-pub use metrics::{Metrics, Statistics};
+pub use metrics::Metrics;
 pub use vcpu::{Exit, Vcpu};
 pub use vm::{Exits, Memory, Vm};
 

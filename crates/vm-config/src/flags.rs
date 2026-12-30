@@ -1,10 +1,8 @@
 //! The flags of `omega-vmm` and `omega-remote` that describe devices and NUMA
 //! nodes.
 
-use crate::{
-    ConfigError, Device, Disk, Net, Node, PcieLink, Result, Rng, RootPort, Switch, Vfio, VfioUser,
-    Vsock,
-};
+use crate::{Device, Disk, Net, Node, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU8, ParseIntError};
 use std::path::PathBuf;
@@ -17,7 +15,7 @@ pub fn numa_node(s: &str) -> Result<Node> {
         d.split(':')
             .map(|n| {
                 let distance = n.parse();
-                distance.map_err(|e| ConfigError::Number(format!("distance {n:?}"), e))
+                distance.map_err(|e| anyhow!("distance {n:?}: {e}"))
             })
             .collect()
     })?;
@@ -127,20 +125,14 @@ impl Devices {
                 None => roots.push(device),
                 Some(port) => {
                     if let Some(other) = below.insert(port.clone(), device) {
-                        return Err(ConfigError::PortTwice {
-                            port,
-                            other: Box::new(other),
-                        });
+                        bail!("{port} has two devices, one of them {other}");
                     }
                 }
             }
         }
         let roots = roots.into_iter().map(|d| fill(d, &mut below)).collect();
         if let Some((port, device)) = below.into_iter().next() {
-            return Err(ConfigError::NoPort {
-                device: Box::new(device),
-                port,
-            });
+            bail!("{device}: no port {port}");
         }
         Ok(roots)
     }
@@ -148,9 +140,10 @@ impl Devices {
     /// The one tree the flags describe, for a slot.
     pub fn subtree(self) -> Result<Device> {
         let mut roots = self.assemble()?;
-        if roots.len() != 1 {
-            return Err(ConfigError::NotOneDevice);
-        }
+        ensure!(
+            roots.len() == 1,
+            "give one device without bus=, the one in the slot"
+        );
         Ok(roots.remove(0))
     }
 }
@@ -168,16 +161,13 @@ pub(crate) fn options<'a>(s: &'a str, keys: &[&str]) -> Result<BTreeMap<&'a str,
     for part in s.split(',') {
         let (k, v) = part
             .split_once('=')
-            .ok_or_else(|| ConfigError::NotKeyValue(part.into()))?;
-        if !keys.contains(&k) {
-            return Err(ConfigError::UnknownOption {
-                option: k.into(),
-                expected: keys.join(", "),
-            });
-        }
-        if out.insert(k, v).is_some() {
-            return Err(ConfigError::OptionTwice(k.into()));
-        }
+            .with_context(|| format!("{part:?} is not KEY=VALUE"))?;
+        ensure!(
+            keys.contains(&k),
+            "unknown option {k:?}; expected {}",
+            keys.join(", ")
+        );
+        ensure!(out.insert(k, v).is_none(), "{k} is given twice");
     }
     Ok(out)
 }
@@ -188,12 +178,14 @@ where
     T: FromStr<Err = ParseIntError>,
 {
     let n = options.remove(key).map(str::parse).transpose();
-    n.map_err(|e| ConfigError::Number(format!("{key}="), e))
+    n.map_err(|e| anyhow!("{key}=: {e}"))
 }
 
-fn required(options: &mut BTreeMap<&str, &str>, key: &'static str) -> Result<String> {
+fn required(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<String> {
     let value = options.remove(key).filter(|v| !v.is_empty());
-    value.map(String::from).ok_or(ConfigError::NoOption(key))
+    value
+        .map(String::from)
+        .with_context(|| format!("{key}= is required"))
 }
 
 fn root_port(s: &str) -> Result<Placed> {
@@ -208,20 +200,17 @@ fn root_port(s: &str) -> Result<Placed> {
     Ok(Placed::new(device, &mut o))
 }
 
-fn on_off(options: &mut BTreeMap<&str, &str>, key: &'static str) -> Result<bool> {
+fn on_off(options: &mut BTreeMap<&str, &str>, key: &str) -> Result<bool> {
     match options.remove(key) {
         None | Some("off") => Ok(false),
         Some("on") => Ok(true),
-        Some(v) => Err(ConfigError::NotOnOff {
-            option: key,
-            value: v.into(),
-        }),
+        Some(v) => bail!("{key}={v}: expected on or off"),
     }
 }
 
 fn switch(s: &str) -> Result<Placed> {
     let mut o = options(s, &["id", "bus", "ports"])?;
-    let ports = number(&mut o, "ports")?.ok_or(ConfigError::NoOption("ports"))?;
+    let ports = number(&mut o, "ports")?.context("ports= is required")?;
     let device = Device::Switch(Switch {
         id: required(&mut o, "id")?,
         ports: vec![None; ports],
@@ -233,7 +222,7 @@ fn pcie_link(s: &str) -> Result<Placed> {
     let mut o = options(s, &["addr", "bus"])?;
     let addr = required(&mut o, "addr")?;
     let device = Device::PcieLink(PcieLink {
-        addr: addr.parse().map_err(ConfigError::Addr)?,
+        addr: addr.parse()?,
     });
     Ok(Placed::new(device, &mut o))
 }
@@ -296,7 +285,7 @@ fn rng(s: &str) -> Result<Placed> {
 fn vsock(s: &str) -> Result<Placed> {
     let mut o = options(s, &["cid", "socket", "bus"])?;
     let device = Device::Vsock(Vsock {
-        cid: number(&mut o, "cid")?.ok_or(ConfigError::NoOption("cid"))?,
+        cid: number(&mut o, "cid")?.context("cid= is required")?,
         socket: required(&mut o, "socket")?.into(),
     });
     Ok(Placed::new(device, &mut o))

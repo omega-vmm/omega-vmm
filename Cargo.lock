@@ -225,23 +225,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "e2e-bench"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "e2e-harness",
- "e2e-protocol",
-]
-
-[[package]]
 name = "e2e-guest"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
  "e2e-protocol",
- "io-uring",
  "iommufd-ioctls",
  "libc",
  "nvme-spec",
@@ -252,18 +241,6 @@ dependencies = [
  "virtio-bindings",
  "virtio-spec",
  "vmm-sys-util",
-]
-
-[[package]]
-name = "e2e-harness"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "e2e-protocol",
- "guest-client",
- "pci-spec",
- "pci-testing",
- "pcie-link",
 ]
 
 [[package]]
@@ -498,15 +475,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "linux-loader"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d54207cb617cd75b10c57ad20235c914ab62b180ceeff2ef3111983670d3b321"
-dependencies = [
- "vm-memory",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -517,9 +485,9 @@ name = "machine"
 version = "0.0.0"
 dependencies = [
  "acpi_tables",
+ "anyhow",
  "event",
  "flate2",
- "linux-loader",
  "log",
  "pci",
  "vm-config",
@@ -570,6 +538,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "guest-client",
  "hypervisor",
  "libc",
  "log",
@@ -579,6 +548,7 @@ dependencies = [
  "pci",
  "pci-fabric",
  "pci-spec",
+ "pci-testing",
  "pcie-link",
  "pcie-link-device",
  "seccomp",
@@ -962,26 +932,16 @@ name = "vfio-device"
 version = "0.0.0"
 dependencies = [
  "guest-ram",
+ "iommufd-ioctls",
+ "libc",
  "log",
  "pci",
  "pci-fabric",
  "pci-spec",
  "vfio-bindings",
- "vfio-function",
+ "vfio-ioctls",
  "vfio_user",
  "vm-memory",
- "vmm-sys-util",
-]
-
-[[package]]
-name = "vfio-function"
-version = "0.0.0"
-dependencies = [
- "iommufd-ioctls",
- "libc",
- "pci-spec",
- "vfio-bindings",
- "vfio-ioctls",
  "vmm-sys-util",
 ]
 
@@ -1091,6 +1051,7 @@ dependencies = [
 name = "vm-config"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "clap",
  "pci-spec",
  "pcie-link",

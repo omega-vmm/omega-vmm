@@ -1,6 +1,6 @@
 //! What an end-to-end test's guest tells the host running it, a line at a
-//! time on its console: each check that passed, the failure that ended the
-//! test, and the test's exit status.
+//! time on its console: each check that passed, and the failure that ended
+//! the test.
 
 use std::fmt;
 
@@ -11,7 +11,6 @@ const PREFIX: &str = "e2e: ";
 pub enum Line<T> {
     Ok(T),
     Fail(T),
-    Exit(T),
 }
 
 impl<'a> Line<&'a str> {
@@ -21,7 +20,6 @@ impl<'a> Line<&'a str> {
         match rest.split_once(' ')? {
             ("ok", what) => Some(Self::Ok(what.trim_start())),
             ("FAIL:", why) => Some(Self::Fail(why)),
-            ("exit", status) => Some(Self::Exit(status)),
             _ => None,
         }
     }
@@ -32,14 +30,8 @@ impl<T: fmt::Display> fmt::Display for Line<T> {
         match self {
             Self::Ok(what) => write!(f, "{PREFIX}ok   {what}"),
             Self::Fail(why) => write!(f, "{PREFIX}FAIL: {why}"),
-            Self::Exit(status) => write!(f, "{PREFIX}exit {status}"),
         }
     }
-}
-
-/// The guest's CID.
-pub mod vsock {
-    pub const CID: u32 = 3;
 }
 
 /// `chip`, of one with an Ethernet port: the machine echoes what comes to
@@ -56,27 +48,13 @@ pub mod echo {
     pub const GUEST: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 }
 
-/// `bench`: what a guest asks of the host by the first byte of a stream, to
-/// `PORT` by TCP or vsock.
-pub mod bench {
-    pub const PORT: u16 = 7008;
-    /// The host reads until the guest closes the stream.
-    pub const DISCARD: u8 = 0;
-    /// The host writes until the guest closes the stream.
-    pub const SEND: u8 = 1;
-    /// The host echoes.
-    pub const ECHO: u8 = 2;
-    /// How much each side reads or writes at once.
-    pub const CHUNK: usize = 128 << 10;
-}
-
 #[cfg(test)]
 mod tests {
     use super::Line;
 
     #[test]
     fn lines_parse_as_they_print() {
-        for line in [Line::Ok("sum = 3"), Line::Fail("no"), Line::Exit("0")] {
+        for line in [Line::Ok("sum = 3"), Line::Fail("no")] {
             assert_eq!(Line::parse(&line.to_string()), Some(line));
         }
         assert_eq!(Line::parse("[ 1.0] e2e: ok   x"), None);

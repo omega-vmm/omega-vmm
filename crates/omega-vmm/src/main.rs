@@ -2,14 +2,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use clap::builder::BoolishValueParser;
 use log::{info, warn};
-use omega_vmm::{OnReset, Options, StopReason, Vm};
-use seccomp::Seccomp;
+use omega_vmm::{Options, StopReason, Vm};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vm_config::flags::{self, Devices};
-use vm_config::{
-    self, ConsoleOutput, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Node, Size,
-};
+use vm_config::{self, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu, Node, Size};
 
 /// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
 /// or bound to vfio-pci on this host, and the VMM's own virtio-net,
@@ -46,10 +43,8 @@ struct Args {
                               "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
     )]
     config: Option<PathBuf>,
-    /// A bzImage, or the vmlinux in one, which starts sooner, as it has
-    /// nothing to decompress, but without KASLR; or for arm64 an Image, as it
-    /// is, which starts soonest, gzip compressed, or in the EFI program
-    /// vmlinuz.efi.
+    /// A bzImage; or for arm64 an Image, as it is, which starts soonest, gzip
+    /// compressed, or in the EFI program vmlinuz.efi.
     #[arg(long, value_name = "PATH", required_unless_present = "config")]
     kernel: Option<PathBuf>,
     /// A cpio archive; give more to add or replace files.
@@ -97,36 +92,14 @@ struct Args {
     iommu: Iommu,
     #[command(flatten)]
     devices: Devices,
-    /// The serial port, ttyS0: stdin and stdout, a file it writes to, or none.
-    #[arg(long, value_name = "tty|file=PATH|off", default_value = "tty")]
-    serial: ConsoleOutput,
-    /// The virtio console, hvc0.
-    #[arg(long, value_name = "tty|file=PATH|off", default_value = "off")]
-    console: ConsoleOutput,
-    /// Serve the REST API here, for omega-remote.
-    #[arg(long, value_name = "PATH")]
-    api_socket: Option<PathBuf>,
-    /// Exit with status 1 when the guest resets, instead of booting it again
-    /// with the devices it then has.
-    #[arg(long)]
-    no_reboot: bool,
-    /// Hold each thread to the system calls it needs once the guest runs,
-    /// or only log others to the kernel's log; on by default. macOS has only
-    /// off.
-    #[arg(
-        long,
-        value_enum,
-        value_name = "on|log|off",
-        default_value_t,
-        hide_possible_values = true
-    )]
-    seccomp: Seccomp,
+    #[command(flatten)]
+    options: Options,
 }
 
 impl Args {
     fn vm(self) -> Result<vm_config::Vm> {
         if let Some(path) = &self.config {
-            return Ok(vm_config::Vm::load(path)?);
+            return vm_config::Vm::load(path);
         }
         let memory = if self.numa.is_empty() {
             self.memory
@@ -171,16 +144,6 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason> {
-    let options = Options {
-        serial: args.serial.clone(),
-        console: args.console.clone(),
-        api_socket: args.api_socket.clone(),
-        on_reset: if args.no_reboot {
-            OnReset::Exit
-        } else {
-            OnReset::Reboot
-        },
-        seccomp: args.seccomp,
-    };
+    let options = args.options.clone();
     Vm::new(args.vm()?, options)?.run()
 }

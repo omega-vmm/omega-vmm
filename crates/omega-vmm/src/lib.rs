@@ -16,4 +16,4 @@ mod terminal;
 mod vm;
 
 pub use machine::StopReason;
-pub use vm::{OnReset, Options, Vm};
+pub use vm::{Options, Vm};

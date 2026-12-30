@@ -45,41 +45,9 @@ pub const ROOT_NONFATAL: u32 = 1 << 5;
 /// Root Error Status: Fatal Error Messages Received.
 pub const ROOT_FATAL: u32 = 1 << 6;
 
-/// The bits of Uncorrectable Error Status, and of its Mask and
-/// Severity (PCI Express Base 7.8.4.2).
-#[expect(missing_docs, reason = "each is the error the specification names")]
-pub mod uncor {
-    pub const DATA_LINK_PROTOCOL_ERROR: u32 = 1 << 4;
-    pub const SURPRISE_DOWN_ERROR: u32 = 1 << 5;
-    pub const POISONED_TLP_RECEIVED: u32 = 1 << 12;
-    pub const FLOW_CONTROL_PROTOCOL_ERROR: u32 = 1 << 13;
-    pub const COMPLETION_TIMEOUT: u32 = 1 << 14;
-    pub const COMPLETER_ABORT: u32 = 1 << 15;
-    pub const UNEXPECTED_COMPLETION: u32 = 1 << 16;
-    pub const RECEIVER_OVERFLOW: u32 = 1 << 17;
-    pub const MALFORMED_TLP: u32 = 1 << 18;
-    pub const ECRC_ERROR: u32 = 1 << 19;
-    pub const UNSUPPORTED_REQUEST_ERROR: u32 = 1 << 20;
-    pub const ACS_VIOLATION: u32 = 1 << 21;
-    pub const UNCORRECTABLE_INTERNAL_ERROR: u32 = 1 << 22;
-    pub const MC_BLOCKED_TLP: u32 = 1 << 23;
-    pub const ATOMICOP_EGRESS_BLOCKED: u32 = 1 << 24;
-    pub const TLP_PREFIX_BLOCKED_ERROR: u32 = 1 << 25;
-}
-
-/// The bits of Correctable Error Status, and of its Mask (PCI Express
-/// Base 7.8.4.5).
-#[expect(missing_docs, reason = "each is the error the specification names")]
-pub mod cor {
-    pub const RECEIVER_ERROR: u32 = 1 << 0;
-    pub const BAD_TLP: u32 = 1 << 6;
-    pub const BAD_DLLP: u32 = 1 << 7;
-    pub const REPLAY_NUM_ROLLOVER: u32 = 1 << 8;
-    pub const REPLAY_TIMER_TIMEOUT: u32 = 1 << 12;
-    pub const ADVISORY_NON_FATAL_ERROR: u32 = 1 << 13;
-    pub const CORRECTED_INTERNAL_ERROR: u32 = 1 << 14;
-    pub const HEADER_LOG_OVERFLOW: u32 = 1 << 15;
-}
+/// Correctable Error Status: Advisory Non-Fatal Error, which stands for an
+/// uncorrectable [`Error`].
+pub const ADVISORY_NON_FATAL: u32 = 1 << 13;
 
 /// The severity of an error, which each Error Message is for (PCI
 /// Express Base 6.2.2).
@@ -91,30 +59,33 @@ pub enum Severity {
     Fatal,
 }
 
-/// An error a port can detect: one of the bits of Correctable or
-/// Uncorrectable Error Status. Written as its name in lower case, with
+/// What is added to the bit of an uncorrectable [`Error`].
+const UNCORRECTABLE: isize = 32;
+
+/// An error a port can detect: its bit in Correctable Error Status, or in
+/// Uncorrectable Error Status (PCI Express Base 7.8.4.5, 7.8.4.2). Written as its name in lower case, with
 /// hyphens: `bad-tlp`.
 #[expect(missing_docs, reason = "each is the error the specification names")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    ReceiverError,
-    BadTlp,
-    BadDllp,
-    ReplayNumRollover,
-    ReplayTimerTimeout,
-    CorrectedInternalError,
-    DataLinkProtocolError,
-    SurpriseDownError,
-    PoisonedTlpReceived,
-    FlowControlProtocolError,
-    CompletionTimeout,
-    CompleterAbort,
-    UnexpectedCompletion,
-    ReceiverOverflow,
-    MalformedTlp,
-    UnsupportedRequestError,
-    AcsViolation,
-    UncorrectableInternalError,
+    ReceiverError = 0,
+    BadTlp = 6,
+    BadDllp = 7,
+    ReplayNumRollover = 8,
+    ReplayTimerTimeout = 12,
+    CorrectedInternalError = 14,
+    DataLinkProtocolError = UNCORRECTABLE + 4,
+    SurpriseDownError = UNCORRECTABLE + 5,
+    PoisonedTlpReceived = UNCORRECTABLE + 12,
+    FlowControlProtocolError = UNCORRECTABLE + 13,
+    CompletionTimeout = UNCORRECTABLE + 14,
+    CompleterAbort = UNCORRECTABLE + 15,
+    UnexpectedCompletion = UNCORRECTABLE + 16,
+    ReceiverOverflow = UNCORRECTABLE + 17,
+    MalformedTlp = UNCORRECTABLE + 18,
+    UnsupportedRequestError = UNCORRECTABLE + 20,
+    AcsViolation = UNCORRECTABLE + 21,
+    UncorrectableInternalError = UNCORRECTABLE + 22,
 }
 
 impl Error {
@@ -139,6 +110,16 @@ impl Error {
         Self::AcsViolation,
         Self::UncorrectableInternalError,
     ];
+
+    /// Whether it is of Correctable Error Status.
+    pub const fn correctable(self) -> bool {
+        (self as isize) < UNCORRECTABLE
+    }
+
+    /// Its bit in its status register, and in that one's Mask and Severity.
+    pub const fn bit(self) -> u32 {
+        1 << (self as isize % UNCORRECTABLE)
+    }
 
     /// As it is written.
     pub const fn name(self) -> &'static str {

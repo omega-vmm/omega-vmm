@@ -1,5 +1,6 @@
-use crate::{Linux, PlatformDevice, Region, Result, SerialDevice, Stop};
+use crate::{Linux, PlatformDevice, Region, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
+use anyhow::Result;
 use std::fmt::Debug;
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};

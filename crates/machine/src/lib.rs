@@ -10,7 +10,6 @@ pub mod acpi;
 mod arch;
 mod bus;
 mod device;
-mod error;
 #[cfg(test)]
 mod golden;
 mod initramfs;
@@ -27,7 +26,6 @@ pub use aarch64::Aarch64;
 pub use arch::{Arch, Map, Topology};
 pub use bus::{Bus, Labels, Target};
 pub use device::{OnMmio, OnPorts, Parts, PlatformDevice, Region};
-pub use error::{KernelError, MachineError, Result};
 pub use line::Line;
 pub use linux::Linux;
 pub use machine::{Machine, mmio64};

@@ -8,10 +8,14 @@
 
 #![cfg(target_os = "linux")]
 
+mod caps;
 mod device;
 mod function;
 mod host;
+mod irqs;
+mod msi;
 mod user;
+mod vectors;
 mod vfio;
 
 pub use device::VfioDevice;

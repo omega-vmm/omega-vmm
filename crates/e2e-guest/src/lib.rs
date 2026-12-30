@@ -5,7 +5,6 @@
 
 #![cfg(target_os = "linux")]
 
-pub mod bench;
 pub mod check;
 pub mod disk;
 pub mod mem;

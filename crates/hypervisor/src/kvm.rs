@@ -3,7 +3,6 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
-mod stats;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -13,7 +12,6 @@ use aarch64 as arch;
 use x86_64 as arch;
 
 use crate::Memory;
-use crate::Statistics;
 use crate::exit_durations::Access;
 use crate::failures::Failures;
 use crate::vcpu::{self, Exit};
@@ -22,10 +20,9 @@ use event::eventfd::{EFD_NONBLOCK, EventFd};
 use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::{IoEventAddress, Kvm, NoDatamatch, VcpuExit, VcpuFd, VmFd};
 use libc::c_int;
-use log::{debug, warn};
+use log::debug;
 use machine::{Bus, Line, PlatformDevice, Target};
 use pci::{Doorbell, Doorbells, MsiSender};
-use stats::KvmStats;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -137,19 +134,6 @@ impl crate::Vm for Vm {
         let mut machine = self.machine.write().unwrap();
         let Machine { fd, vcpus } = &mut *machine;
         arch::start(fd, vcpus, &self.cpu, self.topology, entry)
-    }
-
-    /// None before Linux 5.14.
-    fn statistics(&self, vcpus: &[VcpuFd]) -> Vec<Box<dyn Statistics>> {
-        let vm = KvmStats::vm(&self.machine.read().unwrap().fd);
-        let mut all = Vec::<Box<dyn Statistics>>::new();
-        for stats in [vm, KvmStats::vcpus(vcpus)] {
-            match stats {
-                Ok(stats) => all.push(Box::new(stats)),
-                Err(e) => warn!("KVM's statistics: {e}"),
-            }
-        }
-        all
     }
 
     /// What KVM keeps for a VM is more than it lets be set back, so the RAM

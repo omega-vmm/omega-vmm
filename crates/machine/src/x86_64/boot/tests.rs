@@ -121,9 +121,9 @@ fn what_the_guest_starts_with() {
 
 #[test]
 fn what_is_refused() {
-    const INVALID: &str = "Invalid bzImage";
-    const UNDERFLOW: &str = "Underflow occurred during an arithmetic operation";
-    const UNREADABLE: &str = "Unable to read bzImage compressed kernel";
+    const INVALID: &str = "loading DIR/bzImage: not a bzImage";
+    const TRUNCATED: &str = "loading DIR/bzImage: truncated";
+    const TOO_BIG: &str = "DIR/bzImage does not fit in the VM's memory";
 
     let dir = Dir::new("bzimage-refused");
     let error = |image: Option<&[u8]>, mib: u64, initramfs: &[u8], cmdline: &str| {
@@ -135,7 +135,7 @@ fn what_is_refused() {
         };
         let mem = ram(mib << 20);
         let e = load(&mem, linux(&kernel, &initramfs, cmdline), RSDP).unwrap_err();
-        e.to_string().replace(&dir.0.display().to_string(), "DIR")
+        format!("{e:#}").replace(&dir.0.display().to_string(), "DIR")
     };
     let with = |at: usize, field: &[u8]| {
         let mut image = bzimage();
@@ -148,31 +148,29 @@ fn what_is_refused() {
         // Within the header, before and after all that says it is one.
         (bzimage()[..0x202].to_vec(), INVALID),
         (bzimage()[..0x211].to_vec(), INVALID),
-        (bzimage()[..0x212].to_vec(), UNDERFLOW),
-        (bzimage()[..0x216].to_vec(), UNDERFLOW),
-        (bzimage()[..0x26b].to_vec(), UNDERFLOW),
-        (bzimage()[..0x300].to_vec(), UNDERFLOW),
-        (bzimage()[..0x3ff].to_vec(), UNDERFLOW),
+        (bzimage()[..0x212].to_vec(), TRUNCATED),
+        (bzimage()[..0x216].to_vec(), TRUNCATED),
+        (bzimage()[..0x26b].to_vec(), TRUNCATED),
+        (bzimage()[..0x300].to_vec(), TRUNCATED),
+        (bzimage()[..0x3ff].to_vec(), TRUNCATED),
         (with(0x202, b"HdrX"), INVALID),
         // Version 1.255 of the protocol, and a zImage.
         (with(0x206, &[0xff, 1]), INVALID),
         (with(0x211, &[0]), INVALID),
         // No sectors means 4.
-        (with(0x1f1, &[0]), UNDERFLOW),
-        (with(0x1f1, &[0xff]), UNDERFLOW),
+        (with(0x1f1, &[0]), TRUNCATED),
+        (with(0x1f1, &[0xff]), TRUNCATED),
         // Loaded past RAM, and larger than it.
-        (with(0x214, &(16_u32 << 20).to_le_bytes()), UNREADABLE),
-        (with(0x214, &[0xff; 4]), UNREADABLE),
-        ([bzimage(), vec![1; 16 << 20]].concat(), UNREADABLE),
+        (with(0x214, &(16_u32 << 20).to_le_bytes()), TOO_BIG),
+        (with(0x214, &[0xff; 4]), TOO_BIG),
+        ([bzimage(), vec![1; 16 << 20]].concat(), TOO_BIG),
     ] {
-        let loading = "loading DIR/bzImage: Kernel Loader: failed to load bzImage kernel image";
-        let why = format!("{loading}: Kernel Loader: {why}: Kernel Loader: {why}");
         assert_eq!(error(Some(&image), 16, &[], ""), why);
     }
     let low = with(0x214, &0xf_ffff_u32.to_le_bytes());
     assert_eq!(
         error(Some(&low), 16, &[], ""),
-        "loading DIR/bzImage: Kernel Loader: invalid kernel start address"
+        "loading DIR/bzImage: it starts below 0x100000"
     );
     assert_eq!(
         error(None, 16, &[], ""),
@@ -187,101 +185,12 @@ fn what_is_refused() {
     );
     assert_eq!(
         error(16, &[], &"x".repeat(4096)),
-        "Inserting string would make command line too long."
+        "a command line of 4096 bytes: Linux takes up to 4095"
     );
     assert_eq!(
         error(16, &[], "a\nb"),
-        "String contains a non-printable ASCII character."
+        "the command line has more than printable ASCII"
     );
-}
-
-/// A vmlinux of two segments and a note, the first with a BSS.
-fn vmlinux() -> Vec<u8> {
-    let mut image = vec![0; 0x400];
-    let mut set = |at: usize, field: &[u8]| image[at..at + field.len()].copy_from_slice(field);
-    set(0, b"\x7fELF\x02\x01\x01");
-    set(18, &[62]); // e_machine
-    set(24, &0x100_0090_u64.to_le_bytes()); // e_entry
-    set(32, &[64]); // e_phoff
-    set(54, &[56]); // e_phentsize
-    set(56, &[3]); // e_phnum
-    for (n, (type_, offset, paddr, filesz, memsz)) in (0..).zip([
-        (1, 0x200_u64, 0x100_0000_u64, 0x100_u64, 0x3000_u64),
-        (4, 0x3f0, 0, 0x10, 0x10),
-        (1, 0x300, 0x120_0000, 0x80, 0x80),
-    ]) {
-        let at = 64 + n * 56;
-        set(at, &[type_]);
-        set(at + 8, &offset.to_le_bytes());
-        set(at + 24, &paddr.to_le_bytes());
-        set(at + 32, &filesz.to_le_bytes());
-        set(at + 40, &memsz.to_le_bytes());
-    }
-    set(0x200, &[0xaa; 0x100]);
-    set(0x300, &[0xbb; 0x100]);
-    image
-}
-
-#[test]
-fn a_vmlinux_goes_where_it_was_linked_to() {
-    let dir = Dir::new("vmlinux");
-    let kernel = dir.file("vmlinux", &vmlinux());
-    let initramfs = vec![dir.file("cpio", &[0xcc; 0x1000])];
-    let mem = ram(32 << 20);
-    let linux = linux(&kernel, &initramfs, "quiet");
-    assert_eq!(load(&mem, linux, RSDP).unwrap(), 0x100_0090);
-    assert_eq!(
-        read(&mem, 0x100_0000, 0x101),
-        [&[0xaa; 0x100][..], &[0]].concat()
-    );
-    assert_eq!(
-        read(&mem, 0x120_0000, 0x81),
-        [&[0xbb; 0x80][..], &[0]].concat()
-    );
-    assert_eq!(read(&mem, 0x1ff_f000, 0x1000), [0xcc; 0x1000]);
-    let page = read(&mem, 0x7000, 0x1000);
-    assert_eq!(page[0x1fe..0x200], [0x55, 0xaa]);
-    assert_eq!(page[0x202..0x206], *b"HdrS");
-    assert_eq!(page[0x210], 0xff);
-    assert_eq!(page[0x218..0x220], [0, 0xf0, 0xff, 1, 0, 0x10, 0, 0]);
-    assert_eq!(page[0x228..0x22c], [0, 0, 2, 0]);
-}
-
-#[test]
-fn what_vmlinux_is_refused() {
-    let dir = Dir::new("vmlinux-refused");
-    let error = |image: &[u8]| {
-        let kernel = dir.file("vmlinux", image);
-        let e = load(&ram(32 << 20), linux(&kernel, &[], ""), RSDP).unwrap_err();
-        e.to_string()
-    };
-    let with = |at: usize, field: &[u8]| {
-        let mut image = vmlinux();
-        image[at..at + field.len()].copy_from_slice(field);
-        image
-    };
-    for (image, why) in [
-        (vmlinux()[..63].to_vec(), "the ELF header"),
-        (vmlinux()[..100].to_vec(), "the program headers"),
-        (vmlinux()[..0x310].to_vec(), "the segment at 0x1200000"),
-        (with(4, &[1]), "not an x86-64 vmlinux"),
-        (with(5, &[2]), "not an x86-64 vmlinux"),
-        (with(18, &[183]), "not an x86-64 vmlinux"),
-        (with(54, &[32]), "not an x86-64 vmlinux"),
-        (with(56, &[0]), "is in no segment"),
-        (with(24, &[0; 8]), "is in no segment"),
-        (with(32, &[0xff; 8]), "loading"),
-        (with(64 + 24, &[0; 8]), "below 0x100000"),
-        (
-            with(64 + 24, &(32_u64 << 20).to_le_bytes()),
-            "the segment at 0x2000000",
-        ),
-        (with(64 + 32, &[0xff; 8]), "past 2^64"),
-        (with(64 + 40, &[0xff; 8]), "past 2^64"),
-    ] {
-        let e = error(&image);
-        assert!(e.contains(why), "{e}: not {why}");
-    }
 }
 
 #[test]

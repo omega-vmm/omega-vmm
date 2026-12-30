@@ -1,19 +1,20 @@
 use super::Rule::{self, Any};
-use super::ioctl;
+use super::{NONE, READ, WRITE, ioctl, kvm};
+use kvm_bindings::{kvm_cpuid2, kvm_fpu, kvm_msi, kvm_msrs, kvm_pit_config, kvm_regs, kvm_sregs};
 use libc::{SYS_epoll_wait, SYS_lstat, SYS_open, SYS_poll, SYS_readlink, SYS_stat, SYS_unlink};
 use seccompiler::TargetArch;
 
-const KVM_SET_TSS_ADDR: u32 = 0xae47;
-const KVM_CREATE_IRQCHIP: u32 = 0xae60;
-const KVM_CREATE_PIT2: u32 = 0x4040_ae77;
-const KVM_SET_REGS: u32 = 0x4090_ae82;
-const KVM_GET_SREGS: u32 = 0x8138_ae83;
-const KVM_SET_SREGS: u32 = 0x4138_ae84;
-const KVM_GET_MSRS: u32 = 0xc008_ae88;
-const KVM_SET_MSRS: u32 = 0x4008_ae89;
-const KVM_SET_FPU: u32 = 0x41a0_ae8d;
-const KVM_SET_CPUID2: u32 = 0x4008_ae90;
-const KVM_SIGNAL_MSI: u32 = 0x4020_aea5;
+const KVM_SET_TSS_ADDR: u32 = kvm::<()>(NONE, 0x47);
+const KVM_CREATE_IRQCHIP: u32 = kvm::<()>(NONE, 0x60);
+const KVM_CREATE_PIT2: u32 = kvm::<kvm_pit_config>(WRITE, 0x77);
+const KVM_SET_REGS: u32 = kvm::<kvm_regs>(WRITE, 0x82);
+const KVM_GET_SREGS: u32 = kvm::<kvm_sregs>(READ, 0x83);
+const KVM_SET_SREGS: u32 = kvm::<kvm_sregs>(WRITE, 0x84);
+const KVM_GET_MSRS: u32 = kvm::<kvm_msrs>(READ | WRITE, 0x88);
+const KVM_SET_MSRS: u32 = kvm::<kvm_msrs>(WRITE, 0x89);
+const KVM_SET_FPU: u32 = kvm::<kvm_fpu>(WRITE, 0x8d);
+const KVM_SET_CPUID2: u32 = kvm::<kvm_cpuid2>(WRITE, 0x90);
+const KVM_SIGNAL_MSI: u32 = kvm::<kvm_msi>(WRITE, 0xa5);
 
 pub(super) const TARGET: TargetArch = TargetArch::x86_64;
 

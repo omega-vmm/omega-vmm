@@ -54,7 +54,7 @@ const BUDGET: usize = 64;
 
 /// How long a full socket keeps a frame waiting before it is dropped, as
 /// are those after it until the socket takes one.
-const PATIENCE: Duration = Duration::from_millis(100);
+const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 
 const RX: u64 = 0;
 const TX: u64 = 1;
@@ -578,7 +578,7 @@ impl Pair {
                     && link.full(e)
                 {
                     let since = *full_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() < PATIENCE {
+                    if since.elapsed() < SEND_TIMEOUT {
                         vq.unpop();
                         blocked = true;
                         break;

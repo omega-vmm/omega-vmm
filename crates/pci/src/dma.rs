@@ -13,7 +13,6 @@ use in_flight::AllReaders;
 use log::warn;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,8 +20,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use vm_memory::guest_memory::GuestMemorySliceIterator;
 use vm_memory::iommu::{self, IotlbIterator, IovaRange};
 use vm_memory::{
-    Address, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-    GuestMemoryResult, IommuMemory, Iotlb, Permissions,
+    Address, FileOffset, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryMmap,
+    GuestMemoryRegion, GuestMemoryResult, IommuMemory, Iotlb, Permissions,
 };
 
 /// Guest memory at the addresses one function's DMA uses.
@@ -138,8 +137,8 @@ pub struct Mapping {
 /// Where a device that does its own DMA, such as a vfio-user server, hears
 /// of mappings: as offsets into the file behind guest RAM.
 pub trait Mapper: Send + fmt::Debug {
-    /// Adds `m`, whose memory is at `offset` in `file`.
-    fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()>;
+    /// Adds `m`, whose memory is `at`.
+    fn map(&mut self, m: &Mapping, at: FileOffset) -> io::Result<()>;
     /// Takes away the mapping of the `len` bytes at `iova`.
     fn unmap(&mut self, iova: u64, len: u64) -> io::Result<()>;
 }
@@ -445,8 +444,8 @@ impl Requester {
             && m.perm != Permissions::No
         {
             match self.backing(&m) {
-                Some((file, offset)) => {
-                    if let Err(e) = mapper.map(&m, file, offset) {
+                Some(at) => {
+                    if let Err(e) = mapper.map(&m, at) {
                         warn!("DMA map {m:x?}: {e}");
                     }
                 }
@@ -471,12 +470,12 @@ impl Requester {
         }
     }
 
-    /// The file and offset behind the guest RAM `m` maps, if it is RAM.
-    fn backing(&self, m: &Mapping) -> Option<(&File, u64)> {
+    /// What is behind the guest RAM `m` maps, if it is RAM.
+    fn backing(&self, m: &Mapping) -> Option<FileOffset> {
         let r = self.ram.find_region(GuestAddress(m.gpa))?;
         let at = m.gpa - r.start_addr().0;
         let f = r.file_offset()?;
-        (at + m.len <= r.len()).then(|| (f.file(), f.start() + at))
+        (at + m.len <= r.len()).then(|| FileOffset::from_arc(Arc::clone(f.arc()), f.start() + at))
     }
 }
 

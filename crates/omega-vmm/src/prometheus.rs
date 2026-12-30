@@ -1,5 +1,5 @@
-//! What the VMM and the hypervisor count, in Prometheus's text format. The
-//! counts of vCPUs, and the hypervisor's, start again when the guest reboots.
+//! What the VMM counts, in Prometheus's text format. The counts of vCPUs
+//! start again when the guest reboots.
 
 use metrics::{Count, Counter, Text, Value};
 

@@ -14,8 +14,9 @@ pub use acpi::{Conduit, Firmware};
 pub use msi_frame::{MSI_DOORBELL, msi_frame};
 pub use topology::{Topology, mpidr};
 
-use crate::{Arch, Linux, Map, OnMmio, PlatformDevice, Region, Result, SerialDevice, Stop};
+use crate::{Arch, Linux, Map, OnMmio, PlatformDevice, Region, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
+use anyhow::Result;
 use clock::Clock;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};

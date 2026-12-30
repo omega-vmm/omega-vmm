@@ -15,7 +15,6 @@ cannot support is refused with an error, never silently ignored.
 | CPU dies | Yes | No | No |
 | Nested virtualization | Yes | Untested | M3 or later |
 | seccomp sandbox | Yes | Yes | No |
-| KVM statistics in metrics | Yes | Yes | No |
 
 Intel Macs are not supported.
 

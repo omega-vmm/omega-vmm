@@ -47,11 +47,15 @@ impl Current {
 
 /// How many of each error a port has detected.
 #[derive(Debug, Default)]
-pub struct ErrorCounts([Counter; Error::ALL.len()]);
+pub struct ErrorCounts([[Counter; 32]; 2]);
 
 impl ErrorCounts {
     pub(crate) fn add(&self, error: Error) {
-        self.0[error as usize].add(1);
+        self.of(error).add(1);
+    }
+
+    const fn of(&self, error: Error) -> &Counter {
+        &self.0[error.correctable() as usize][error.bit().trailing_zeros() as usize]
     }
 }
 
@@ -397,7 +401,7 @@ impl Node {
                 out.extend(Error::ALL.iter().map(|&error| Count {
                     name: "pcie_port_errors_total",
                     labels: vec![("port", id.clone()), ("error", error.to_string())],
-                    value: Value::Total(errors.0[error as usize].get()),
+                    value: Value::Total(errors.of(error).get()),
                 }));
                 below.iter().chain(unlinked).for_each(|d| d.counts(out));
             }

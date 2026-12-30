@@ -42,7 +42,7 @@ else
     bin=$(build_guest omega-vmm omega-remote)
     cp "$bin/omega-remote" "$top/crates/e2e-guest/nested-suite" "$root/bin/"
     tests "$root/nested/tests" --workspace
-    tests "$root/nested/vm" -p e2e-harness --test vm
+    tests "$root/nested/e2e" -p omega-vmm --test e2e
 fi
 cp "$bin/omega-vmm" "$root/bin/"
 initramfs "$root" "$out"

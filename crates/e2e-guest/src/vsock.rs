@@ -1,4 +1,4 @@
-//! virtio-vsock: one side echoes what the other sends.
+//! virtio-vsock.
 
 use crate::check::ok;
 use anyhow::{Context, Result, ensure};
@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::thread;
 
-pub(crate) const HOST_CID: u32 = 2;
+const HOST_CID: u32 = 2;
 
 /// How much `send` does.
 const LEN: usize = 1 << 20;
@@ -34,16 +34,6 @@ pub fn send(port: u32) -> Result<()> {
         back.len()
     );
     ok(format_args!("{LEN} bytes echoed by the host"));
-    Ok(())
-}
-
-/// Echoes what the first to connect to `port` sends.
-pub fn echo(port: u32) -> Result<()> {
-    let listener = listen(port)?;
-    let stream = accept(&listener).context("accepting the host")?;
-    let n = io::copy(&mut &stream, &mut &stream).context("echoing")?;
-    shutdown_write(&stream)?;
-    ok(format_args!("{n} bytes echoed to the host"));
     Ok(())
 }
 
@@ -76,7 +66,7 @@ fn check(r: libc::c_int) -> io::Result<()> {
     }
 }
 
-pub(crate) fn connect(cid: u32, port: u32) -> io::Result<File> {
+fn connect(cid: u32, port: u32) -> io::Result<File> {
     let fd = socket()?;
     let a = addr(cid, port);
     // SAFETY: connect reads the address, ADDR_LEN bytes.

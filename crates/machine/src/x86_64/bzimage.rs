@@ -1,9 +1,7 @@
 //! The kernels x86-64 Linux builds: a bzImage, a real-mode part with a setup
 //! header, and then the kernel (Linux's Documentation/arch/x86/boot.rst).
-//! What is refused, and why, is in the words of `linux-loader`, whose own
-//! parser is for x86-64 hosts alone.
 
-use crate::KernelError;
+use anyhow::{Context, Result, ensure};
 use std::ops::Range;
 
 /// The setup header, by its place in a bzImage and the zero page alike.
@@ -24,14 +22,14 @@ const SECTOR: usize = 512;
 pub(super) struct BzImage<'a> {
     pub header: [u8; HEADER.end - HEADER.start],
     /// The protected-mode kernel, and where it goes.
-    pub kernel: &'a [u8],
+    pub code: &'a [u8],
     pub start: u64,
     pub end: u64,
 }
 
 impl<'a> BzImage<'a> {
     /// The kernel in `file`, which must go at `lowest` or above.
-    pub(super) fn parse(file: &'a [u8], lowest: u64) -> Result<Self, KernelError> {
+    pub(super) fn parse(file: &'a [u8], lowest: u64) -> Result<Self> {
         // What a file that ends within the header lacks of it is zero.
         let mut header = [0; HEADER.end - HEADER.start];
         for (to, from) in header.iter_mut().zip(file.iter().skip(HEADER.start)) {
@@ -39,36 +37,25 @@ impl<'a> BzImage<'a> {
         }
         let mut image = Self {
             header,
-            kernel: &[],
+            code: &[],
             start: 0,
             end: 0,
         };
-        if image.field(MAGIC) != *b"HdrS"
-            || image.field::<1>(VERSION)[0] < 2
-            || image.field::<1>(LOADFLAGS)[0] & LOADED_HIGH == 0
-        {
-            return Err(KernelError::BzImage("Invalid bzImage"));
-        }
+        ensure!(
+            image.field(MAGIC) == *b"HdrS"
+                && image.field::<1>(VERSION)[0] >= 2
+                && image.field::<1>(LOADFLAGS)[0] & LOADED_HIGH != 0,
+            "not a bzImage"
+        );
         let sectors = match image.field(SETUP_SECTS) {
             [0] => 4,
             [n] => usize::from(n),
         };
         // At most 256 sectors.
-        image.kernel = file
-            .get((sectors + 1) * SECTOR..)
-            .ok_or(KernelError::BzImage(
-                "Underflow occurred during an arithmetic operation",
-            ))?;
+        image.code = file.get((sectors + 1) * SECTOR..).context("truncated")?;
         image.start = u32_at(&image.header, CODE32_START).into();
-        if image.start < lowest {
-            return Err(KernelError::BzImageStart);
-        }
-        image.end =
-            (image.start)
-                .checked_add(image.kernel.len() as u64)
-                .ok_or(KernelError::BzImage(
-                    "Overflow occurred during an arithmetic operation",
-                ))?;
+        ensure!(image.start >= lowest, "it starts below {lowest:#x}");
+        image.end = image.start + image.code.len() as u64;
         Ok(image)
     }
 

@@ -9,9 +9,6 @@ use e2e_protocol::echo;
 use std::process::Command;
 use virtio_bindings::virtio_ids::VIRTIO_ID_NET;
 
-/// The echo requests `run` sends.
-pub const PINGS: u64 = 3 + 3 + 50;
-
 pub fn run() -> Result<()> {
     let dev = pci::virtio(VIRTIO_ID_NET)?;
     expect("driver", &pci::driver(&dev), "virtio-pci")?;

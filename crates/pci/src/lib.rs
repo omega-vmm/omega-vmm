@@ -8,11 +8,8 @@ mod access;
 pub mod config_space;
 pub mod dma;
 mod doorbell;
-pub mod eventfd_irqs;
-pub mod msi;
 mod msi_sender;
 pub mod msix;
-mod vectors;
 
 pub use access::{Access, ConfigRequest};
 pub use doorbell::{Doorbell, Doorbells};

@@ -1,7 +1,7 @@
 //! The PCI Express hierarchy as it is while the VM runs: what the guest, the
 //! REST API and the devices themselves reach it through.
 
-use crate::device_factory::{DeviceFactory, Placement};
+use crate::device_factory::DeviceFactory;
 use anyhow::{anyhow, ensure};
 use machine::acpi;
 use metrics::Count;
@@ -184,10 +184,15 @@ impl Fabric {
 
     /// The IOMMU as ACPI describes it.
     pub(crate) fn iommu(&self) -> Option<acpi::Iommu> {
-        let root = self.root.hierarchy();
+        let ports = self.root.hierarchy().ports();
+        let ports = ports.into_iter().filter(|p| p.iommu);
         Some(match self.iommu.get()? {
-            &Iommu::Virtio { at, .. } => acpi::Iommu::Virtio(at, root.iommu_buses()),
-            Iommu::Intel(at, _) => acpi::Iommu::Intel(*at, root.iommu_ports()),
+            &Iommu::Virtio { at, .. } => {
+                acpi::Iommu::Virtio(at, ports.filter_map(|p| p.buses).collect())
+            }
+            Iommu::Intel(at, _) => {
+                acpi::Iommu::Intel(*at, ports.filter_map(|p| p.address).collect())
+            }
         })
     }
 
@@ -243,7 +248,7 @@ impl Fabric {
         self.check_ids(&pci)?;
         let built = pci
             .iter()
-            .map(|dev| factory.build(dev, Placement::RootBus))
+            .map(|dev| factory.build(dev, pci::config_space::PortType::Integrated))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut root = self.root.change();
         let mut translated = false;

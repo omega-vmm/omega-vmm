@@ -1,12 +1,10 @@
 //! The kernels arm64 Linux builds: an Image, `Image.gz`, and the EFI
 //! program `vmlinuz.efi` that has an `Image.gz` in it.
 
-use crate::KernelError;
+use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
 use std::borrow::Cow;
 use std::io::Read;
-
-type Result<T> = std::result::Result<T, KernelError>;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 /// The Image header's length, and the offsets of its fields.
@@ -62,24 +60,17 @@ impl<'a> Image<'a> {
 /// Where an Image of `len` bytes goes, from its header, and what it takes
 /// there: `offset` and `size` of [`Image`].
 pub(super) fn place(data: &[u8], len: u64, limit: u64) -> Result<(u64, u64)> {
-    if data.len() < HEADER || !data[MAGIC..].starts_with(b"ARM\x64") {
-        return Err(KernelError::NotImage);
-    }
+    ensure!(
+        data.len() >= HEADER && data[MAGIC..].starts_with(b"ARM\x64"),
+        "not an arm64 Image, nor one gzip compressed"
+    );
     let field = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
     let (offset, size) = (field(TEXT_OFFSET), field(IMAGE_SIZE));
-    if field(FLAGS) & BIG_ENDIAN != 0 {
-        return Err(KernelError::BigEndian);
-    }
-    if size == 0 {
-        return Err(KernelError::TooOld);
-    }
-    if offset >= 2 << 20 {
-        return Err(KernelError::TextOffset(offset));
-    }
+    ensure!(field(FLAGS) & BIG_ENDIAN == 0, "a big-endian kernel");
+    ensure!(size != 0, "a kernel from before Linux 3.17");
+    ensure!(offset < 2 << 20, "a text offset of {offset:#x}");
     let size = size.max(len);
-    if size > limit {
-        return Err(KernelError::TooBig(size));
-    }
+    ensure!(size <= limit, "{size} bytes do not fit in the VM's memory");
     Ok((offset, size))
 }
 
@@ -92,25 +83,25 @@ fn payload(file: &[u8]) -> Result<&[u8]> {
     let name = file.get(COMPRESSION..COMPRESSION + 32).unwrap_or_default();
     let name = name.split(|b| *b == 0).next().unwrap_or_default();
     if name != b"gzip" {
-        return Err(KernelError::Compression(
-            String::from_utf8_lossy(name).into(),
-        ));
+        let name = String::from_utf8_lossy(name);
+        bail!("compressed by {name}: only gzip is supported");
     }
     let payload = || {
         let start = field(PAYLOAD_OFFSET)?;
         file.get(start..start.checked_add(field(PAYLOAD_SIZE)?)?)
     };
-    payload().ok_or(KernelError::Truncated)
+    payload().context("truncated")
 }
 
 fn gunzip(file: &[u8], limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     (GzDecoder::new(file).take(limit.saturating_add(1)))
         .read_to_end(&mut data)
-        .map_err(KernelError::Decompress)?;
-    if data.len() as u64 > limit {
-        return Err(KernelError::DecompressedTooBig);
-    }
+        .context("decompressing")?;
+    ensure!(
+        data.len() as u64 <= limit,
+        "decompressed, it does not fit in the VM's memory"
+    );
     Ok(data)
 }
 
@@ -150,7 +141,7 @@ mod tests {
     }
 
     fn error(file: &[u8]) -> String {
-        Image::parse(file, LIMIT).unwrap_err().to_string()
+        format!("{:#}", Image::parse(file, LIMIT).unwrap_err())
     }
 
     #[test]

@@ -1,0 +1,588 @@
+//! Tests that boot guests: each starts omega-vmm on a guest of its own, and
+//! looks at what the guest makes of it with commands in the guest's shell.
+//! `cargo xtask e2e` runs them.
+
+mod vm;
+
+use guest_client::{Start, Status, User};
+use pci_testing::pattern;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixDatagram, UnixListener};
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+use vm::{Vm, build};
+use vmm_sys_util::tempdir::TempDir;
+use vmm_sys_util::tempfile::TempFile;
+
+const X86_64: bool = cfg!(target_arch = "x86_64");
+const SECTORS: u64 = 4096;
+
+/// A disk's image, of `SECTORS`, that starts with `text`.
+fn image(text: &str) -> TempFile {
+    let file = TempFile::new().unwrap();
+    file.as_file().write_all(text.as_bytes()).unwrap();
+    file.as_file().set_len(SECTORS << 9).unwrap();
+    file
+}
+
+/// `--disk` for an `image` of its serial number, `serial`.
+fn disk(image: &TempFile, serial: &str) -> String {
+    format!("--disk path={},serial={serial}", image.as_path().display())
+}
+
+/// Waits for the disk with `serial`; its directory in sysfs.
+#[track_caller]
+fn find(vm: &Vm, serial: &str) -> String {
+    let file = vm.wait(&format!("grep -lsx {serial} /sys/block/*/serial"));
+    vm.sh(&format!("dirname $(realpath {file})"))
+}
+
+/// Waits for the disk with `serial`, below the port at `port`, and reads it
+/// past the page cache: it starts with its serial number.
+#[track_caller]
+fn check_disk(vm: &Vm, serial: &str, port: &str) {
+    let dir = find(vm, serial);
+    assert!(dir.contains(&format!("/0000:{port}/")), "{dir}");
+    let text = vm.sh(&format!(
+        "dd if=/dev/$(basename {dir}) bs=4096 count=1 iflag=direct 2>/dev/null | head -c {}",
+        serial.len()
+    ));
+    assert_eq!(text, serial);
+}
+
+#[track_caller]
+fn wait_gone(vm: &Vm, serial: &str) {
+    vm.wait(&format!("! grep -sqx {serial} /sys/block/*/serial"));
+}
+
+/// That omega-vmm exits rather than run a guest with `args`, and says `why`.
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+#[track_caller]
+fn assert_refused(args: &str, why: &str) {
+    let out = Command::new(vm::program("omega-vmm"))
+        .arg("--kernel")
+        .arg(build().join("vmlinuz"))
+        .args(args.split_whitespace())
+        .output()
+        .unwrap();
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success() && error.contains(why), "{error}");
+}
+
+#[test]
+fn date_is_the_hosts() {
+    let vm = Vm::boot("");
+    let guest: u64 = vm.sh("date +%s").parse().unwrap();
+    let host = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    assert!(guest.abs_diff(host.as_secs()) <= 5, "{guest}, not {host:?}");
+    vm.power_off();
+}
+
+#[test]
+fn cpu_topology_and_numa() {
+    let dies = if X86_64 { 2 } else { 1 };
+    // Those of a socket, and in all.
+    let (socket, all) = (4 * dies, 8 * dies);
+    let image = image("");
+    let vm = Vm::boot(&format!(
+        "--cpus sockets=2,dies={dies},cores=2,threads=2 \
+         --numa cpus=0-{},memory=512M,distances=10:31 \
+         --numa cpus={socket}-{},memory=512M,distances=31:10 \
+         --root-port id=rp0 --root-port id=rp1,numa=1,iommu=on {},bus=rp1",
+        socket - 1,
+        all - 1,
+        disk(&image, "far")
+    ));
+    // The last CPU, and those it shares each thing with.
+    let last = |n: usize| format!("{}-{}", all - n, all - 1);
+    let cpu = format!("/sys/devices/system/cpu/cpu{}", all - 1);
+    let read = |file: &str| vm.sh(&format!("cat {file}"));
+    let shared = |level| {
+        vm.sh(&format!(
+            "cd {cpu}/cache; cat $(dirname $(grep -lx {level} */level | tail -n 1))/shared_cpu_list"
+        ))
+    };
+    assert_eq!(vm.sh("nproc"), all.to_string());
+    assert_eq!(
+        read(&format!("{cpu}/topology/thread_siblings_list")),
+        last(2)
+    );
+    assert_eq!(
+        read(&format!("{cpu}/topology/core_siblings_list")),
+        last(socket)
+    );
+    assert_eq!(shared(2), last(2));
+    if X86_64 {
+        assert_eq!(read(&format!("{cpu}/topology/die_id")), "1");
+        // On some arm64 hosts Linux shows none: docs/platforms.md.
+        assert_eq!(shared(3), last(4));
+    }
+
+    let node = "/sys/devices/system/node/node1";
+    assert_eq!(read(&format!("{node}/cpulist")), last(socket));
+    assert_eq!(read(&format!("{node}/distance")), "31 10");
+    let far = find(&vm, "far");
+    assert_eq!(read(&format!("{far}/device/../numa_node")), "1");
+    vm.power_off();
+}
+
+/// Through Linux's driver, then through VFIO, to see the IOMMU keep the
+/// device to what is mapped for it, then through Linux's driver again.
+#[test]
+fn disk_behind_an_iommu() {
+    let image = image("");
+    let vm = Vm::boot(&format!(
+        "--cpus 2 --root-port id=rp0,iommu=on {},bus=rp0",
+        disk(&image, "vmm0")
+    ));
+    vm.sh(&format!(
+        "e2e-guest virtio-blk --serial vmm0 --sectors {SECTORS}"
+    ));
+    vm.assert_counted(&[
+        r#"op="read"} "#,
+        r#"op="write"} "#,
+        "virtio_blk_request_duration_seconds_count{",
+        r#"virtio_queue_notifications_total{device="disk "#,
+        r#"virtio_queue_used_total{device="disk "#,
+        r#"virtio_queue_interrupts_total{device="disk "#,
+    ]);
+    vm.power_off();
+}
+
+/// Reads more from a virtio-rng than it gives a request, twice, and again
+/// from another, plugged in once the first is out.
+#[test]
+fn rng() {
+    const CURRENT: &str = "/sys/class/misc/hw_random/rng_current";
+    let vm = Vm::boot("--root-port id=rp0,iommu=on --root-port id=rp1 --rng bus=rp0");
+    let check = || {
+        vm.wait(&format!("grep '^virtio_rng' {CURRENT}"));
+        let read = || {
+            vm.sh("dd if=/dev/hwrng of=/tmp/rng bs=64 count=128 iflag=fullblock 2>/dev/null");
+            assert_eq!(vm.sh("wc -c </tmp/rng"), "8192");
+            vm.sh("md5sum /tmp/rng")
+        };
+        assert_ne!(read(), read());
+    };
+    check();
+    vm.remote("unplug rp0").unwrap();
+    vm.wait(&format!("! grep '^virtio_rng' {CURRENT}"));
+    vm.remote("plug rp1 --rng").unwrap();
+    check();
+    vm.power_off();
+}
+
+/// Pings the other end of the guest's network, with full-size frames too.
+#[track_caller]
+fn check_net(vm: &Vm) {
+    vm.sh("ip addr add 198.18.0.2/24 dev eth0");
+    for ping in ["-c 50 -i 0.01", "-c 3 -s 1472"] {
+        vm.sh(&format!(
+            "ping -W 5 {ping} 198.18.0.1 | tee /dev/stderr | grep ' 0% packet loss'"
+        ));
+    }
+    vm.assert_counted(&[
+        "virtio_net_receive_packets_total{",
+        "virtio_net_receive_bytes_total{",
+        "virtio_net_transmit_packets_total{",
+        "virtio_net_transmit_bytes_total{",
+    ]);
+}
+
+/// A socket in `dir` for `--net` with a host behind it that answers pings,
+/// whatever its address.
+fn pingable(dir: &TempDir) -> PathBuf {
+    let path = dir.as_path().join("net");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    thread::spawn(move || {
+        let mut frame = [0; 2048];
+        while let Ok((len, from)) = socket.recv_from(&mut frame) {
+            // An ICMP echo request in IPv4 without options.
+            if len < 42 || frame[12..15] != [8, 0, 0x45] || frame[23] != 1 || frame[34] != 8 {
+                continue;
+            }
+            let (to, by) = frame.split_at_mut(6);
+            to.swap_with_slice(&mut by[..6]);
+            let (from_ip, to_ip) = frame[26..34].split_at_mut(4);
+            from_ip.swap_with_slice(to_ip);
+            // A reply is type 0, which the checksum makes up for.
+            frame[34] = 0;
+            let (sum, carry) = u16::from_be_bytes([frame[36], frame[37]]).overflowing_add(0x800);
+            frame[36..38].copy_from_slice(&(sum + u16::from(carry)).to_be_bytes());
+            drop(socket.send_to(&frame[..len], from.as_pathname().unwrap()));
+        }
+    });
+    path
+}
+
+#[test]
+fn net_on_a_socket() {
+    let dir = TempDir::new().unwrap();
+    let socket = pingable(&dir);
+    let vm = Vm::boot(&format!(
+        "--cpus 2 --root-port id=rp0 --net socket={},bus=rp0",
+        socket.display()
+    ));
+    vm.sh("ip link set eth0 up && arp -s 198.18.0.1 02:00:00:00:00:01 -i eth0");
+    check_net(&vm);
+    vm.power_off();
+}
+
+/// On omega-mq0 of tools/tap-pair.sh, which no other test may use: they run
+/// at the same time.
+#[cfg(target_os = "linux")]
+#[test]
+fn net_on_a_tap() {
+    // Of 4 queue pairs a guest of 2 vCPUs uses 2.
+    let vm = Vm::boot("--cpus 2 --root-port id=rp0 --net tap=omega-mq0,queues=4,bus=rp0");
+    vm.sh("ip link set eth0 up");
+    check_net(&vm);
+    let queues = fs::read_dir("/sys/class/net/omega-mq0/queues").unwrap();
+    let names = queues.map(|q| q.unwrap().file_name().into_string().unwrap());
+    assert_eq!(names.filter(|name| name.starts_with("rx-")).count(), 2);
+    vm.power_off();
+}
+
+/// 1 MiB each way, on a connection of the host's and one of the guest's.
+#[test]
+fn vsock() {
+    const LEN: usize = 1 << 20;
+    let vm = Vm::boot("--cpus 2");
+    let (file, data) = ("/tmp/data".as_ref(), pattern(11, LEN));
+    vm.agent.write(file, None, &data).unwrap();
+    let back = vm.agent.read(file).unwrap();
+    assert!(back == data, "{} bytes back, or others", back.len());
+
+    let listener = UnixListener::bind(format!("{}_1234", vm.path("vsock").display())).unwrap();
+    let echo = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        io::copy(&mut (&stream).take(LEN as u64), &mut &stream).unwrap();
+    });
+    // It checks what comes back.
+    vm.sh("e2e-guest vsock-send 1234");
+    echo.join().unwrap();
+    vm.power_off();
+}
+
+#[test]
+fn agent_runs_a_users_process() {
+    let vm = Vm::boot("");
+    let run = |script: &str| {
+        let start = Start {
+            command: ["sh", "-c", script].map(str::to_owned).into(),
+            user: Some(User {
+                uid: 1000,
+                gid: 1001,
+            }),
+            ..Start::default()
+        };
+        vm.agent.run(start).unwrap()
+    };
+    assert_eq!(run("id -u; id -g; id -G").stdout, b"1000\n1001\n1001\n");
+    assert_ne!(run("reboot -f").status, Status::Exited(0));
+    vm.power_off();
+}
+
+/// `_OSC` grants what the root ports have, of all that Linux asks for.
+#[test]
+fn linux_controls_pci_express() {
+    let vm = Vm::boot("--root-port id=rp0");
+    vm.sh("dmesg | grep -F 'OS now controls [PCIeHotplug PME AER PCIeCapability]'");
+    vm.power_off();
+}
+
+/// Each port of a hierarchy reports its own errors, and no other's.
+#[test]
+fn port_errors() {
+    let vm = Vm::boot("--cpus 2 --root-port id=rp0 --switch id=sw0,bus=rp0,ports=2");
+    for (id, at, error, severity, name) in [
+        ("rp0", "00:01.0", "receiver-error", "correctable", "RxErr"),
+        ("sw0.0", "02:00.0", "bad-tlp", "correctable", "BadTLP"),
+        (
+            "sw0.1",
+            "02:01.0",
+            "completion-timeout",
+            "nonfatal",
+            "CmpltTO",
+        ),
+    ] {
+        vm.remote(&format!("inject-error {id} {error}")).unwrap();
+        let counts = format!("/sys/bus/pci/devices/0000:{at}/aer_dev_{severity}");
+        vm.wait(&format!("grep -x '{name} 1' {counts}"));
+    }
+    let total = "cat /sys/bus/pci/devices/*/aer_dev_* | awk '/^TOTAL/ { n += $2 } END { print n }'";
+    assert_eq!(vm.sh(total), "3");
+    vm.assert_counted(&[
+        r#"pcie_port_errors_total{port="sw0.0",error="bad-tlp"} 1"#,
+        r#"{reason="mmio",device="pci_config",access="read"}"#,
+    ]);
+    vm.power_off();
+}
+
+/// Buses are numbered as they are found: below the first root port is a
+/// switch's upstream port, on bus 1, and its downstream ports, on bus 2.
+#[test]
+fn hotplug_a_disk() {
+    let (first, second) = (image("first"), image("second"));
+    let vm = Vm::boot(
+        "--root-port id=rp0 --switch id=sw0,bus=rp0,ports=2 --switch id=sw1,bus=sw0.1,ports=2",
+    );
+    vm.remote(&format!("plug sw1.1 {}", disk(&first, "first")))
+        .unwrap();
+    check_disk(&vm, "first", "02:01.0");
+
+    let plug_second = format!("plug sw1.1 {}", disk(&second, "second"));
+    let refused = vm.remote(&plug_second).unwrap_err();
+    assert!(refused.contains("sw1.1 is occupied"), "{refused}");
+    check_disk(&vm, "first", "02:01.0");
+
+    vm.remote("unplug sw1.1").unwrap();
+    wait_gone(&vm, "first");
+    vm.remote(&plug_second).unwrap();
+    check_disk(&vm, "second", "02:01.0");
+    vm.power_off();
+}
+
+/// The first disk leaves the other slots nothing of the 2 MiB that Linux
+/// itself would give the root port, in which four do not fit at all.
+#[test]
+fn hotplug_a_switch_and_fill_it() {
+    for slots in [2, 4] {
+        let serials: Vec<_> = (0..slots).map(|n| format!("disk{n}")).collect();
+        let images: Vec<_> = serials.iter().map(|serial| image(serial)).collect();
+        let vm = Vm::boot("--root-port id=rp0");
+        for (n, (image, serial)) in images.iter().zip(&serials).enumerate() {
+            let disk = disk(image, serial);
+            vm.remote(&if n == 0 {
+                format!("plug rp0 --switch id=sw0,ports={slots} {disk},bus=sw0.0")
+            } else {
+                format!("plug sw0.{n} {disk}")
+            })
+            .unwrap();
+            for (n, serial) in serials[..=n].iter().enumerate() {
+                check_disk(&vm, serial, &format!("02:0{n}.0"));
+            }
+        }
+        vm.remote("unplug rp0").unwrap();
+        vm.wait("! test -e /sys/bus/pci/devices/0000:01:00.0");
+        wait_gone(&vm, "disk.");
+        vm.power_off();
+    }
+}
+
+#[test]
+fn power_button_reaches_the_guest() {
+    let mut vm = Vm::boot("");
+    assert_eq!(
+        vm.sh("cat /sys/class/input/event0/device/name"),
+        "Power Button"
+    );
+    // The shell has the device open before it goes on; an event is 24 bytes.
+    vm.sh("exec 3</dev/input/event0; (head -c 24 <&3; poweroff -f) >/dev/null 2>&1 &");
+    vm.remote("shutdown").unwrap();
+    assert!(vm.exited().success());
+}
+
+#[test]
+fn reboot_with_virtio_iommu() {
+    check_reboot("virtio");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn reboot_with_vtd() {
+    check_reboot("intel");
+}
+
+/// That a disk behind an IOMMU keeps what was written before a reboot.
+fn check_reboot(iommu: &str) {
+    let image = image("");
+    let mut vm = Vm::boot_to_reboot(&format!(
+        "--cpus 4 --iommu {iommu} --root-port id=rp0,iommu=on {},bus=rp0",
+        disk(&image, "vmm0")
+    ));
+    let boot = vm.agent.boot_id().unwrap();
+    vm.sh("echo mark > /dev/vda && sync");
+    vm.stop("reboot");
+    vm.wait_boot(&boot);
+    assert_eq!(vm.sh("head -c 4 /dev/vda"), "mark");
+    vm.power_off();
+}
+
+#[test]
+fn sigterm_stops_the_vm() {
+    let mut vm = Vm::boot("");
+    let sockets = [vm.path("api"), vm.path("vsock")];
+    assert!(sockets.iter().all(|socket| socket.exists()));
+    let kill = Command::new("kill").arg(vm.pid().to_string()).status();
+    assert!(kill.unwrap().success());
+    assert!(vm.exited().success());
+    assert!(!sockets.iter().any(|socket| socket.exists()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn seccomp_filters_every_thread() {
+    let image = image("");
+    let dir = TempDir::new().unwrap();
+    let vm = Vm::boot(&format!(
+        "--cpus 2 --root-port id=rp0,iommu=on --root-port id=rp1 {},bus=rp0 \
+         --net socket={},bus=rp1",
+        disk(&image, "vmm0"),
+        pingable(&dir).display()
+    ));
+    for thread in fs::read_dir(format!("/proc/{}/task", vm.pid())).unwrap() {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
+    }
+    vm.power_off();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn arm64_refuses_what_it_lacks() {
+    // Linux 6.8 takes no die from the PPTT, which tells it the topology.
+    assert_refused("--cpus dies=2", "use sockets=N");
+    assert_refused("--iommu intel", "is for x86-64 guests");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_what_it_lacks() {
+    assert_refused("--shared-memory", "need Linux");
+    assert_refused("--vfio device=0000:01:00.0", "need Linux");
+    assert_refused("--vfio-user socket=/nonexistent", "need Linux");
+    assert_refused("--net tap=tap0", "has no taps");
+    assert_refused("--seccomp on", "no system call filters");
+    assert_refused("--seccomp log", "no system call filters");
+}
+
+#[test]
+fn nested_off_hides_virtualization() {
+    let vm = Vm::boot("--nested off");
+    if X86_64 {
+        vm.sh("! grep -qwE 'svm|vmx' /proc/cpuinfo");
+    } else {
+        // An arm64 kernel has KVM built in, for when it starts at EL2.
+        vm.sh("dmesg | grep 'started at EL1' && ! test -e /dev/kvm");
+    }
+    vm.power_off();
+}
+
+/// Boots a guest that can have guests, with build/nested.cpio over the guest
+/// image: omega-vmm, and in /nested what it boots.
+fn boot_nesting(args: &str) -> Vm {
+    let image = build().join("nested.cpio");
+    Vm::boot(&format!(
+        "--nested on --initramfs {} {args}",
+        image.display()
+    ))
+}
+
+/// The guest's guests check a disk behind an IOMMU, as `disk_behind_an_iommu`
+/// does: one of their omega-vmm's, then the guest's own, passed through.
+#[test]
+#[ignore = "needs a host that allows nesting: cargo xtask e2e nested"]
+fn nested_guests_have_disks() {
+    let image = image("");
+    let vm = boot_nesting(&format!(
+        "--cpus 2 --memory 2G --root-port id=rp0,iommu=on {},bus=rp0",
+        disk(&image, "vmm0")
+    ));
+    let boot = |device: &str| {
+        vm.sh(&format!(
+            "omega-vmm --nested off --no-reboot --cpus 2 \
+             --kernel /nested/vmlinuz --initramfs /nested/guest.cpio \
+             --root-port id=rp0,iommu=on {device},bus=rp0 \
+             --cmdline 'console=ttyS0 panic=-1 iommu.strict=1 \
+             run=\"e2e-guest virtio-blk --serial vmm0 --sectors {SECTORS}\"' \
+             | tee /dev/console | grep '^e2e: exit 0'"
+        ));
+    };
+    vm.sh(&format!("truncate -s {} /tmp/disk.img", SECTORS << 9));
+    boot("--disk path=/tmp/disk.img,serial=vmm0");
+
+    // The virtio-iommu does not remap interrupts.
+    let address = vm.sh(
+        "echo 1 > /sys/module/iommufd/parameters/allow_unsafe_interrupts
+         cd $(realpath /sys/block/vda/device/..)
+         echo vfio-pci > driver_override
+         echo ${PWD##*/} > driver/unbind
+         echo ${PWD##*/} > /sys/bus/pci/drivers_probe
+         echo ${PWD##*/}",
+    );
+    boot(&format!("--vfio device={address}"));
+    vm.power_off();
+}
+
+/// How a Mac tests what is for arm64 Linux: all the workspace's tests, and
+/// these, on the omega-vmm and the KVM of a guest.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "needs a host that allows nesting: cargo xtask e2e nested"]
+fn nested_guest_passes_all_tests() {
+    let mut vm = boot_nesting("--cpus 4 --memory 6G");
+    vm.agent
+        .set_timeout(Some(std::time::Duration::from_mins(10)));
+    vm.sh("nested-suite >/dev/console 2>&1");
+    vm.power_off();
+}
+
+/// A distribution as it comes: Ubuntu's cloud image, its own kernel and
+/// initrd, and cloud-init, which starts `guest-agent` from a seed disk.
+#[test]
+#[ignore = "needs Ubuntu's cloud image: cargo xtask e2e ubuntu"]
+fn ubuntu_boots_from_its_disk() {
+    // A seed made on macOS loses the agent's mode.
+    const USER_DATA: &str = "#cloud-config
+runcmd:
+  - mount -o ro LABEL=cidata /mnt
+  - install -m 755 /mnt/guest-agent /usr/local/bin/
+  - guest-agent
+";
+    let image = build().join("cloudimg");
+    let dir = TempDir::new().unwrap();
+    let seed = dir.as_path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("user-data"), USER_DATA).unwrap();
+    fs::write(seed.join("meta-data"), "instance-id: e2e\n").unwrap();
+    fs::copy(build().join("guest-agent"), seed.join("guest-agent")).unwrap();
+    // The disk's copy is a clone where it can be, and keeps the holes.
+    let script = if cfg!(target_os = "macos") {
+        "cp -c $0/disk.raw . && hdiutil makehybrid -quiet -iso -joliet \
+         -default-volume-name cidata -o seed.iso seed"
+    } else {
+        "cp --reflink=auto --sparse=always $0/disk.raw . && \
+         genisoimage -quiet -volid cidata -joliet -rock -output seed.iso seed"
+    };
+    let made = Command::new("sh")
+        .args(["-c", script])
+        .arg(fs::canonicalize(&image).unwrap())
+        .current_dir(dir.as_path())
+        .status();
+    assert!(made.unwrap().success());
+
+    // Without a NIC, nothing waits for the network; and no getty takes the
+    // console.
+    let vm = Vm::start(
+        &image.join("vmlinuz"),
+        &image.join("initrd"),
+        "console=ttyS0 root=LABEL=cloudimg-rootfs ro panic=-1 iommu.strict=1 \
+         systemd.mask=systemd-networkd-wait-online.service systemd.mask=serial-getty@ttyS0.service",
+        &format!(
+            "--no-reboot --cpus 2 --memory 2G --root-port id=root --root-port id=seed \
+             --disk path={0}/disk.raw,bus=root --disk path={0}/seed.iso,readonly=on,bus=seed",
+            dir.as_path().display()
+        ),
+    );
+    let driver = vm.sh(
+        "disk=$(lsblk -no PKNAME $(findmnt -no SOURCE /)); realpath /sys/block/$disk/device/driver",
+    );
+    assert!(driver.ends_with("/virtio_blk"), "{driver}");
+    // The disk has the modules of the kernel it was booted with.
+    vm.sh("ls /lib/modules/$(uname -r)/kernel");
+    vm.power_off();
+}

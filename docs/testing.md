@@ -14,25 +14,25 @@ task.
 | `cargo xtask e2e ubuntu` | Boots an Ubuntu cloud image |
 | `cargo xtask fuzz` | Fuzzes what a guest or linked device controls, with cargo-fuzz |
 | `cargo kani -p pci -p pci-spec -p pcie-link` | Checks proofs of the bit-level PCI Express code, with Kani |
-| `cargo xtask bench --base omega-vmm` | Compares device performance with another build |
 
 ## Tests that boot guests
 
-They are `#[test]`s in [`crates/e2e-harness/tests/vm/`](../crates/e2e-harness/tests/vm).
-Each boots a VM of its own and does everything from the host:
+They are `#[test]`s in
+[`crates/omega-vmm/tests/e2e/`](../crates/omega-vmm/tests/e2e/main.rs). Each
+boots a VM of its own, and looks at it with commands in the guest's shell:
 
 ```rust
-let vm = Vm::boot("--root-port id=rp0")?;
-vm.remote("plug rp0 --disk path=disk.img,serial=hot")?;
-let disk = vm.eventually(|| vm.disk("hot"));
-assert_eq!(vm.read(&format!("/sys/block/{disk}/size"))?, "2048");
-vm.power_off()
+let vm = Vm::boot("--root-port id=rp0");
+vm.remote("plug rp0 --disk path=disk.img,serial=hot").unwrap();
+vm.wait("grep -x hot /sys/block/*/serial");
+assert_eq!(vm.sh("cat /sys/block/vda/size"), "2048");
+vm.power_off();
 ```
 
-Use `vm.eventually` for what the guest does in its own time, never a sleep.
+Use `vm.wait` for what the guest does in its own time, never a sleep.
 
 `cargo test` leaves them out. `cargo xtask e2e` builds what they need and
 runs them; what follows it chooses among them, as after `cargo test --`.
 
-A test that fails prints the last of what the host, the guest, its console and
-omega-vmm did, in order. All of it is in `build/e2e/`, a file for each VM.
+A test that fails prints what it did, then the guest's console with
+omega-vmm's log, which is also in `build/e2e/`.

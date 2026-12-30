@@ -1,5 +1,4 @@
-//! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+), or
-//! of the vmlinux it is made of.
+//! Direct boot of a bzImage in 64-bit mode (Linux boot protocol 2.12+).
 
 use super::bzimage::{self, BzImage, HEADER, INITRD_ADDR_MAX};
 use super::layout::{
@@ -7,15 +6,10 @@ use super::layout::{
     RESET_VECTOR, ZERO_PAGE,
 };
 use super::power::RESET_VALUE;
-use super::vmlinux;
+use crate::Linux;
 use crate::initramfs::Initramfs;
-use crate::{KernelError, Linux, MachineError, Result};
-use linux_loader::cmdline::Cmdline;
-use linux_loader::loader::load_cmdline;
-use std::fs::File;
-use std::io::Read;
+use anyhow::{Context, Result, ensure};
 use std::ops::Range;
-use std::path::Path;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 const E820_RAM: u32 = 1;
@@ -37,56 +31,33 @@ const RAMDISK_SIZE: usize = 0x21c;
 const CMD_LINE_PTR: usize = 0x228;
 const CMDLINE_SIZE: usize = 0x238;
 
-/// A kernel in the guest's memory.
-struct Kernel {
-    /// Its setup header, for the zero page.
-    header: [u8; HEADER.end - HEADER.start],
-    entry: u64,
-    end: u64,
-}
-
-fn load_kernel(mem: &GuestMemoryMmap, path: &Path) -> Result<Kernel> {
-    let unread = |e| MachineError::File(path.into(), e);
-    let refused = |e| MachineError::Kernel(path.into(), e);
-    let mut file = File::open(path).map_err(unread)?;
-    let metadata = file.metadata().map_err(unread)?;
-    let mut magic = [0; vmlinux::MAGIC.len()];
-    // A pipe can be read only once.
-    if metadata.is_file() && metadata.len() >= magic.len() as u64 {
-        file.read_exact(&mut magic).map_err(unread)?;
-    }
-    if magic == vmlinux::MAGIC {
-        let kernel = vmlinux::load(mem, &mut file, HIMEM).map_err(refused)?;
-        return Ok(Kernel {
-            header: vmlinux::setup_header(),
-            entry: kernel.entry,
-            end: kernel.end,
-        });
-    }
-    let image = std::fs::read(path).map_err(unread)?;
-    let image = BzImage::parse(&image, HIMEM).map_err(refused)?;
-    mem.write_slice(image.kernel, GuestAddress(image.start))
-        .map_err(|_| KernelError::BzImage("Unable to read bzImage compressed kernel"))
-        .map_err(refused)?;
-    Ok(Kernel {
-        header: image.header,
-        entry: image.start + STARTUP_64,
-        end: image.end,
-    })
-}
-
 /// Loads the kernel, initramfs and command line; returns the entry point.
 pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result<u64> {
-    let cmdline = linux.cmdline;
+    let cmdline = linux.cmdline.trim();
     let ram: Vec<Range<u64>> = mem
         .iter()
         .map(|r| r.start_addr().0..r.start_addr().0 + r.len())
         .collect();
-    let kernel = load_kernel(mem, linux.kernel)?;
+    let path = linux.kernel.display();
+    let file = std::fs::read(linux.kernel).with_context(|| path.to_string())?;
+    let kernel = BzImage::parse(&file, HIMEM).with_context(|| format!("loading {path}"))?;
+    ensure!(
+        mem.write_slice(kernel.code, GuestAddress(kernel.start))
+            .is_ok(),
+        "{path} does not fit in the VM's memory"
+    );
 
-    let mut line = Cmdline::new(CMDLINE_MAX)?;
-    line.insert_str(cmdline)?;
-    load_cmdline(mem, GuestAddress(CMDLINE), &line).map_err(MachineError::LoadCmdline)?;
+    ensure!(
+        cmdline.bytes().all(|b| matches!(b, b' '..=b'~')),
+        "the command line has more than printable ASCII"
+    );
+    ensure!(
+        cmdline.len() < CMDLINE_MAX,
+        "a command line of {} bytes: Linux takes up to {}",
+        cmdline.len(),
+        CMDLINE_MAX - 1
+    );
+    mem.write_slice(&[cmdline.as_bytes(), b"\0"].concat(), GuestAddress(CMDLINE))?;
 
     let mut page = [0; 0x1000];
     let mut set = |at: usize, value: &[u8]| page[at..at + value.len()].copy_from_slice(value);
@@ -104,7 +75,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
             .checked_sub(len)
             .map(|at| at & !0xfff)
             .filter(|at| *at >= kernel.end)
-            .ok_or(MachineError::InitramfsTooHigh)?;
+            .context("initramfs does not fit in low memory")?;
         initramfs.load(mem, at)?;
         set(RAMDISK_IMAGE, &(at as u32).to_le_bytes());
         set(RAMDISK_SIZE, &(len as u32).to_le_bytes());
@@ -131,7 +102,7 @@ pub(super) fn load(mem: &GuestMemoryMmap, linux: Linux<'_>, rsdp: u64) -> Result
     mem.write_slice(&reset_code(), GuestAddress(RESET_VECTOR))?;
     write_page_tables(mem)?;
     mem.write_slice(&gdt().map(u64::to_le_bytes).concat(), GuestAddress(GDT))?;
-    Ok(kernel.entry)
+    Ok(kernel.start + STARTUP_64)
 }
 
 /// Writes ACPI's reset register. Linux without EFI reboots through the BIOS

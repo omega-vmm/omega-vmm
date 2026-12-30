@@ -11,7 +11,6 @@ publish = false
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 disk-io = { path = "crates/disk-io" }
-e2e-harness = { path = "crates/e2e-harness" }
 e2e-protocol = { path = "crates/e2e-protocol" }
 env_logger = "0.11.13"
 event = { path = "crates/event" }
@@ -20,7 +19,6 @@ guest-client = { path = "crates/guest-client" }
 guest-ram = { path = "crates/guest-ram" }
 hypervisor = { path = "crates/hypervisor" }
 io-uring = "0.7.17"
-iommufd-bindings = "0.2.0"
 iommufd-ioctls = "0.5.0"
 libc = "0.2.191"
 log = "0.4.35"
@@ -42,7 +40,6 @@ tap = { path = "crates/tap" }
 unix-socket = { path = "crates/unix-socket" }
 vfio-bindings = "0.7.0"
 vfio-device = { path = "crates/vfio-device" }
-vfio-function = { path = "crates/vfio-function" }
 vfio-ioctls = { version = "0.11.0", default-features = false, features = ["vfio_cdev"] }
 vfio_user = "0.1.8"
 virtio-bindings = "0.2.7"
