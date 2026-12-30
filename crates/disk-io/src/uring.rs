@@ -77,7 +77,7 @@ impl Range {
                 let entry = opcode::Write::new(self.fd, data, n as u32);
                 entry.offset(self.offset).build()
             }
-            Step::Flush => opcode::Fsync::new(self.fd).build(),
+            Step::Flush => flush(self.fd),
         }
     }
 
@@ -106,6 +106,13 @@ impl Range {
         };
         ControlFlow::Continue(())
     }
+}
+
+/// Has the disk keep what was written, and of a file's metadata only what
+/// finding it again takes: not when it was written, as `fdatasync`.
+fn flush(fd: types::Fd) -> squeue::Entry {
+    let entry = opcode::Fsync::new(fd);
+    entry.flags(types::FsyncFlags::DATASYNC).build()
 }
 
 impl fmt::Debug for Ring {
@@ -185,7 +192,7 @@ impl Ring {
                 .offset(offset)
                 .rw_flags(if durable { libc::RWF_DSYNC } else { 0 })
                 .build(),
-            Op::Flush => opcode::Fsync::new(fd).build(),
+            Op::Flush => flush(fd),
             Op::Discard { offset, len } => self.range(at, fd, offset, len, durable, Step::Discard),
             Op::Zero { offset, len, free } => {
                 let step = Step::Zero(if free { PUNCH } else { ZERO });
