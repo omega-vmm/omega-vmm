@@ -1,6 +1,6 @@
 //! The guest's initramfs, from the archives `--initramfs` gives.
 
-use crate::{MachineError, Result};
+use anyhow::{Context, Result};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -37,7 +37,7 @@ impl<'a> Initramfs<'a> {
                     (Archive::Read(data), len)
                 })
             };
-            let (archive, len) = open().map_err(|e| MachineError::File(path.clone(), e))?;
+            let (archive, len) = open().with_context(|| path.display().to_string())?;
             let start = end.next_multiple_of(4);
             archives.push((start, path.as_path(), archive));
             end = start + len;
@@ -57,7 +57,7 @@ impl<'a> Initramfs<'a> {
                 }
                 Archive::Read(data) => (mem.write_slice(&data, to), data.len()),
             };
-            loaded.map_err(|e| MachineError::Initramfs(path.into(), e))?;
+            loaded.with_context(|| path.display().to_string())?;
             end = start + len as u64;
         }
         Ok(())

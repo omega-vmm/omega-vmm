@@ -8,7 +8,7 @@
 //! stub had called `SetVirtualAddressMap` with physical ones.
 
 use super::layout::{CLOCK, EFI, EFI_RUNTIME, FIRMWARE};
-use crate::{MachineError, Result};
+use anyhow::{Result, ensure};
 use flate2::Crc;
 use std::ops::Range;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -97,9 +97,7 @@ pub(super) fn write(mem: &GuestMemoryMmap, ram: &[Range<u64>], rsdp: u64) -> Res
     let mut put = |data: &[u8]| -> Result<Range<u64>> {
         let at = next..next + data.len() as u64;
         next = at.end.next_multiple_of(16);
-        if at.end > EFI.end {
-            return Err(MachineError::EfiOverflows);
-        }
+        ensure!(at.end <= EFI.end, "EFI's tables overflow");
         mem.write_slice(data, GuestAddress(at.start))?;
         Ok(at)
     };

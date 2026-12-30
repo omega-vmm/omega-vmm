@@ -1,5 +1,6 @@
 use crate::numa::Node;
-use crate::{Arch, Linux, Parts, PlatformDevice, Result, acpi, device};
+use crate::{Arch, Linux, Parts, PlatformDevice, acpi, device};
+use anyhow::Result;
 use std::fmt::Debug;
 use std::ops::Range;
 use vm_device::{DeviceMmio, DevicePio};

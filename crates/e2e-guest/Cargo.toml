@@ -13,7 +13,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 e2e-protocol.workspace = true
-io-uring.workspace = true
 iommufd-ioctls.workspace = true
 libc.workspace = true
 nvme-spec.workspace = true

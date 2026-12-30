@@ -1,6 +1,6 @@
 //! The MSI capability's state, and the messages it sends.
 
-use crate::MsiSender;
+use pci::MsiSender;
 use pci_spec::msi::{ADDR_64, ENABLE, MASKABLE, MME_SHIFT};
 
 /// Message Control's Enable and Multiple Message Enable.
@@ -12,7 +12,7 @@ const SOFTWARE: u32 = ENABLE | 7 << MME_SHIFT;
 /// software's Enable and Multiple Message Enable, which a function under
 /// VFIO does not.
 #[derive(Debug)]
-pub struct Msi {
+pub(crate) struct Msi {
     cap: u16,
     /// The capability's first DW, its software-written bits as set.
     control: u32,
@@ -25,7 +25,7 @@ pub struct Msi {
 
 impl Msi {
     /// For the capability at `cap`.
-    pub const fn new(cap: u16, sender: MsiSender) -> Self {
+    pub(crate) const fn new(cap: u16, sender: MsiSender) -> Self {
         Self {
             cap,
             control: 0,
@@ -38,12 +38,12 @@ impl Msi {
     }
 
     /// Whether a write to configuration space at `reg` is to the capability.
-    pub const fn contains(&self, reg: u16) -> bool {
+    pub(crate) const fn contains(&self, reg: u16) -> bool {
         reg >= self.cap && reg < self.cap + 24
     }
 
     /// The vectors software allocated, while enabled; otherwise 0.
-    pub fn vectors(&self) -> u32 {
+    pub(crate) fn vectors(&self) -> u32 {
         if self.control & ENABLE == 0 {
             return 0;
         }
@@ -52,18 +52,18 @@ impl Msi {
 
     /// The capability's first DW, `dw` as the function has it, with Enable
     /// and Multiple Message Enable as `set_control` last set them.
-    pub const fn control(&self, dw: u32) -> u32 {
+    pub(crate) const fn control(&self, dw: u32) -> u32 {
         dw & !SOFTWARE | self.control & SOFTWARE
     }
 
     /// Takes Enable and Multiple Message Enable from the capability's
     /// first DW, `dw`, as software wrote it.
-    pub const fn set_control(&mut self, dw: u32) {
+    pub(crate) const fn set_control(&mut self, dw: u32) {
         self.control = self.control & !SOFTWARE | dw & SOFTWARE;
     }
 
     /// Reads the capability's other registers through `read` again.
-    pub fn sync<F: FnMut(u16) -> u32>(&mut self, mut read: F) {
+    pub(crate) fn sync<F: FnMut(u16) -> u32>(&mut self, mut read: F) {
         self.control = self.control(read(self.cap));
         let lo = u64::from(read(self.cap + 4));
         let (addr, data, mask) = if self.control & ADDR_64 != 0 {
@@ -84,14 +84,14 @@ impl Msi {
 
     /// As a reset of the function leaves it: disabled, nothing masked or
     /// pending.
-    pub const fn reset(&mut self) {
+    pub(crate) const fn reset(&mut self) {
         self.control = 0;
         self.mask = 0;
         self.pending = 0;
     }
 
     /// Sends `vector`'s message, or holds it pending while masked.
-    pub fn trigger(&mut self, vector: u32) {
+    pub(crate) fn trigger(&mut self, vector: u32) {
         if vector < self.vectors() {
             self.pending |= 1 << vector;
             self.flush();
@@ -111,7 +111,7 @@ impl Msi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording_msi_sender;
+    use pci::recording_msi_sender;
 
     const CAP: u16 = 0x48;
 

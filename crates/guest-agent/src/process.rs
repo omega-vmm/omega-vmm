@@ -235,12 +235,12 @@ impl Process {
         lock(&self.state)
     }
 
-    /// The state once it is other than `seen`, or after `patience`.
-    pub(crate) fn wait(&self, seen: State, patience: Duration) -> State {
+    /// The state once it is other than `seen`, or after `timeout`.
+    pub(crate) fn wait(&self, seen: State, timeout: Duration) -> State {
         let state = self.state();
         let waited = self
             .changed
-            .wait_timeout_while(state, patience, |now| *now == seen);
+            .wait_timeout_while(state, timeout, |now| *now == seen);
         *waited.unwrap_or_else(PoisonError::into_inner).0
     }
 

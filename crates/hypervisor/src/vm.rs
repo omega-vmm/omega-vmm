@@ -1,5 +1,5 @@
 use crate::vcpu::Vcpu;
-use crate::{Metrics, Statistics, run};
+use crate::{Metrics, run};
 use anyhow::{Result, ensure};
 use machine::{Bus, Line, PlatformDevice, StopReason, mmio64};
 use pci::{Doorbells, MsiSender};
@@ -50,11 +50,6 @@ pub trait Vm: Sized {
     /// CPU, starts at `entry`.
     fn vcpus(&self, entry: u64) -> Result<Vec<Seed<Self>>>;
 
-    /// Those of the VM and the vCPUs that are to be of `seeds`.
-    fn statistics(&self, _seeds: &[Seed<Self>]) -> Vec<Box<dyn Statistics>> {
-        Vec::new()
-    }
-
     /// Runs the vCPUs until one fails or something sends on `exits`, and
     /// stops them. The boot CPU starts at `entry`.
     fn run(
@@ -66,8 +61,7 @@ pub trait Vm: Sized {
         metrics: Option<&Metrics>,
     ) -> Result<StopReason> {
         let seeds = self.vcpus(entry)?;
-        let statistics = metrics.map_or_else(Vec::new, |_| self.statistics(&seeds));
-        run::run::<Self::Vcpu>(seeds, bus, exits, seccomp, metrics, statistics)
+        run::run::<Self::Vcpu>(seeds, bus, exits, seccomp, metrics)
     }
 
     /// Resets all but the RAM, once the vCPUs have stopped and the devices

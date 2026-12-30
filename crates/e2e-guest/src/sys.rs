@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// The attribute `name` of the object at `dir`, without surrounding blanks.
 pub fn attr(dir: &Path, name: &str) -> Result<String> {
@@ -31,22 +31,6 @@ pub fn run(program: &str, args: &[&str]) -> Result<()> {
         .context(program.to_owned())?;
     ensure!(status.success(), "{program} {}: {status}", args.join(" "));
     Ok(())
-}
-
-/// Runs `program` with `args`; what it wrote to standard output.
-pub fn output(program: &str, args: &[&str]) -> Result<String> {
-    let out = (Command::new(program).args(args))
-        .stderr(Stdio::inherit())
-        .output()
-        .context(program.to_owned())?;
-    let stdout = String::from_utf8(out.stdout)?;
-    ensure!(
-        out.status.success(),
-        "{program} {}: {}",
-        args.join(" "),
-        stdout.trim()
-    );
-    Ok(stdout)
 }
 
 /// The names in directory `dir`, sorted; none if it is not there.

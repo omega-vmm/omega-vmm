@@ -6,7 +6,7 @@
 //! interrupt controller and how the guest powers off.
 
 use crate::numa::Node;
-use crate::{Arch, Machine, MachineError, PlatformDevice, Region, Result};
+use crate::{Arch, Machine, PlatformDevice, Region};
 use acpi_tables::aml::{self, AddressSpace, AddressSpaceCacheable};
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::mcfg::MCFG;
@@ -16,6 +16,7 @@ use acpi_tables::srat::MemoryAffinity;
 use acpi_tables::viot::{PciDevice, PciRange, VIOT, VirtIoPciIommu};
 use acpi_tables::xsdt::XSDT;
 use acpi_tables::{Aml, AmlSink};
+use anyhow::{Result, ensure};
 use pci::Bdf;
 use std::ops::{Range, RangeInclusive};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -122,9 +123,7 @@ impl Tables<'_> {
 
     fn put(&mut self, data: &[u8]) -> Result<u64> {
         let at = self.reserve(data.len());
-        if self.next > self.map.end {
-            return Err(MachineError::AcpiOverflows);
-        }
+        ensure!(self.next <= self.map.end, "ACPI tables overflow");
         self.mem.write_slice(data, GuestAddress(at))?;
         Ok(at)
     }

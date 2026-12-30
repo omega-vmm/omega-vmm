@@ -1,14 +1,11 @@
-use super::Vfio;
+use crate::Vfio;
+use crate::irqs::Irqs;
 use log::warn;
 use pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
 use pci::dma::Requester;
-use pci::eventfd_irqs::{self, EventfdIrqs, Kind};
 use pci::{Access, MsiSender};
 use pci_spec as spec;
-use std::io;
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
-use vfio_bindings::bindings::vfio::{VFIO_PCI_MSI_IRQ_INDEX, VFIO_PCI_MSIX_IRQ_INDEX};
 use vm_memory::GuestMemoryMmap;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,7 +28,7 @@ pub(super) struct Function {
     command: u32,
     /// A VF's Memory Space Enable, which its PF's SR-IOV control sets.
     vf_mem: bool,
-    irqs: EventfdIrqs,
+    irqs: Irqs,
 }
 
 impl Function {
@@ -68,7 +65,7 @@ impl Function {
             };
             shadow.bar(reg, size, flags);
         }
-        let irqs = EventfdIrqs::new(d, msi_sender);
+        let irqs = Irqs::new(d, msi_sender);
         Self {
             dev,
             dma,
@@ -200,19 +197,5 @@ impl Function {
             }
         }
         true
-    }
-}
-
-impl eventfd_irqs::Function for dyn Vfio {
-    fn config_u32(&mut self, reg: u16) -> u32 {
-        Vfio::config_u32(self, reg)
-    }
-
-    fn set_irqs(&mut self, kind: Kind, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
-        let index = match kind {
-            Kind::Msi => VFIO_PCI_MSI_IRQ_INDEX,
-            Kind::Msix => VFIO_PCI_MSIX_IRQ_INDEX,
-        };
-        Vfio::set_irqs(self, index, fds)
     }
 }

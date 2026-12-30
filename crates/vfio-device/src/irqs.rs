@@ -1,36 +1,20 @@
-//! MSI and MSI-X for a function that signals each vector on an eventfd.
+//! MSI and MSI-X, each vector of which VFIO signals on an eventfd.
 //!
-//! That is how a function under VFIO interrupts. This end keeps the MSI-X
-//! table, and the Enable bits software writes, which VFIO does not keep in
-//! configuration space; and it sends the messages.
+//! This end keeps the MSI-X table, and the Enable bits software writes,
+//! which VFIO does not keep in configuration space; and it sends the
+//! messages.
 
+use crate::Vfio;
 use crate::msi::Msi;
-use crate::msix::{Location, Msix};
 use crate::vectors::Vectors;
-use crate::{Access, MsiSender};
 use log::warn;
+use pci::msix::{Location, Msix};
+use pci::{Access, MsiSender};
 use pci_spec as spec;
-use std::io;
-use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex};
-
-/// Which capability's vectors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// The MSI capability's.
-    Msi,
-    /// The MSI-X capability's.
-    Msix,
-}
-
-/// The function, as its interrupts need it.
-pub trait Function {
-    /// The DW of configuration space at `reg`, as the function has it.
-    fn config_u32(&mut self, reg: u16) -> u32;
-    /// Has the function signal vector `n` of `kind` on `fds[n]`; none stops
-    /// it.
-    fn set_irqs(&mut self, kind: Kind, fds: &[BorrowedFd<'_>]) -> io::Result<()>;
-}
+use vfio_bindings::bindings::vfio::{
+    VFIO_PCI_MSI_IRQ_INDEX as MSI, VFIO_PCI_MSIX_IRQ_INDEX as MSIX,
+};
 
 #[derive(Debug)]
 struct Cap<T> {
@@ -49,11 +33,10 @@ impl<T> Cap<T> {
         }
     }
 
-    /// Has `f` signal `n` vectors of `kind`, each calling `fire`.
-    fn signal<F, G>(&mut self, f: &mut F, kind: Kind, n: usize, fire: G)
+    /// Has `f` signal `n` vectors of interrupt `index`, each calling `fire`.
+    fn signal<F>(&mut self, f: &mut dyn Vfio, index: u32, n: usize, fire: F)
     where
-        F: Function + ?Sized,
-        G: Fn(usize) + Send + 'static,
+        F: Fn(usize) + Send + 'static,
     {
         if self.vectors.as_ref().map_or(0, Vectors::len) == n {
             return;
@@ -61,30 +44,33 @@ impl<T> Cap<T> {
         // Stopped first: its thread takes the state's lock.
         self.vectors = None;
         let started = if n == 0 {
-            f.set_irqs(kind, &[])
+            f.set_irqs(index, &[])
         } else {
             Vectors::start(n, fire).and_then(|v| {
-                f.set_irqs(kind, &v.fds())?;
+                f.set_irqs(index, &v.fds())?;
                 self.vectors = Some(v);
                 Ok(())
             })
         };
         if let Err(e) = started {
-            warn!("{kind:?} with {n} vectors: {e}");
+            warn!(
+                "{} with {n} vectors: {e}",
+                if index == MSI { "MSI" } else { "MSI-X" }
+            );
         }
     }
 }
 
 /// A function's MSI and MSI-X capabilities, whichever it has.
 #[derive(Debug)]
-pub struct EventfdIrqs {
+pub(crate) struct Irqs {
     msi: Option<Cap<Msi>>,
     msix: Option<Cap<Msix>>,
 }
 
-impl EventfdIrqs {
+impl Irqs {
     /// For the capabilities `f` has, sending their messages to `msi_sender`.
-    pub fn new<F: Function + ?Sized>(f: &mut F, msi_sender: &MsiSender) -> Self {
+    pub(crate) fn new(f: &mut dyn Vfio, msi_sender: &MsiSender) -> Self {
         let msi = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSI)
             .map(|at| Cap::new(at, Msi::new(at, msi_sender.clone())));
         let msix = spec::find_cap(|reg| f.config_u32(reg), spec::CAP_MSIX).map(|at| {
@@ -98,7 +84,7 @@ impl EventfdIrqs {
 
     /// `dw`, the function's DW at `reg`, with the Enable bits software last
     /// wrote.
-    pub fn config_u32(&self, reg: u16, dw: u32) -> u32 {
+    pub(crate) fn config_u32(&self, reg: u16, dw: u32) -> u32 {
         if let Some(m) = self.msi.as_ref().filter(|m| m.at == reg) {
             return m.state.lock().unwrap().control(dw);
         }
@@ -110,13 +96,7 @@ impl EventfdIrqs {
 
     /// Follows software's write of the bytes of `value` in `mask` at `reg`,
     /// which `f` has taken.
-    pub fn config_write<F: Function + ?Sized>(
-        &mut self,
-        f: &mut F,
-        reg: u16,
-        value: u32,
-        mask: u32,
-    ) {
+    pub(crate) fn config_write(&mut self, f: &mut dyn Vfio, reg: u16, value: u32, mask: u32) {
         if let Some(m) = &mut self.msi
             && m.state.lock().unwrap().contains(reg)
         {
@@ -130,7 +110,7 @@ impl EventfdIrqs {
                 state.vectors() as usize
             };
             let state = Arc::clone(&m.state);
-            m.signal(f, Kind::Msi, n, move |v| {
+            m.signal(f, MSI, n, move |v| {
                 state.lock().unwrap().trigger(v as u32);
             });
         }
@@ -142,27 +122,27 @@ impl EventfdIrqs {
                 (ctl, if enabled { state.vectors() } else { 0 })
             };
             let state = Arc::clone(&m.state);
-            m.signal(f, Kind::Msix, n, move |v| state.lock().unwrap().trigger(v));
+            m.signal(f, MSIX, n, move |v| state.lock().unwrap().trigger(v));
             m.state.lock().unwrap().set_control(ctl);
         }
     }
 
     /// Whether `access`, at `off` in BAR `bar`, is to the MSI-X table or
     /// PBA, which this end completes.
-    pub fn bar_access(&self, bar: usize, off: u64, access: Access<'_>) -> bool {
+    pub(crate) fn bar_access(&self, bar: usize, off: u64, access: Access<'_>) -> bool {
         self.msix
             .as_ref()
             .is_some_and(|m| m.state.lock().unwrap().bar_access(bar, off, access))
     }
 
     /// Stops `f` signalling, and forgets what software wrote.
-    pub fn reset<F: Function + ?Sized>(&mut self, f: &mut F) {
+    pub(crate) fn reset(&mut self, f: &mut dyn Vfio) {
         if let Some(m) = &mut self.msi {
-            m.signal(f, Kind::Msi, 0, |_| {});
+            m.signal(f, MSI, 0, |_| {});
             m.state.lock().unwrap().reset();
         }
         if let Some(m) = &mut self.msix {
-            m.signal(f, Kind::Msix, 0, |_| {});
+            m.signal(f, MSIX, 0, |_| {});
             m.state.lock().unwrap().reset();
         }
     }

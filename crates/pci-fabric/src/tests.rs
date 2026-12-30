@@ -693,7 +693,7 @@ fn a_poisoned_tlp_is_logged_where_it_came_in() {
     rc.change().port_mut("rp0").unwrap().poisoned(header);
     rc.route_errors();
     let status = read(&rc, root, AER + aer::UNCOR_STATUS);
-    assert_eq!(status, aer::uncor::POISONED_TLP_RECEIVED);
+    assert_eq!(status, Error::PoisonedTlpReceived.bit());
     let logged = [0, 4, 8, 12].map(|i| read(&rc, root, AER + aer::HEADER_LOG + i));
     assert_eq!(logged, header);
     let received = read(&rc, root, AER + aer::ROOT_STATUS);

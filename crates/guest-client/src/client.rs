@@ -17,7 +17,7 @@ const LEN_MAX: usize = 64 << 20;
 #[derive(Clone, Debug)]
 pub struct Client {
     vsock: PathBuf,
-    patience: Option<Duration>,
+    timeout: Option<Duration>,
 }
 
 /// What a process wrote, and how it ended.
@@ -33,14 +33,14 @@ impl Client {
     pub fn new(vsock: &Path) -> Self {
         Self {
             vsock: vsock.to_owned(),
-            patience: None,
+            timeout: None,
         }
     }
 
-    /// Gives the guest until `patience` to answer each request in full, or
+    /// Gives the guest `timeout` to answer each request in full, or
     /// for ever if None, as at first.
-    pub const fn set_patience(&mut self, patience: Option<Duration>) {
-        self.patience = patience;
+    pub const fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout;
     }
 
     /// The ID of the guest's boot, once its agent is up.
@@ -203,7 +203,7 @@ impl Client {
     }
 
     fn call(&self, request: Request) -> Result<Stream> {
-        let deadline = self.patience.and_then(|p| Instant::now().checked_add(p));
+        let deadline = self.timeout.and_then(|t| Instant::now().checked_add(t));
         let mut stream = Stream::connect(&self.vsock, PORT, deadline)?;
         let version = VERSION;
         frame::write_message(&mut stream, &Call { version, request })?;

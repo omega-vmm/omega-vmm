@@ -6,10 +6,10 @@ publish.workspace = true
 
 [dependencies]
 acpi_tables = "0.2.1"
+anyhow.workspace = true
 event.workspace = true
 # Its default takes three times as long to decompress a kernel.
 flate2 = { version = "1.2.0", default-features = false, features = ["sirocco", "runtime_detection"] }
-linux-loader = { version = "0.14.0", default-features = false }
 log.workspace = true
 pci.workspace = true
 vm-config.workspace = true

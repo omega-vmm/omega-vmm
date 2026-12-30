@@ -25,7 +25,7 @@ pub use net::Net;
 pub use queue::Virtqueue;
 pub(crate) use queue::{Broken, DescriptorChain, IoVecs, pieces};
 pub use rng::Rng;
-pub use transport::pci::VirtioPci;
+pub use transport::VirtioPci;
 pub use vsock::Vsock;
 pub use worker::Workers;
 pub(crate) use worker::{Handler, Poll, readable};

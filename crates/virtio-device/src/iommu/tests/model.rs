@@ -5,7 +5,6 @@ use super::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::array;
-use std::fs::File;
 use vm_memory::GuestMemory;
 
 const EPS: [u32; 2] = [EP, EP2];
@@ -73,7 +72,7 @@ fn op() -> impl Strategy<Value = Op> {
 struct Told(Arc<Mutex<BTreeMap<u64, Mapping>>>);
 
 impl dma::Mapper for Told {
-    fn map(&mut self, m: &Mapping, _: &File, _: u64) -> io::Result<()> {
+    fn map(&mut self, m: &Mapping, _: vm_memory::FileOffset) -> io::Result<()> {
         assert_eq!(self.0.lock().unwrap().insert(m.iova, *m), None);
         Ok(())
     }

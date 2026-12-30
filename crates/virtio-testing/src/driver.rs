@@ -15,7 +15,7 @@ use virtio_bindings::virtio_ring::{
     VRING_DESC_F_WRITE,
 };
 use virtio_spec::ring;
-use virtio_spec::transport::{self, NO_VECTOR, common};
+use virtio_spec::transport::{self, common};
 
 /// The status a driver sets first (3.1.1).
 pub const ACK_DRIVER: u32 = VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER;
@@ -97,13 +97,7 @@ impl<F: Function> Driver<F> {
     /// With BAR0, bus mastering and MSI-X on, vector n sending data n; not
     /// started. Uses the first structure of each type (4.1.4.1), ignoring
     /// types it does not know.
-    pub fn new(dev: F) -> Self {
-        Self::new_in(dev, HOST)
-    }
-
-    /// `new`, its rings and buffers in the host's RAM from `ram`, past
-    /// those of another driver of the same host.
-    pub fn new_in(mut dev: F, ram: u64) -> Self {
+    pub fn new(mut dev: F) -> Self {
         enable_master(&mut dev);
         let msix = enable_msix(&mut dev);
         let mut d = Self {
@@ -118,7 +112,7 @@ impl<F: Function> Driver<F> {
             device: 0,
             device_len: 0,
             pci_cfg: None,
-            next: ram,
+            next: HOST,
         };
         d.find_structures();
         let sizes: Vec<u16> = (0..d.common(common::NUM_QUEUES) as u16)
@@ -537,11 +531,6 @@ impl<F: Function> Driver<F> {
     /// The common configuration's offset in BAR0.
     pub const fn common_offset(&self) -> u64 {
         self.common
-    }
-
-    /// Whether `vector` is one the device has.
-    pub fn valid_vector(&self, vector: u16) -> bool {
-        vector != NO_VECTOR && u32::from(vector) < self.msix.vectors
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::flags::options;
-use crate::{ConfigError, Result};
+use anyhow::{Context, Result, anyhow};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::str::FromStr;
@@ -41,17 +41,17 @@ impl Cpus {
 const LEVELS: [&str; 4] = ["sockets", "dies", "cores", "threads"];
 
 impl FromStr for Cpus {
-    type Err = ConfigError;
+    type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
         if let Ok(n) = s.parse() {
             return Ok(Self::cores(n));
         }
-        let mut o = options(s, &LEVELS).map_err(|e| ConfigError::Cpus(Box::new(e)))?;
+        let mut o = options(s, &LEVELS).map_err(|e| anyhow!("cpus: {e}"))?;
         let mut level = |key| -> Result<NonZeroU8> {
             o.remove(key)
                 .map_or(Ok(NonZeroU8::MIN), str::parse)
-                .map_err(|e| ConfigError::Level(key, e))
+                .map_err(|e| anyhow!("{key}= is 1 to 255: {e}"))
         };
         let cpus = Self {
             sockets: level("sockets")?,
@@ -64,7 +64,7 @@ impl FromStr for Cpus {
             .try_fold(1_u8, |n, l| n.checked_mul(l.get()));
         count
             .map(|_| cpus)
-            .ok_or_else(|| ConfigError::TooManyCpus(s.into()))
+            .with_context(|| format!("{s}: more than 255 CPUs"))
     }
 }
 

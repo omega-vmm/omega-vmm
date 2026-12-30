@@ -25,13 +25,6 @@ use vm_config::{Mac, Wire};
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vtd::RemappingUnit;
 
-/// Where a device goes, which some kinds of device can only be one of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Placement {
-    RootBus,
-    Port,
-}
-
 /// Makes the devices of a VM, for its fabric.
 #[derive(Debug)]
 pub(crate) struct DeviceFactory {
@@ -78,16 +71,17 @@ impl DeviceFactory {
         }
     }
 
-    /// Makes `dev`, with everything below it.
+    /// Makes `dev`, with everything below it, for the root bus if `kind` is
+    /// `Integrated` and for a port if it is `Endpoint`: some can only be one.
     pub(crate) fn build(
         &self,
         dev: &vm_config::Device,
-        placement: Placement,
+        kind: PortType,
     ) -> Result<Node<vm_config::Device>> {
         Ok(match dev {
             vm_config::Device::RootPort(rp) => {
                 ensure!(
-                    placement == Placement::RootBus,
+                    kind == PortType::Integrated,
                     "root port {}: a root port cannot go in a port",
                     rp.id
                 );
@@ -99,7 +93,7 @@ impl DeviceFactory {
             }
             vm_config::Device::Switch(s) => {
                 ensure!(
-                    placement == Placement::Port,
+                    kind == PortType::Endpoint,
                     "switch {}: a switch goes in a port",
                     s.id
                 );
@@ -118,7 +112,7 @@ impl DeviceFactory {
             }
             vm_config::Device::PcieLink(l) => {
                 ensure!(
-                    placement == Placement::Port,
+                    kind == PortType::Endpoint,
                     "PCIe link {}: a link goes in a port",
                     l.addr
                 );
@@ -152,7 +146,7 @@ impl DeviceFactory {
                     Wire::Tap(tap) => Net::open_tap(tap, mac.0, usize::from(n.queues.get()))?,
                     Wire::Socket(path) => Net::connect(path, mac.0)?,
                 };
-                self.virtio(Box::new(net), placement)?
+                self.virtio(Box::new(net), kind)?
             }
             vm_config::Device::Disk(d) => {
                 let blk = BlkConfig {
@@ -162,12 +156,12 @@ impl DeviceFactory {
                     queues: d.queues.map_or(self.disk_queues, NonZeroU8::get),
                     serial: d.serial.clone().unwrap_or_default(),
                 };
-                self.virtio(Box::new(Blk::new(blk)?), placement)?
+                self.virtio(Box::new(Blk::new(blk)?), kind)?
             }
-            vm_config::Device::Rng(_) => self.virtio(Box::new(Rng::new()?), placement)?,
+            vm_config::Device::Rng(_) => self.virtio(Box::new(Rng::new()?), kind)?,
             vm_config::Device::Vsock(v) => {
                 let vsock = Vsock::new(v.cid, v.socket.clone())?;
-                self.virtio(Box::new(vsock), placement)?
+                self.virtio(Box::new(vsock), kind)?
             }
         })
     }
@@ -175,7 +169,7 @@ impl DeviceFactory {
     /// Makes `dev` and puts it in `port`, before the guest boots or the
     /// port is itself plugged in.
     fn fill(&self, port: &mut Port<vm_config::Device>, dev: &vm_config::Device) -> Result<()> {
-        port.insert(self.build(dev, Placement::Port)?, dev.with_empty_ports());
+        port.insert(self.build(dev, PortType::Endpoint)?, dev.with_empty_ports());
         Ok(())
     }
 
@@ -183,12 +177,8 @@ impl DeviceFactory {
     pub(crate) fn virtio(
         &self,
         dev: Box<dyn VirtioDevice>,
-        placement: Placement,
+        kind: PortType,
     ) -> Result<Node<vm_config::Device>> {
-        let kind = match placement {
-            Placement::RootBus => PortType::Integrated,
-            Placement::Port => PortType::Endpoint,
-        };
         let pci = VirtioPci::new(dev, kind, &self.mem, self.msi_sender.clone(), self.seccomp)?;
         Ok(Box::new(pci).into())
     }
@@ -198,7 +188,7 @@ impl DeviceFactory {
         let endpoints = Endpoints::new(self.msi.clone(), mappings_max(&self.mem));
         let endpoints = Arc::new(endpoints);
         let dev = Box::new(virtio_device::Iommu::new(Arc::clone(&endpoints)));
-        Ok((self.virtio(dev, Placement::RootBus)?, endpoints))
+        Ok((self.virtio(dev, PortType::Integrated)?, endpoints))
     }
 
     /// A VT-d remapping unit, and where its registers are.

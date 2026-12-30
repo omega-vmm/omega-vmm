@@ -1,6 +1,7 @@
 //! The VM as JSON, which `omega-vmm --config` reads and `GET /v1/vm` gives.
 
-use crate::{ConfigError, Cpus, Device, Node, Result, Size};
+use crate::{Cpus, Device, Node, Size};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
@@ -57,30 +58,28 @@ const fn default_cpus() -> Cpus {
 
 impl Vm {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.into(), e))?;
-        serde_json::from_str(&text).map_err(|e| ConfigError::Json(path.into(), e))
+        let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+        serde_json::from_str(&text).with_context(|| path.display().to_string())
     }
 
     /// Refuses a VM whose parts do not agree, whatever is to run it.
     pub fn validate(&self) -> Result<()> {
         let nodes = self.numa.len().max(1);
         for d in &self.pci {
-            if let Device::RootPort(rp) = d
-                && usize::from(rp.numa) >= nodes
-            {
-                return Err(ConfigError::NoNumaNode {
-                    port: rp.id.clone(),
-                    node: rp.numa,
-                });
+            if let Device::RootPort(rp) = d {
+                let (id, node) = (&rp.id, rp.numa);
+                ensure!(
+                    usize::from(node) < nodes,
+                    "root port {id}: no NUMA node {node}"
+                );
             }
         }
         let total: u64 = self.numa.iter().map(|n| n.memory.0).sum();
-        if !self.numa.is_empty() && total != self.memory.0 {
-            return Err(ConfigError::NumaMemory {
-                nodes: total,
-                vm: self.memory,
-            });
-        }
+        ensure!(
+            self.numa.is_empty() || total == self.memory.0,
+            "the NUMA nodes have {total} bytes of memory, the VM {}",
+            self.memory
+        );
         Ok(())
     }
 }

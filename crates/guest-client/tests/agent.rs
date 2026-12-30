@@ -52,7 +52,7 @@ impl Guest {
 
     fn client(&self) -> Client {
         let mut client = Client::new(&self.path("vsock"));
-        client.set_patience(Some(Duration::from_secs(20)));
+        client.set_timeout(Some(Duration::from_secs(20)));
         client
     }
 
@@ -211,12 +211,12 @@ fn an_attached_process_ends_with_who_follows_it() {
     while peek(&client, attached).1.is_empty() {}
     assert_eq!(peek(&client, attached).0, Status::Running);
 
-    client.set_patience(Some(Duration::from_millis(100)));
+    client.set_timeout(Some(Duration::from_millis(100)));
     for process in [attached, other] {
         let cut = client.follow(process, [0, 0], &mut Vec::new(), &mut Vec::new());
         assert_eq!(lost(cut), "no answer in time");
     }
-    client.set_patience(Some(Duration::from_secs(20)));
+    client.set_timeout(Some(Duration::from_secs(20)));
     let began = Instant::now();
     while peek(&client, attached).0 == Status::Running {
         assert!(began.elapsed() < Duration::from_secs(10));
@@ -325,7 +325,7 @@ fn a_guest_is_not_trusted() {
             thread::sleep(Duration::from_secs(5));
         });
         let mut client = guest.client();
-        client.set_patience(Some(Duration::from_millis(300)));
+        client.set_timeout(Some(Duration::from_millis(300)));
         let began = Instant::now();
         let why = lost(client.read("/file".as_ref()));
         assert!(began.elapsed() < Duration::from_secs(4), "{why}");

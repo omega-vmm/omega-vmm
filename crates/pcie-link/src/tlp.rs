@@ -328,18 +328,8 @@ impl Request {
                 size,
             } => {
                 let range = ats::encode_range(addr, size);
-                let header = Header {
-                    dw0: Dw0 {
-                        fmt: FMT_4DW | FMT_DATA,
-                        ty: TYPE_MSG_ID,
-                        length: 2,
-                        ..Dw0::default()
-                    },
-                    requester,
-                    tag: itag & 0x1f,
-                    be: INVALIDATE_REQUEST,
-                };
-                let [dw0, dw1] = header.encode();
+                let [dw0, dw1] =
+                    message(TYPE_MSG_ID, 2, requester, itag & 0x1f, INVALIDATE_REQUEST);
                 return vec![
                     dw0,
                     dw1,
@@ -395,6 +385,25 @@ impl Request {
         tlp.extend(data.iter().map(|&d| payload(d)));
         tlp
     }
+}
+
+/// The first two DWs of the Message of Message Code `code`, with `length` DWs
+/// of data.
+fn message(ty: u32, length: u16, requester: Bdf, tag: u8, code: u8) -> [u32; 2] {
+    let fmt = FMT_4DW | if length == 0 { 0 } else { FMT_DATA };
+    let dw0 = Dw0 {
+        fmt,
+        ty,
+        length,
+        ..Dw0::default()
+    };
+    Header {
+        dw0,
+        requester,
+        tag,
+        be: code,
+    }
+    .encode()
 }
 
 /// The byte enables of the first and last DW of `len` bytes at `addr`, and
@@ -808,17 +817,7 @@ impl DeviceRequest {
                 itags,
                 count,
             } => {
-                let header = Header {
-                    dw0: Dw0 {
-                        fmt: FMT_4DW,
-                        ty: TYPE_MSG_ID,
-                        ..Dw0::default()
-                    },
-                    requester,
-                    tag: 0,
-                    be: INVALIDATE_COMPLETION,
-                };
-                let [dw0, dw1] = header.encode();
+                let [dw0, dw1] = message(TYPE_MSG_ID, 0, requester, 0, INVALIDATE_COMPLETION);
                 vec![
                     dw0,
                     dw1,
@@ -830,21 +829,12 @@ impl DeviceRequest {
                 requester,
                 severity,
             } => {
-                let header = Header {
-                    dw0: Dw0 {
-                        fmt: FMT_4DW,
-                        ty: TYPE_MSG_ROOT,
-                        ..Dw0::default()
-                    },
-                    requester,
-                    tag: 0,
-                    be: match severity {
-                        Severity::Correctable => ERR_COR,
-                        Severity::NonFatal => ERR_NONFATAL,
-                        Severity::Fatal => ERR_FATAL,
-                    },
+                let code = match severity {
+                    Severity::Correctable => ERR_COR,
+                    Severity::NonFatal => ERR_NONFATAL,
+                    Severity::Fatal => ERR_FATAL,
                 };
-                let [dw0, dw1] = header.encode();
+                let [dw0, dw1] = message(TYPE_MSG_ROOT, 0, requester, 0, code);
                 vec![dw0, dw1, 0, 0]
             }
         }

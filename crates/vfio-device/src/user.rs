@@ -2,7 +2,6 @@ use crate::Vfio;
 use pci::dma::{Mapper, Mapping};
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::Path;
@@ -12,7 +11,7 @@ use vfio_bindings::bindings::vfio::{
     VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, VFIO_IRQ_SET_DATA_NONE,
 };
 use vfio_user::DmaMapFlags;
-use vm_memory::Permissions;
+use vm_memory::{FileOffset, Permissions};
 
 /// How long a device server may take to start listening.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,15 +96,15 @@ impl Vfio for Client {
 }
 
 impl Mapper for Client {
-    fn map(&mut self, m: &Mapping, file: &File, offset: u64) -> io::Result<()> {
+    fn map(&mut self, m: &Mapping, at: FileOffset) -> io::Result<()> {
         let flags = match m.perm {
             Permissions::Read => DmaMapFlags::READ,
             Permissions::Write => DmaMapFlags::WRITE,
             Permissions::No | Permissions::ReadWrite => DmaMapFlags::READ_WRITE,
         };
-        let fd = file.as_raw_fd();
+        let fd = at.file().as_raw_fd();
         self.lock()
-            .dma_map_with_flags(offset, m.iova, m.len, fd, flags)
+            .dma_map_with_flags(at.start(), m.iova, m.len, fd, flags)
             .map_err(io::Error::other)
     }
 

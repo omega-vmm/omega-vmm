@@ -9,10 +9,9 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use std::array;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io;
 use std::ops::Range;
-use vm_memory::GuestMemory;
+use vm_memory::{FileOffset, GuestMemory};
 
 /// Pages from `IOVA`, each an entry of a table of 4 KiB pages, unless a
 /// 2 MiB page takes the table's place.
@@ -180,7 +179,7 @@ fn op() -> impl Strategy<Value = Op> {
 struct Told(Arc<Mutex<BTreeMap<u64, Mapping>>>);
 
 impl dma::Mapper for Told {
-    fn map(&mut self, m: &Mapping, _: &File, _: u64) -> io::Result<()> {
+    fn map(&mut self, m: &Mapping, _: FileOffset) -> io::Result<()> {
         assert_eq!(self.0.lock().unwrap().insert(m.iova, *m), None);
         Ok(())
     }

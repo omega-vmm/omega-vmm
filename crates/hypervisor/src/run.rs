@@ -3,7 +3,7 @@
 
 use crate::Exits;
 use crate::exit_durations::ExitDurations;
-use crate::metrics::{Metrics, Running, Statistics};
+use crate::metrics::{Metrics, Running};
 use crate::vcpu::{Exit, Vcpu};
 use anyhow::Result;
 use machine::{Bus, StopReason};
@@ -15,14 +15,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Runs a vCPU of each of `seeds` until one fails or something sends on
-/// `exit`, and stops them all. The metrics have `statistics` meanwhile.
+/// `exit`, and stops them all.
 pub(super) fn run<C: Vcpu>(
     seeds: Vec<C::Seed>,
     bus: &Arc<Bus>,
     (tx, rx): &Exits,
     seccomp: Seccomp,
     metrics: Option<&Metrics>,
-    statistics: Vec<Box<dyn Statistics>>,
 ) -> Result<StopReason> {
     let mut exits = Vec::new();
     if let Some(metrics) = metrics {
@@ -30,7 +29,6 @@ pub(super) fn run<C: Vcpu>(
         metrics.set(Some(Running {
             labels: bus.labels().to_vec(),
             exits: exits.clone(),
-            hypervisor: statistics,
         }));
     }
     let mut vcpus = Vcpus::<C> {
@@ -63,7 +61,6 @@ pub(super) fn run<C: Vcpu>(
     let exit = rx.recv()?;
     drop(vcpus);
     if let Some(metrics) = metrics {
-        // KVM keeps a VM whose statistics are open.
         metrics.set(None);
     }
     foremost(exit, rx)
@@ -285,7 +282,6 @@ mod tests {
             &mpsc::channel(),
             Seccomp::Off,
             Some(&log.metrics),
-            Vec::new(),
         );
         (exit, log)
     }

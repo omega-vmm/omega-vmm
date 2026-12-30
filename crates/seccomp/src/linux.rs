@@ -6,6 +6,7 @@
 mod arch;
 
 use crate::{Seccomp, Thread};
+use kvm_bindings::{KVMIO, kvm_ioeventfd, kvm_irqfd, kvm_userspace_memory_region};
 use libc::{
     AF_UNIX, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FIONBIO, FIONREAD, PR_SET_NAME,
     PR_SET_NO_NEW_PRIVS, SO_ERROR, SYS_accept4, SYS_bind, SYS_brk, SYS_clock_gettime,
@@ -28,15 +29,24 @@ use seccompiler::{
 use std::collections::BTreeMap;
 use std::io;
 
-const KVM_CREATE_VM: u32 = 0xae01;
-const KVM_CHECK_EXTENSION: u32 = 0xae03;
-const KVM_GET_VCPU_MMAP_SIZE: u32 = 0xae04;
-const KVM_CREATE_VCPU: u32 = 0xae41;
-const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
-const KVM_IRQFD: u32 = 0x4020_ae76;
-const KVM_RUN: u32 = 0xae80;
-const KVM_IOEVENTFD: u32 = 0x4040_ae79;
-const KVM_GET_STATS_FD: u32 = 0xaece;
+/// The directions of an ioctl's argument.
+const NONE: u32 = 0;
+const WRITE: u32 = 1;
+const READ: u32 = 2;
+
+/// `_IOC` of KVM's request `nr`, whose argument is a `T`.
+const fn kvm<T>(direction: u32, nr: u32) -> u32 {
+    direction << 30 | (size_of::<T>() as u32) << 16 | KVMIO << 8 | nr
+}
+
+const KVM_CREATE_VM: u32 = kvm::<()>(NONE, 0x01);
+const KVM_CHECK_EXTENSION: u32 = kvm::<()>(NONE, 0x03);
+const KVM_GET_VCPU_MMAP_SIZE: u32 = kvm::<()>(NONE, 0x04);
+const KVM_CREATE_VCPU: u32 = kvm::<()>(NONE, 0x41);
+const KVM_SET_USER_MEMORY_REGION: u32 = kvm::<kvm_userspace_memory_region>(WRITE, 0x46);
+const KVM_IRQFD: u32 = kvm::<kvm_irqfd>(WRITE, 0x76);
+const KVM_RUN: u32 = kvm::<()>(NONE, 0x80);
+const KVM_IOEVENTFD: u32 = kvm::<kvm_ioeventfd>(WRITE, 0x79);
 const VFIO_DEVICE_GET_INFO: u32 = 0x3b6b;
 const VFIO_DEVICE_GET_REGION_INFO: u32 = 0x3b6c;
 const VFIO_DEVICE_GET_IRQ_INFO: u32 = 0x3b6d;
@@ -174,7 +184,6 @@ const VMM: &[Rule] = &[
     ioctl(KVM_CREATE_VCPU),
     ioctl(KVM_SET_USER_MEMORY_REGION),
     ioctl(KVM_IRQFD),
-    ioctl(KVM_GET_STATS_FD),
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
     ioctl(TCSETS as u32),

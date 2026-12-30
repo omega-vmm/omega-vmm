@@ -26,12 +26,12 @@ impl Recorder {
 }
 
 impl Mapper for Recorder {
-    fn map(&mut self, m: &Mapping, _file: &File, offset: u64) -> io::Result<()> {
+    fn map(&mut self, m: &Mapping, at: FileOffset) -> io::Result<()> {
         let (iova, len, perm) = (m.iova, m.len, m.perm);
         self.0.lock().unwrap().push(Op::Map {
             iova,
             len,
-            offset,
+            offset: at.start(),
             perm,
         });
         Ok(())

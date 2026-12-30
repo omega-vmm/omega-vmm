@@ -6,12 +6,14 @@ publish.workspace = true
 
 # Empty on other hosts, for the workspace to build there.
 [target.'cfg(target_os = "linux")'.dependencies]
+iommufd-ioctls.workspace = true
+libc.workspace = true
 log.workspace = true
 pci.workspace = true
 pci-fabric.workspace = true
 pci-spec.workspace = true
 vfio-bindings.workspace = true
-vfio-function.workspace = true
+vfio-ioctls.workspace = true
 vfio_user.workspace = true
 vm-memory.workspace = true
 vmm-sys-util.workspace = true

@@ -348,29 +348,6 @@ impl<C: Debug + Send + 'static> Hierarchy<C> {
         }
     }
 
-    fn devices(&self) -> impl Iterator<Item = &Node<C>> {
-        self.roots.iter().flat_map(|r| &r.bus.0)
-    }
-
-    /// The buses below each root port whose requests an IOMMU translates.
-    pub fn iommu_buses(&self) -> Vec<RangeInclusive<u8>> {
-        let ports = self.devices().filter(|d| d.iommu());
-        ports.filter_map(Node::buses).collect()
-    }
-
-    /// The root ports whose requests an IOMMU translates.
-    pub fn iommu_ports(&self) -> Vec<Bdf> {
-        (self.roots.iter())
-            .filter_map(|r| Some((r.number?, &r.bus.0)))
-            .flat_map(|(bus, devices)| {
-                let at = move |i: usize| Bdf::new(bus, i as u8, 0);
-                (devices.iter().enumerate())
-                    .filter(|(_, d)| d.iommu())
-                    .map(move |(i, _)| at(i))
-            })
-            .collect()
-    }
-
     fn routing(&self) -> Routing {
         let root = |r: &RootBus<C>| Root {
             number: r.number,

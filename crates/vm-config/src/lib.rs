@@ -1,10 +1,11 @@
 //! A VM as its user describes it, in JSON or as flags, and its ports as the
 //! REST API gives them.
+//!
+//! An error says all of why in its first message: clap and serde show no more.
 
 mod console;
 mod cpus;
 mod device;
-mod error;
 pub mod flags;
 mod mac;
 mod numa;
@@ -18,7 +19,6 @@ pub use cpus::Cpus;
 pub use device::{
     Device, Disk, Net, PcieLink, Rng, RootPort, Switch, Vfio, VfioUser, Vsock, Wire, port_id,
 };
-pub use error::{ConfigError, Result};
 pub use mac::Mac;
 pub use numa::{CpuList, Node};
 pub use pci_spec::aer::Error as PortError;

@@ -26,7 +26,7 @@ reads. See [`examples/vm.json`](../examples/vm.json).
 
 `GET /v1/metrics` serves metrics for Prometheus. They cover vCPU exits, disk
 request latency, network, disk and virtqueue traffic, PCI Express errors,
-blocked DMA and reboots, and on Linux the statistics that KVM keeps.
+blocked DMA and reboots.
 
 ## Reboots
 

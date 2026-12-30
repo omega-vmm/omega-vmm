@@ -17,8 +17,9 @@
 //!
 //! Errors are `{"error": "<why>"}`.
 
+use crate::device_factory::DeviceFactory;
 use crate::fabric::{Error, Fabric};
-use crate::hotplug::HotplugController;
+use crate::host::Features;
 use crate::prometheus::Metrics;
 use anyhow::{Result, anyhow};
 use log::{info, warn};
@@ -39,7 +40,8 @@ const BODY_MAX: u64 = 1 << 20;
 #[derive(Debug)]
 pub(crate) struct Vmm {
     pub fabric: Arc<Fabric>,
-    pub hotplug: HotplugController,
+    pub host: Features,
+    pub factory: DeviceFactory,
     /// As it was started.
     pub vm: vm_config::Vm,
     /// Presses the button when raised.
@@ -112,7 +114,7 @@ fn error(status: u16, why: impl std::fmt::Display) -> (u16, Value) {
 }
 
 fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
-    let (fabric, hotplug) = (&vmm.fabric, &vmm.hotplug);
+    let fabric = &vmm.fabric;
     let path: Vec<&str> = url.trim_matches('/').split('/').collect();
     let reply = match (method, path.as_slice()) {
         ("GET", ["v1", "vm"]) => Ok((
@@ -132,13 +134,13 @@ fn handle(vmm: &Vmm, method: &str, url: &str, body: &str) -> (u16, Value) {
         ("GET", ["v1", "ports", id, "device"]) => fabric.device(id).map(|d| (200, json(d))),
         ("PUT", ["v1", "ports", id, "device"]) => serde_json::from_str::<vm_config::Device>(body)
             .map_err(|e| Error::Invalid(e.into()))
-            .and_then(|dev| hotplug.plug(id, dev))
+            .and_then(|dev| vmm.plug(id, dev))
             .map(|p| (201, json(p))),
-        ("DELETE", ["v1", "ports", id, "device"]) => hotplug.unplug(id).map(|p| (202, json(p))),
+        ("DELETE", ["v1", "ports", id, "device"]) => vmm.unplug(id).map(|p| (202, json(p))),
         ("POST", ["v1", "ports", id, "errors"]) => serde_json::from_str::<String>(body)
             .map_err(|e| Error::Invalid(e.into()))
             .and_then(|name| (name.parse::<PortError>()).map_err(|e| Error::Invalid(e.into())))
-            .and_then(|error| hotplug.inject(id, error))
+            .and_then(|error| vmm.inject(id, error))
             .map(|p| (200, json(p))),
         (
             _,
@@ -168,8 +170,7 @@ fn json(value: impl Serialize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device_factory::DeviceFactory;
-    use crate::host::{self, Features};
+    use crate::host;
     use hypervisor::Arch;
     use machine::Arch as _;
     use omega_remote::request;
@@ -214,8 +215,9 @@ mod tests {
             pci: Vec::new(),
         };
         Vmm {
-            fabric: Arc::clone(&fabric),
-            hotplug: HotplugController::new(host, fabric, factory),
+            fabric,
+            host,
+            factory,
             vm,
             power_button: Line::new(|| {}),
             metrics: Arc::default(),

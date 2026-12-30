@@ -1,6 +1,5 @@
-use crate::device_factory::{DeviceFactory, Placement};
+use crate::device_factory::DeviceFactory;
 use crate::fabric::Fabric;
-use crate::hotplug::HotplugController;
 use crate::prometheus::Metrics;
 use crate::terminal::Stdin;
 use crate::{api, host, signals};
@@ -11,6 +10,7 @@ use machine::{
     Arch as _, Bus, Linux, Machine, Parts, SerialDevice, SerialInput, Stop, StopReason,
     Topology as _, acpi, numa,
 };
+use pci::config_space::PortType;
 use seccomp::Seccomp;
 use std::fs::File;
 use std::io::Write;
@@ -20,24 +20,32 @@ use virtio_device::Console;
 use vm_config::ConsoleOutput;
 
 /// How a VM is run, which is nothing to its guest.
-#[derive(Debug)]
+#[derive(Clone, Debug, clap::Args)]
 pub struct Options {
+    /// The serial port, ttyS0: stdin and stdout, a file it writes to, or none.
+    #[arg(long, value_name = "tty|file=PATH|off", default_value = "tty")]
     pub serial: ConsoleOutput,
-    /// The virtio console.
+    /// The virtio console, hvc0.
+    #[arg(long, value_name = "tty|file=PATH|off", default_value = "off")]
     pub console: ConsoleOutput,
-    /// Where to serve the REST API.
+    /// Serve the REST API here, for omega-remote.
+    #[arg(long, value_name = "PATH")]
     pub api_socket: Option<PathBuf>,
-    pub on_reset: OnReset,
+    /// Exit with status 1 when the guest resets, instead of booting it again
+    /// with the devices it then has.
+    #[arg(long)]
+    pub no_reboot: bool,
+    /// Hold each thread to the system calls it needs once the guest runs,
+    /// or only log others to the kernel's log; on by default. macOS has only
+    /// off.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "on|log|off",
+        default_value_t,
+        hide_possible_values = true
+    )]
     pub seccomp: Seccomp,
-}
-
-/// What a reset of the guest does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OnReset {
-    /// Boots it again, from the kernel and initramfs as they then are.
-    Reboot,
-    /// Stops the VM.
-    Exit,
 }
 
 /// A VM with its devices, and its REST API if it has one, yet to boot.
@@ -47,7 +55,7 @@ pub enum OnReset {
 #[derive(Debug)]
 pub struct Vm {
     config: vm_config::Vm,
-    on_reset: OnReset,
+    no_reboot: bool,
     seccomp: Seccomp,
     /// To be removed.
     _api_socket: Option<ApiSocket>,
@@ -71,7 +79,7 @@ impl Vm {
             serial,
             console,
             api_socket,
-            on_reset,
+            no_reboot,
             seccomp,
         } = options;
         ensure!(
@@ -111,7 +119,7 @@ impl Vm {
         }
         if let Some((out, tty)) = output(&console)? {
             let (console, pipe) = Console::new(out, tty)?;
-            fabric.add(factory.virtio(Box::new(console), Placement::RootBus)?)?;
+            fabric.add(factory.virtio(Box::new(console), PortType::Integrated)?)?;
             if let Some(pipe) = pipe {
                 input = Some(Input(Box::new(pipe)));
             }
@@ -134,8 +142,9 @@ impl Vm {
         let metrics = api_socket.as_ref().map(|_| Arc::<Metrics>::default());
         if let (Some(path), Some(metrics)) = (&api_socket, &metrics) {
             let vmm = api::Vmm {
-                hotplug: HotplugController::new(host::HERE, Arc::clone(&fabric), factory),
                 fabric,
+                host: host::HERE,
+                factory,
                 vm: config.clone(),
                 power_button: hypervisor.line(Arch::MAP.power_button_irq)?,
                 metrics: Arc::clone(metrics),
@@ -144,7 +153,7 @@ impl Vm {
         }
         Ok(Self {
             config,
-            on_reset,
+            no_reboot,
             seccomp,
             _api_socket: api_socket.map(ApiSocket),
             metrics,
@@ -167,7 +176,7 @@ impl Vm {
             .transpose()?;
         self.seccomp.confine_process()?;
         let mut stopped = self.boot();
-        while self.on_reset == OnReset::Reboot && matches!(stopped, Ok(StopReason::Reset)) {
+        while !self.no_reboot && matches!(stopped, Ok(StopReason::Reset)) {
             stopped = self.reboot();
         }
         drop(stdin);

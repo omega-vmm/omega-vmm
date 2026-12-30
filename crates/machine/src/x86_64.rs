@@ -6,12 +6,12 @@ mod bzimage;
 pub mod layout;
 mod power;
 mod topology;
-mod vmlinux;
 
 pub use topology::{Leaf, Topology};
 
-use crate::{Arch, Linux, Map, OnPorts, PlatformDevice, Region, Result, SerialDevice, Stop};
+use crate::{Arch, Linux, Map, OnPorts, PlatformDevice, Region, SerialDevice, Stop};
 use acpi_tables::fadt::FADTBuilder;
+use anyhow::Result;
 use power::AcpiShutdownDevice;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};

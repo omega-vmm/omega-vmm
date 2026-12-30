@@ -128,11 +128,6 @@ impl<C: Debug + Send + 'static> Node<C> {
         }
     }
 
-    /// Whether an IOMMU translates the requests of everything below.
-    pub(crate) fn iommu(&self) -> bool {
-        matches!(self, Self::Port(p) if p.iommu())
-    }
-
     /// What this is to the requests that route by it.
     pub(crate) fn routing(&self) -> routing::Node {
         match self {

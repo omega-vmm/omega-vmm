@@ -4,6 +4,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# These boot guests, so `cargo test` leaves them out: `cargo xtask e2e` names them.
+[[test]]
+name = "e2e"
+test = false
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -32,8 +37,10 @@ vtd.workspace = true
 vfio-device.workspace = true
 
 [dev-dependencies]
+guest-client.workspace = true
 omega-remote.workspace = true
 pci-spec.workspace = true
+pci-testing.workspace = true
 pcie-link.workspace = true
 
 [lints]
