@@ -133,8 +133,9 @@ impl Upstream for Router {
         let Some((requester, addr, translated)) = req.memory() else {
             return Route::RootComplex;
         };
+        // Nor does it reach anything before it is in the hierarchy, or after.
         let Some(device) = self.device() else {
-            return Route::RootComplex;
+            return Route::Rejected(CplStatus::UnsupportedRequest);
         };
         let in_flight = self.serving.begin();
         if device.link.in_reset() {
