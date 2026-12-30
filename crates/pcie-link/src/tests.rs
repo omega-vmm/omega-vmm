@@ -1,5 +1,5 @@
 use super::*;
-use crate::tlp::{self, Request};
+use crate::tlp::{self, Completion, Request};
 use pci_spec::Bdf;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -176,5 +176,44 @@ fn a_reset_ends_requests_and_holds_later_ones() {
         }
         let cpl = after.join().unwrap().unwrap();
         assert_eq!(cpl.data, [0x0707_0707]);
+    });
+}
+
+/// Neither what no request waits for nor more than was asked for is kept.
+#[test]
+fn a_device_cannot_answer_more_than_it_is_asked() {
+    let (port, mut device, _down) = connected("more", WAIT);
+    let completion = |requester, tag, data: &[u32]| Completion {
+        requester,
+        tag,
+        byte_count: 8,
+        data: data.to_vec(),
+        ..Completion::default()
+    };
+    let send = |device: &mut Stream, cpl: Completion| {
+        Message::Tlp(cpl.encode()).write(device).unwrap();
+    };
+    std::thread::scope(|s| {
+        // Not the first tags, which a request may have by the time they come.
+        for unasked in [200, 200, 201] {
+            send(&mut device, completion(ROOT, unasked, &[9]));
+        }
+        let read = s.spawn(|| port.request(&Request::read(0x1000, 8)));
+        let Some(Message::Tlp(tlp)) = Message::read(&mut device).unwrap() else {
+            panic!("no request");
+        };
+        let (_, requester, tag) = Request::decode(&tlp).unwrap();
+        send(&mut device, completion(requester, tag, &[1]));
+        send(&mut device, completion(requester, tag, &[7; 2]));
+        send(
+            &mut device,
+            completion(requester, tag.wrapping_add(1), &[7]),
+        );
+        let last = Completion {
+            byte_count: 4,
+            ..completion(requester, tag, &[2])
+        };
+        send(&mut device, last);
+        assert_eq!(read.join().unwrap().unwrap().data, [1, 2]);
     });
 }

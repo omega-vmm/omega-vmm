@@ -59,9 +59,8 @@ impl Shared {
 #[derive(Debug, Default)]
 struct State {
     next_tag: u8,
-    completions: BTreeMap<u8, Completion>,
-    /// Reads whose last completion is still to come.
-    partial: BTreeMap<u8, Completion>,
+    /// The non-posted requests that wait, by tag.
+    requests: BTreeMap<u8, Outstanding>,
     /// How many resets have begun: each ends the requests before it.
     resets: u64,
     /// The last is still to be sent.
@@ -79,6 +78,17 @@ struct State {
     closing: bool,
 }
 
+/// A non-posted request that waits for its completion.
+#[derive(Debug)]
+struct Outstanding {
+    /// The most DWs it completes with.
+    len: usize,
+    /// What has come of it so far.
+    completion: Option<Completion>,
+    /// The last of it has.
+    done: bool,
+}
+
 impl State {
     /// The device has answered a reset.
     const fn reset_done(&mut self) {
@@ -88,29 +98,55 @@ impl State {
         }
     }
 
+    /// Adds a request that completes with up to `len` DWs; its tag, or None
+    /// if every one is taken.
+    fn begin(&mut self, len: usize) -> Option<u8> {
+        let mut tags = (0..=u8::MAX).map(|n| self.next_tag.wrapping_add(n));
+        let tag = tags.find(|tag| !self.requests.contains_key(tag))?;
+        self.next_tag = tag.wrapping_add(1);
+        let request = Outstanding {
+            len,
+            completion: None,
+            done: false,
+        };
+        self.requests.insert(tag, request);
+        Some(tag)
+    }
+
     /// Takes `cpl`, which may be one of several a read completes with: as
     /// one, they are its data in order, the last with the Byte Count left.
+    /// Drops one that no request waits for, or with more than was asked.
     fn receive(&mut self, cpl: Completion) {
+        let Some(request) = self.requests.get_mut(&cpl.tag).filter(|r| !r.done) else {
+            warn!("dropped: no request waits for {cpl}");
+            return;
+        };
         let bytes = match cpl.byte_count {
             0 => 4096,
             n => usize::from(n),
         };
         let last =
             cpl.data.is_empty() || usize::from(cpl.lower_addr & 3) + bytes <= 4 * cpl.data.len();
-        let cpl = match self.partial.remove(&cpl.tag) {
+        let before = (request.completion.as_ref()).filter(|first| first.status == cpl.status);
+        if before.map_or(0, |first| first.data.len()) + cpl.data.len() > request.len {
+            warn!("dropped: more than was asked for in {cpl}");
+            return;
+        }
+        request.completion = Some(match request.completion.take() {
             Some(mut first) if cpl.status == first.status => {
                 first.data.extend(cpl.data);
                 first.poisoned |= cpl.poisoned;
                 first
             }
             _ => cpl,
-        };
-        let done = if last {
-            &mut self.completions
-        } else {
-            &mut self.partial
-        };
-        done.insert(cpl.tag, cpl);
+        });
+        request.done = last;
+    }
+
+    /// The completion of request `tag`, once it is whole.
+    fn completed(&mut self, tag: u8) -> Option<Completion> {
+        let request = self.requests.get_mut(&tag).filter(|r| r.done)?;
+        request.completion.take()
     }
 }
 
@@ -206,20 +242,32 @@ impl DownstreamPort {
     /// Sends `req`, a non-posted request, once the device is out of reset,
     /// and waits for its completion, or for the next reset.
     pub fn request(&self, req: &Request) -> io::Result<Completion> {
-        let (tag, resets) = self.out_of_reset(|s| {
-            let tag = s.next_tag;
-            s.next_tag = tag.wrapping_add(1);
-            s.completions.remove(&tag);
-            s.partial.remove(&tag);
-            (tag, s.resets)
-        })?;
+        let len = match req {
+            Request::MemRd { len, .. } => usize::from(*len),
+            Request::CfgRd { .. }
+            | Request::CfgWr { .. }
+            | Request::MemWr { .. }
+            | Request::Invalidate { .. } => 1,
+        };
+        let (tag, resets) = self
+            .out_of_reset(|s| Some((s.begin(len)?, s.resets)))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "every tag waits for a completion",
+                )
+            })?;
         debug!("-> {req} tag {tag}");
-        self.shared.send(&Message::Tlp(req.encode(ROOT, tag)))?;
-        let cpl = self.wait(|s| match s.completions.remove(&tag) {
-            Some(cpl) => Some(Ok(cpl)),
-            None if s.resets == resets => None,
-            None => Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
-        })??;
+        let sent = self.shared.send(&Message::Tlp(req.encode(ROOT, tag)));
+        let cpl = sent.and_then(|()| {
+            self.wait(|s| match s.completed(tag) {
+                Some(cpl) => Some(Ok(cpl)),
+                None if s.resets == resets => None,
+                None => Some(Err(io::ErrorKind::ConnectionReset.into())),
+            })?
+        });
+        self.state().requests.remove(&tag);
+        let cpl = cpl?;
         debug!("<- {cpl}");
         Ok(cpl)
     }
