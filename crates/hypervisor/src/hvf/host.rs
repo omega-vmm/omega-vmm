@@ -15,13 +15,6 @@ pub(super) fn version() -> Result<u32> {
     major.parse().with_context(|| version.to_owned())
 }
 
-/// The bytes in a page.
-pub(super) fn page_size() -> Result<u64> {
-    let mut size = [0; 8];
-    sysctl(c"hw.pagesize", &mut size)?;
-    Ok(u64::from_le_bytes(size))
-}
-
 /// Allows as many descriptors as macOS lets us have: it starts programs with
 /// 256, and each device queue has several.
 pub(super) fn raise_descriptor_limit() -> Result<()> {
@@ -74,7 +67,6 @@ mod tests {
     #[test]
     fn what_this_mac_says() {
         assert!(version().unwrap() >= 11);
-        assert_eq!(page_size().unwrap(), 16 << 10);
         raise_descriptor_limit().unwrap();
         // More than a shell gives.
         let files: Vec<_> = (0..1000)

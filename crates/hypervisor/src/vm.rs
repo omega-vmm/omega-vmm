@@ -128,6 +128,13 @@ impl Memory {
         shared: bool,
         bits: u32,
     ) -> Result<Self> {
+        // SAFETY: it reads no memory of ours.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.cast_unsigned();
+        ensure!(
+            size.is_multiple_of(page),
+            "{size} bytes of memory: it must be a multiple of the host's {} KiB pages",
+            page >> 10
+        );
         let mmio64 = mmio64(bits);
         let mut ranges = A::ram(size);
         let hotplug = (hotplug > 0).then(|| Hotplug::new(hotplug_region(&ranges, hotplug)));
@@ -177,6 +184,14 @@ mod tests {
         assert_eq!(memory.dma.plugged(), 0);
         let e = Memory::new::<X86_64>(GIB, 509 * GIB, false, 40).unwrap_err();
         assert!(e.to_string().contains("does not fit"), "{e}");
+    }
+
+    #[test]
+    fn memory_is_whole_pages() {
+        for size in [1_000_000, GIB + 512] {
+            let e = Memory::new::<X86_64>(size, 0, false, 40).unwrap_err();
+            assert!(e.to_string().contains("must be a multiple"), "{e}");
+        }
     }
 
     #[test]
