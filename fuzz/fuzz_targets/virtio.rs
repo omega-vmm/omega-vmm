@@ -3,6 +3,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
+use guest_ram::HotplugBlocks;
 use libfuzzer_sys::fuzz_target;
 use pci::config_space::PortType;
 use pci::dma;
@@ -16,7 +17,8 @@ use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use virtio_device::{
-    Blk, BlkConfig, Console, Endpoints, Iommu, Net, Rng, VirtioDevice, VirtioPci, Vsock,
+    Blk, BlkConfig, Console, Endpoints, HotplugMemory, Iommu, Mem, Net, Rng, VirtioDevice,
+    VirtioPci, Vsock,
 };
 use virtio_spec::platform::REQUIRED;
 use virtio_spec::transport::common::{
@@ -48,6 +50,8 @@ enum Device {
     Blk,
     Console,
     Iommu,
+    /// With this many blocks requested.
+    Mem(u8),
     /// With frames to receive, of these lengths.
     Net(Vec<u16>),
     Rng,
@@ -96,6 +100,21 @@ static LISTENER: LazyLock<UnixListener> = LazyLock::new(|| {
     listener
 });
 
+/// A block of virtio-mem's, of whole pages on any host.
+const PAGES: u64 = 0x4000;
+
+#[derive(Debug)]
+struct NoVcpus;
+
+impl HotplugBlocks for NoVcpus {
+    fn map(&self, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&self, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
     match kind {
         Device::Blk => {
@@ -110,6 +129,14 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
         }
         Device::Console => Box::new(Console::new(Box::new(io::sink()), false).unwrap().0),
         Device::Iommu => Box::new(Iommu::new(Arc::clone(endpoints))),
+        Device::Mem(requested) => {
+            let region = 1 << 32..(1 << 32) + 4 * PAGES;
+            let all = guest_ram::private(&[0..PAGES, region.clone()]).unwrap();
+            let ram = dma::Ram::with_hotplug(all, region.clone(), PAGES);
+            let memory = HotplugMemory::new(ram, region, PAGES, Arc::new(NoVcpus), 0);
+            memory.request(u64::from(requested % 5) * PAGES).unwrap();
+            Box::new(Mem::new(Arc::new(memory)))
+        }
         Device::Net(frames) => {
             // A socket stands in for the tap.
             let (tap, wire) = UnixDatagram::pair().unwrap();

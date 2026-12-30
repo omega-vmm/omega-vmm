@@ -127,6 +127,16 @@ const IOMMU: &[Rule] = &[
     Any(SYS_sendmsg),
 ];
 
+/// It may be the last to let go of a device that is removed meanwhile.
+const MEM: &[Rule] = &[
+    ioctl(KVM_SET_USER_MEMORY_REGION),
+    ioctl(IOMMU_IOAS_MAP),
+    ioctl(IOMMU_IOAS_UNMAP),
+    ioctl(IOMMU_DESTROY),
+    Any(SYS_recvmsg),
+    Any(SYS_sendmsg),
+];
+
 const NET: &[Rule] = &[Any(SYS_readv)];
 
 /// `connect` is to the other end again, once it is back. The address is in
@@ -187,7 +197,6 @@ const VMM: &[Rule] = &[
     ioctl(KVM_CHECK_EXTENSION),
     ioctl(KVM_GET_VCPU_MMAP_SIZE),
     ioctl(KVM_CREATE_VCPU),
-    ioctl(KVM_SET_USER_MEMORY_REGION),
     ioctl(KVM_IRQFD),
     ioctl(FIONREAD as u32),
     ioctl(TCGETS as u32),
@@ -227,11 +236,12 @@ const VMM: &[Rule] = &[
 /// than killed.
 const OPEN: &[Rule] = &[Any(SYS_openat)];
 
-const WORKERS: [&[Rule]; 9] = [
+const WORKERS: [&[Rule]; 10] = [
     WORKER,
     arch::WORKER,
     BLK,
     IOMMU,
+    MEM,
     NET,
     NET_SOCKET,
     NET_CTRL,
@@ -247,6 +257,7 @@ impl Thread {
             Self::Blk => &[WORKER, arch::WORKER, BLK],
             Self::Console | Self::Rng => &[WORKER, arch::WORKER],
             Self::Iommu => &[WORKER, arch::WORKER, IOMMU],
+            Self::Mem => &[WORKER, arch::WORKER, MEM],
             Self::Net => &[WORKER, arch::WORKER, NET],
             Self::NetSocket => &[WORKER, arch::WORKER, NET_SOCKET],
             Self::NetCtrl => &[WORKER, arch::WORKER, NET_CTRL],

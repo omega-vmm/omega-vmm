@@ -494,7 +494,7 @@ fn detected(rc: &RootComplex, error: &str) -> Vec<(String, u64)> {
         .filter(|c| c.labels[1].1 == error)
         .filter_map(|c| match c.value {
             Value::Total(n) if n > 0 => Some((c.labels[0].1.clone(), n)),
-            Value::Total(_) | Value::Durations(_) => None,
+            Value::Total(_) | Value::Level(_) | Value::Durations(_) => None,
         })
         .collect()
 }

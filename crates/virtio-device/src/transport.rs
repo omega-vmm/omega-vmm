@@ -297,7 +297,7 @@ impl VirtioPci {
         put(CONFIG_MSIX_VECTOR, &config_vector.to_le_bytes());
         put(NUM_QUEUES, &(self.queues.len() as u16).to_le_bytes());
         put(DEVICE_STATUS, &[self.status()]);
-        put(CONFIG_GENERATION, &[0]);
+        put(CONFIG_GENERATION, &[self.dev.config_generation()]);
         put(QUEUE_SELECT, &r.queue_select.to_le_bytes());
         let i = usize::from(r.queue_select);
         if let Some(q) = self.queues.get(i) {
