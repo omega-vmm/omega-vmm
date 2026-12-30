@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
 use std::process::Child;
 use std::process::Command;
 use std::thread;
@@ -703,6 +703,186 @@ fn nested_guest_passes_all_tests() {
     let mut vm = boot_nesting("--cpus 4 --memory 6G");
     vm.agent.set_timeout(Some(Duration::from_mins(10)));
     vm.sh("nested-suite >/dev/console 2>&1");
+    vm.power_off();
+}
+
+/// A program of ohm's that serves a chip, until dropped.
+#[cfg(target_arch = "aarch64")]
+struct Chip(Child);
+
+#[cfg(target_arch = "aarch64")]
+impl Chip {
+    fn serve(name: &str, dir: &TempDir, serial: &str) -> (Self, String) {
+        let bin = std::env::var_os("OHM_BIN").expect("OHM_BIN, the directory of ohm's chips");
+        let addr = format!("unix:{}/{serial}", dir.as_path().display());
+        let mut command = Command::new(PathBuf::from(bin).join(name));
+        command.args(["--pcie-link", &addr, &format!("+serial={serial}")]);
+        (Self(command.spawn().unwrap()), addr)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for Chip {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
+/// Runs the test `inner` in a guest that hosts guests, on the kernel and
+/// image given, with chips to pass through: a virtio-blk disk and two `NVMe`
+/// controllers that have a Controller Memory Buffer (CMB). `refused` of their
+/// writes are to end at the IOMMU here.
+#[cfg(target_arch = "aarch64")]
+fn nest_chips(kernel: &str, image: &str, inner: &str, refused: usize) {
+    let dir = TempDir::new().unwrap();
+    let chips = [
+        ("virtio_blk0", "0001"),
+        ("nvme0", "0002"),
+        ("nvme0", "0003"),
+    ];
+    let chips = chips.map(|(name, serial)| Chip::serve(name, &dir, serial));
+    let mut args = format!(
+        "--no-reboot --nested on --cpus 4 --memory 4G --initramfs {}",
+        build().join("nested.cpio").display()
+    );
+    let ports = chips.iter().enumerate().map(|(n, (_, addr))| {
+        format!(" --root-port id=rp{n},iommu=on --pcie-link addr={addr},bus=rp{n}")
+    });
+    args.extend(ports);
+    let mut vm = Vm::start(
+        &build().join(kernel),
+        &build().join(image),
+        vm::CMDLINE,
+        &args,
+    );
+    vm.agent.set_timeout(Some(Duration::from_mins(5)));
+    // The virtio-iommu does not remap interrupts.
+    vm.sh("ip link set lo up
+         echo 1 > /sys/module/iommufd/parameters/allow_unsafe_interrupts
+         for dev in /sys/bus/pci/devices/0000:[012]1:00.0; do
+             echo vfio-pci > $dev/driver_override
+             [ ! -e $dev/driver ] || echo ${dev##*/} > $dev/driver/unbind
+             echo ${dev##*/} > /sys/bus/pci/drivers_probe
+         done");
+    vm.sh(&format!(
+        "E2E_BUILD=/nested E2E_BIN=/bin /nested/e2e/e2e-bin {inner} --exact --ignored --nocapture \
+         >/dev/console 2>&1"
+    ));
+    assert_eq!(vm.log().matches("not mapped for Write").count(), refused);
+    vm.power_off();
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "needs nesting and ohm's chips: cargo xtask e2e p2p"]
+fn p2p_below_a_switch() {
+    nest_chips(NEW_KERNEL, "p2p.cpio", "guest_below_a_switch", 2);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "needs nesting and ohm's chips: cargo xtask e2e p2p"]
+fn p2p_behind_an_iommu() {
+    nest_chips(NEW_KERNEL, "p2p.cpio", "guest_behind_an_iommu", 5);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "needs nesting and ohm's chips: cargo xtask e2e p2p"]
+fn p2p_not_on_an_old_host() {
+    nest_chips("vmlinuz", "guest.cpio", "guest_on_an_old_host", 1);
+}
+
+/// The kernel of `tools/fetch.sh p2p`.
+#[cfg(target_arch = "aarch64")]
+const NEW_KERNEL: &str = "vmlinuz-p2p";
+
+/// What omega-vmm logs on a host whose VFIO exports no BARs.
+#[cfg(target_os = "linux")]
+const NO_DMA_BUFS: &str = "this kernel exports no BARs as dma-bufs";
+
+/// Boots a guest with the chips `nest_chips` gives this one below a switch,
+/// each on a port of its own.
+#[cfg(target_os = "linux")]
+fn boot_chips(root_port: &str) -> Vm {
+    Vm::boot(&format!(
+        "--shared-memory --cpus 2 --root-port id=rp0{root_port} \
+         --switch id=sw0,bus=rp0,ports=3 --vfio device=0000:01:00.0,bus=sw0.0 \
+         --vfio device=0000:11:00.0,bus=sw0.1 --vfio device=0000:21:00.0,bus=sw0.2"
+    ))
+}
+
+/// The address of the chip on port `n`.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn chip(vm: &Vm, n: u8) -> String {
+    vm.wait(&format!(
+        "cd /sys/bus/pci/devices/0000:02:0{n}.0 && ls -d 0000:*:00.0"
+    ))
+}
+
+/// Has the virtio-blk disk reach the CMB of the last controller until that is
+/// unplugged, and sees that it does not after, though this host has it yet.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn check_reached_until_gone(vm: &Vm) {
+    let peer = chip(vm, 2);
+    vm.sh(&format!(
+        "(e2e-guest peer-dma {peer} reached-until-gone; echo $? >/tmp/status) \
+         >/dev/console 2>&1 &"
+    ));
+    vm.wait("test -e /tmp/waits || test -e /tmp/status");
+    vm.sh("test -e /tmp/waits");
+    vm.remote("unplug sw0.2").unwrap();
+    vm.sh("touch /tmp/gone");
+    assert_eq!(vm.wait("cat /tmp/status"), "0");
+    vm.remote("plug sw0.2 --vfio device=0000:21:00.0").unwrap();
+    vm.sh(&format!(
+        "e2e-guest peer-dma {} intact >/dev/console",
+        chip(vm, 2)
+    ));
+}
+
+/// Without an IOMMU: through Linux's p2pmem, each way, then at addresses of
+/// the test's choice.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "p2p_below_a_switch runs it in a guest"]
+fn guest_below_a_switch() {
+    let vm = boot_chips("");
+    let (a, b) = (chip(&vm, 1), chip(&vm, 2));
+    for (bdf, peer) in [(&a, &b), (&b, &a)] {
+        vm.sh(&format!("e2e-guest p2pmem {bdf} {peer} >/dev/console"));
+    }
+    check_reached_until_gone(&vm);
+    assert!(!vm.log().contains(NO_DMA_BUFS));
+    vm.power_off();
+}
+
+/// Only what the guest maps there is in reach, though ACS has the switch
+/// redirect what the disk sends.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "p2p_behind_an_iommu runs it in a guest"]
+fn guest_behind_an_iommu() {
+    let vm = boot_chips(",iommu=on");
+    check_reached_until_gone(&vm);
+    assert!(!vm.log().contains(NO_DMA_BUFS));
+    vm.power_off();
+}
+
+/// The devices work, but not peer-to-peer, of which the log has one warning.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "p2p_not_on_an_old_host runs it in a guest"]
+fn guest_on_an_old_host() {
+    let vm = boot_chips("");
+    vm.sh(&format!(
+        "e2e-guest peer-dma {} unreached >/dev/console",
+        chip(&vm, 2)
+    ));
+    assert_eq!(vm.log().matches(NO_DMA_BUFS).count(), 1);
     vm.power_off();
 }
 

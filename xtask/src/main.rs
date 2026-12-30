@@ -37,9 +37,10 @@ enum Task {
     Guest,
     /// Boot guests to test the VMM, with crates/omega-vmm/tests/e2e.
     E2e {
-        /// Runs the tests with this in their names. Two sets need more, and
-        /// run only by name: nested, guests of guests, and ubuntu, Ubuntu's
-        /// cloud image. What follows is as after `cargo test --`.
+        /// Runs the tests with this in their names. Three sets need more, and
+        /// run only by name: nested, guests of guests; p2p, devices passed
+        /// through to those, with ohm's chips in `OHM_BIN`; and ubuntu,
+        /// Ubuntu's cloud image. What follows is as after `cargo test --`.
         #[arg(
             value_name = "FILTER",
             trailing_var_arg = true,
@@ -146,6 +147,13 @@ fn e2e(args: &[OsString]) -> Result<()> {
         Some((name, args)) if name == "nested" => {
             script("tools/mknested.sh", ["build/nested.cpio"])?;
             test.args(["nested", "--include-ignored"]);
+            args
+        }
+        Some((name, args)) if name == "p2p" => {
+            script("tools/mknested.sh", ["build/nested.cpio"])?;
+            script("tools/fetch.sh", ["p2p"])?;
+            script("tools/mkinitramfs.sh", ["build/p2p.cpio", "p2p"])?;
+            test.args(["p2p", "--include-ignored"]);
             args
         }
         Some((name, args)) if name == "ubuntu" => {

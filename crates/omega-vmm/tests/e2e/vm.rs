@@ -20,7 +20,7 @@ const SOON: Duration = Duration::from_secs(20);
 /// `iommu.strict=1` flushes an IOMMU's TLB as it unmaps: Linux 6.8 otherwise
 /// flushes from a timer, which may fire after power-off has reset the
 /// virtio-iommu, and then waits forever for its answer.
-const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=guest-agent";
+pub(crate) const CMDLINE: &str = "console=ttyS0 panic=-1 iommu.strict=1 run=guest-agent";
 
 /// A guest that is up, whose `guest-agent` runs commands over vsock.
 ///
@@ -190,6 +190,12 @@ impl Vm {
     /// omega-vmm's process ID.
     pub(crate) fn pid(&self) -> u32 {
         self.vmm.id()
+    }
+
+    /// The guest's console, with omega-vmm's log.
+    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn log(&self) -> String {
+        String::from_utf8_lossy(&fs::read(&self.log).unwrap()).into_owned()
     }
 
     /// Runs `program`, `reboot` or `poweroff`, which may stop the guest before

@@ -33,8 +33,8 @@ use virtio_spec::transport::common::{
 use virtio_spec::transport::{self, COMMON_CFG, NO_VECTOR, NOTIFY_CFG};
 
 /// Where the device finds the queue, and the buffer for the serial number.
-const RING: u64 = 1 << 40;
-const DATA: u64 = RING + 0x10_0000;
+pub(crate) const RING: u64 = 1 << 40;
+pub(crate) const DATA: u64 = RING + 0x10_0000;
 
 pub fn run(want: &Disk) -> Result<()> {
     let dev = pci::virtio(VIRTIO_ID_BLOCK)?;
@@ -80,7 +80,7 @@ fn iommu(dev: &Path, want: &str) -> Result<()> {
     ring.map(&b, RING)?;
     data.map(&a, DATA)?;
     let vfio = VfioDevice::new(dev, Arc::<VfioIommufd>::clone(&a), true)?;
-    let blk = Blk::new(&vfio, &ring)?;
+    let blk = Blk::new(&vfio, &ring, RING)?;
 
     ensure!(blk.get_id(DATA)?, "no reply to GET_ID");
     expect("serial through the IOMMU", &serial(&data), want)?;
@@ -117,7 +117,7 @@ fn serial(data: &Pages) -> String {
     String::from_utf8_lossy(serial).into_owned()
 }
 
-/// Its queue in `ring`, at `RING`: 4 descriptors, then the available and
+/// Its queue in `ring`: 4 descriptors, then the available and
 /// used rings, then the request's header and status.
 const QSIZE: u16 = 4;
 const AVAIL: usize = 0x100;
@@ -125,10 +125,28 @@ const USED: usize = 0x200;
 const HEADER: usize = 0x400;
 const STATUS: usize = 0x500;
 
+/// A function's registers: region `index` is a BAR or `CONFIG`.
+pub(crate) trait Regs {
+    fn region_read(&self, index: u32, data: &mut [u8], at: u64);
+    fn region_write(&self, index: u32, data: &[u8], at: u64);
+}
+
+impl Regs for VfioDevice {
+    fn region_read(&self, index: u32, data: &mut [u8], at: u64) {
+        self.region_read(index, data, at);
+    }
+
+    fn region_write(&self, index: u32, data: &[u8], at: u64) {
+        self.region_write(index, data, at);
+    }
+}
+
 /// virtio-blk driven from here, one request at a time.
-struct Blk<'a> {
-    vfio: &'a VfioDevice,
+pub(crate) struct Blk<'a> {
+    regs: &'a dyn Regs,
     ring: &'a Pages,
+    /// Where the device finds `ring`.
+    at: u64,
     /// BAR and offset of the common configuration.
     common: (u8, u64),
     /// BAR, offset and `notify_off_multiplier` of the notifications.
@@ -136,18 +154,19 @@ struct Blk<'a> {
 }
 
 impl<'a> Blk<'a> {
-    fn new(vfio: &'a VfioDevice, ring: &'a Pages) -> Result<Self> {
+    pub(crate) fn new(regs: &'a dyn Regs, ring: &'a Pages, at: u64) -> Result<Self> {
         let mut cfg = [0; 256];
-        vfio.region_read(CONFIG, &mut cfg, 0);
+        regs.region_read(CONFIG, &mut cfg, 0);
         let dw = |reg| pci::config_dw(&cfg, reg);
         let caps = transport::caps(dw);
         let common = transport::first(&caps, COMMON_CFG).context("no common configuration")?;
         let notify = transport::first(&caps, NOTIFY_CFG).context("no notification structure")?;
         let command = dw(COMMAND) as u16 | (CMD_MEM | CMD_BUS_MASTER) as u16;
-        vfio.region_write(CONFIG, &command.to_le_bytes(), COMMAND.into());
+        regs.region_write(CONFIG, &command.to_le_bytes(), COMMAND.into());
         Ok(Self {
-            vfio,
+            regs,
             ring,
+            at,
             common: (common.bar, common.offset.into()),
             notify: (notify.bar, notify.offset.into(), notify.multiplier.into()),
         })
@@ -156,7 +175,7 @@ impl<'a> Blk<'a> {
     fn common(&self, field: u64) -> u64 {
         let mut b = [0; 8];
         let (bar, at) = self.common;
-        self.vfio
+        self.regs
             .region_read(bar.into(), &mut b[..size(field)], at + field);
         u64::from_le_bytes(b)
     }
@@ -167,7 +186,7 @@ impl<'a> Blk<'a> {
         let b = value.to_le_bytes();
         let size = size(field);
         for (i, half) in (0..).zip(b[..size].chunks(4)) {
-            self.vfio.region_write(bar.into(), half, at + field + 4 * i);
+            self.regs.region_write(bar.into(), half, at + field + 4 * i);
         }
     }
 
@@ -182,7 +201,7 @@ impl<'a> Blk<'a> {
     /// Asks the device to write its serial number at `data`, and whether it
     /// finished. Each request starts from a reset, since a device whose DMA
     /// failed may need one.
-    fn get_id(&self, data: u64) -> Result<bool> {
+    pub(crate) fn get_id(&self, data: u64) -> Result<bool> {
         // 4.1.4.3.2: the device is reset once device_status reads 0, which
         // may be after DMA it has in flight is done.
         self.set_status(0);
@@ -200,9 +219,9 @@ impl<'a> Blk<'a> {
         self.ring.zero();
         self.ring.write(HEADER, &VIRTIO_BLK_T_GET_ID.to_le_bytes());
         let chain = [
-            (RING + HEADER as u64, 16, 0),
+            (self.at + HEADER as u64, 16, 0),
             (data, VIRTIO_BLK_ID_BYTES, VRING_DESC_F_WRITE),
-            (RING + STATUS as u64, 1, VRING_DESC_F_WRITE),
+            (self.at + STATUS as u64, 1, VRING_DESC_F_WRITE),
         ];
         for (i, (addr, len, flags)) in (0_u16..).zip(chain) {
             let next = if usize::from(i) + 1 < chain.len() {
@@ -220,15 +239,15 @@ impl<'a> Blk<'a> {
         self.set_common(QUEUE_SELECT, 0);
         self.set_common(QUEUE_SIZE, QSIZE.into());
         self.set_common(QUEUE_MSIX_VECTOR, NO_VECTOR.into());
-        self.set_common(QUEUE_DESC, RING);
-        self.set_common(QUEUE_DRIVER, RING + AVAIL as u64);
-        self.set_common(QUEUE_DEVICE, RING + USED as u64);
+        self.set_common(QUEUE_DESC, self.at);
+        self.set_common(QUEUE_DRIVER, self.at + AVAIL as u64);
+        self.set_common(QUEUE_DEVICE, self.at + USED as u64);
         self.set_common(QUEUE_ENABLE, 1);
         self.set_status(ready | VIRTIO_CONFIG_S_DRIVER_OK);
         fence(Ordering::SeqCst);
         let (bar, at, multiplier) = self.notify;
         let off = self.common(QUEUE_NOTIFY_OFF);
-        self.vfio
+        self.regs
             .region_write(bar.into(), &0_u16.to_le_bytes(), at + off * multiplier);
 
         let mut done = false;

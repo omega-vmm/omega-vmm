@@ -64,6 +64,22 @@ unpack_kernel() {
     chmod 644 "$kernel/vmlinuz"
 }
 
+fetch_p2p() {
+    local kimage kmodules KVER=$P2P_KVER kernel=$top/build/kernel/$P2P_KVER
+    kimage=$(fetch "$P2P_KIMAGE_URL" "$P2P_KIMAGE_SHA256")
+    kmodules=$(fetch "$P2P_KMODULES_URL" "$P2P_KMODULES_SHA256")
+    unpack "kernel $KVER" "$kernel" "$P2P_KIMAGE_SHA256 $P2P_KMODULES_SHA256" \
+        unpack_wrapped_kernel "$kimage" "$kmodules"
+    ln -sfn "kernel/$KVER/Image" "$top/build/vmlinuz-p2p"
+}
+
+unpack_wrapped_kernel() {
+    unpack_kernel "$@"
+    # Its packages have /usr/lib alone.
+    [[ -e $kernel/root/lib ]] || ln -s usr/lib "$kernel/root/lib"
+    python3 -I "$top/tools/pe2image.py" "$kernel/vmlinuz" | zstd -dc > "$kernel/Image"
+}
+
 # Ubuntu's cloud image as a raw disk, which --disk takes, and the kernel
 # and initrd it was built with.
 fetch_ubuntu() {
@@ -88,7 +104,7 @@ to_raw() {
 
 for group in "${@:-vm}"; do
     case $group in
-        vm|ubuntu) "fetch_$group" ;;
-        *) echo "fetch: unknown group $group (vm, ubuntu)" >&2; exit 1 ;;
+        vm|p2p|ubuntu) "fetch_$group" ;;
+        *) echo "fetch: unknown group $group (vm, p2p, ubuntu)" >&2; exit 1 ;;
     esac
 done
