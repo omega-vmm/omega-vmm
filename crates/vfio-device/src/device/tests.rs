@@ -134,7 +134,7 @@ impl Mapper for FakeDma {
 
 fn device(pf: Box<dyn Vfio>, vfs: Vec<Box<dyn Vfio>>, msi_sender: &MsiSender) -> VfioDevice {
     let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    VfioDevice::new("test".into(), pf, vfs, msi_sender, &ram).unwrap()
+    VfioDevice::new("test".into(), pf, vfs, msi_sender, &ram.into()).unwrap()
 }
 
 const fn function(n: u8) -> ConfigRequest {

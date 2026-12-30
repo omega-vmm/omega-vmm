@@ -140,8 +140,14 @@ fuzz_target!(|input: Input| {
     let dev = device(&input.device, &endpoints);
     let features = dev.features() & input.features | REQUIRED;
     let msi_sender = MsiSender::new(|_, _| {});
-    let mut dev =
-        VirtioPci::new(dev, PortType::Integrated, &ram, msi_sender, Seccomp::Off).unwrap();
+    let mut dev = VirtioPci::new(
+        dev,
+        PortType::Integrated,
+        &ram.clone().into(),
+        msi_sender,
+        Seccomp::Off,
+    )
+    .unwrap();
 
     let config = ConfigRequest::Type0 {
         bus: 0,

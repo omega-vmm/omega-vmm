@@ -2,12 +2,11 @@ use crate::irqs::Irqs;
 use crate::{DmaBuf, Vfio};
 use log::warn;
 use pci::config_space::{ConfigSpace, PciId, copy_lanes, lanes};
-use pci::dma::{BarMemory, Requester};
+use pci::dma::{BarMemory, Ram, Requester};
 use pci::{Access, MsiSender};
 use pci_spec::{self as spec, pcie};
 use std::io;
 use std::sync::Arc;
-use vm_memory::GuestMemoryMmap;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Bar {
@@ -97,9 +96,10 @@ impl Function {
         mut dev: Box<dyn Vfio>,
         vf: bool,
         msi_sender: &MsiSender,
-        ram: &GuestMemoryMmap,
+        ram: &Ram,
     ) -> io::Result<Self> {
-        let dma = Arc::new(Requester::new(ram.clone(), Some(dev.mapper()))?);
+        let dma = Arc::new(Requester::new(ram, Some(dev.mapper()))?);
+        ram.attach(&dma)?;
         let d = dev.as_mut();
         let (id, class) = (d.config_u32(spec::ID), d.config_u32(spec::CLASS));
         let pci = PciId {

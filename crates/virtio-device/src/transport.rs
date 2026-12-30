@@ -30,7 +30,7 @@ use virtio_spec::transport::common::{
     QUEUE_ENABLE, QUEUE_MSIX_VECTOR, QUEUE_NOTIFY_OFF, QUEUE_SELECT, QUEUE_SIZE,
 };
 use virtio_spec::transport::{self, NO_VECTOR, VENDOR_ID, device_id};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 const BAR_SIZE: u64 = 0x8000;
 const COMMON: u64 = 0x0000;
@@ -92,7 +92,7 @@ impl VirtioPci {
     pub fn new(
         dev: Box<dyn VirtioDevice>,
         kind: PortType,
-        ram: &GuestMemoryMmap,
+        ram: &dma::Ram,
         msi_sender: MsiSender,
         seccomp: Seccomp,
     ) -> io::Result<Self> {

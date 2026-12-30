@@ -2,7 +2,7 @@ use crate::function::{Functions, memory};
 use crate::router::{Event, Router};
 use log::warn;
 use pci::config_space::{copy_lanes, lanes};
-use pci::dma::{Readers, Requester};
+use pci::dma::{self, Ram, Readers, Requester};
 use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::routing::Current;
 use pci_fabric::{ErrorMessage, Peer};
@@ -15,7 +15,6 @@ use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use vm_memory::GuestMemoryMmap;
 
 /// How long a device that is still starting has to listen.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,7 +25,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct LinkDevice {
     addr: Addr,
     pub(crate) link: Arc<DownstreamPort>,
-    ram: GuestMemoryMmap,
+    ram: Ram,
     /// The function numbers of the PFs: 0, and those the guest has found.
     pfs: Mutex<BTreeSet<u8>>,
     functions: Arc<Functions>,
@@ -50,7 +49,7 @@ impl LinkDevice {
     pub fn connect(
         addr: Addr,
         msi_sender: MsiSender,
-        ram: &GuestMemoryMmap,
+        ram: &Ram,
         msi: RangeInclusive<u64>,
         routing: Arc<Current>,
         events: Box<dyn Fn(Event) + Send>,
@@ -63,7 +62,8 @@ impl LinkDevice {
             device: Arc::clone(&this),
             routing,
             functions: Arc::clone(&functions),
-            ram: ram.clone(),
+            ram: ram.all().clone(),
+            translated: dma::memory(ram),
             msi_sender,
             msi,
             errors: Arc::clone(&errors),

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use machine::Map;
 use pci::MsiSender;
 use pci::config_space::PortType;
-use pci::dma::mappings_max;
+use pci::dma::{Ram, mappings_max};
 use pci_fabric::Node;
 use pci_fabric::port::Port;
 use pci_fabric::routing::Current;
@@ -24,7 +24,6 @@ use std::sync::mpsc::Sender;
 use virtio_device::VhostUser;
 use virtio_device::{Blk, BlkConfig, Endpoints, Net, Rng, VirtioDevice, VirtioPci, Vsock};
 use vm_config::{Mac, Wire};
-use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vtd::RemappingUnit;
 
 /// Why a vhost-user device cannot be below a root port with `iommu=on`.
@@ -35,7 +34,7 @@ pub(crate) const NO_IOMMU: &str = "a virtio-fs device below it would bypass the 
 #[derive(Debug)]
 pub(crate) struct DeviceFactory {
     msi_sender: MsiSender,
-    mem: GuestMemoryMmap,
+    mem: Ram,
     /// Where a memory write is an MSI.
     msi: RangeInclusive<u64>,
     /// The address of a VT-d remapping unit's registers, where there may be
@@ -56,17 +55,17 @@ pub(crate) struct DeviceFactory {
 
 impl DeviceFactory {
     /// For `fabric`, in a machine of `map` with RAM `mem`.
-    pub(crate) fn new(
+    pub(crate) fn new<R: Into<Ram>>(
         fabric: &Arc<Fabric>,
         map: &Map,
         msi_sender: MsiSender,
-        mem: GuestMemoryMmap,
+        mem: R,
         seccomp: Seccomp,
         disk_queues: u8,
     ) -> Self {
         Self {
             msi_sender,
-            mem,
+            mem: mem.into(),
             msi: map.msi.clone(),
             vtd: map.vtd.as_ref().map(|registers| registers.start),
             slots: AtomicU16::new(1),
@@ -145,7 +144,7 @@ impl DeviceFactory {
             }
             #[cfg(target_os = "linux")]
             vm_config::Device::Fs(f) => {
-                let fs = VhostUser::fs(&f.socket, f.tag.as_str(), f.queues, &self.mem)?;
+                let fs = VhostUser::fs(&f.socket, f.tag.as_str(), f.queues, self.mem.all())?;
                 self.virtio(Box::new(fs), kind)?
             }
             #[cfg(not(target_os = "linux"))]
@@ -199,7 +198,7 @@ impl DeviceFactory {
 
     /// A virtio-iommu for bus 0, and the endpoints it is to translate.
     pub(crate) fn virtio_iommu(&self) -> Result<(Node<vm_config::Device>, Arc<Endpoints>)> {
-        let endpoints = Endpoints::new(self.msi.clone(), mappings_max(&self.mem));
+        let endpoints = Endpoints::new(self.msi.clone(), mappings_max(self.mem.all()));
         let endpoints = Arc::new(endpoints);
         let dev = Box::new(virtio_device::Iommu::new(Arc::clone(&endpoints)));
         Ok((self.virtio(dev, PortType::Integrated)?, endpoints))
@@ -208,14 +207,14 @@ impl DeviceFactory {
     /// A VT-d remapping unit, and where its registers are.
     pub(crate) fn remapping_unit(&self) -> Result<(u64, Arc<RemappingUnit>)> {
         let at = self.vtd.context("no place for VT-d")?;
-        let (mem, msi_sender) = (self.mem.clone(), self.msi_sender.clone());
+        let (mem, msi_sender) = (self.mem.all().clone(), self.msi_sender.clone());
         let unit = RemappingUnit::new(mem, msi_sender, self.shares_memory());
         Ok((at, Arc::new(unit)))
     }
 
     /// Whether a device may map guest RAM.
     pub(crate) fn shares_memory(&self) -> bool {
-        self.mem.iter().all(|r| r.file_offset().is_some())
+        self.mem.is_shared()
     }
 
     fn slots(&self, n: u16) -> u16 {
