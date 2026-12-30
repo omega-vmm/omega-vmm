@@ -27,6 +27,9 @@ ioctl_io_nr!(KVM_REINJECT_CONTROL, KVMIO, 0x71);
 const TSS_ADDRESS: usize = 0xfffb_d000;
 const IA32_MISC_ENABLE: u32 = 0x1a0;
 const FAST_STRINGS: u64 = 1 << 0;
+const IA32_MTRR_DEF_TYPE: u32 = 0x2ff;
+const MTRR_ENABLE: u64 = 1 << 11;
+const WRITE_BACK: u64 = 6;
 
 /// A vCPU's features, but for its topology.
 #[derive(Debug)]
@@ -114,6 +117,7 @@ pub(super) fn start(
         cpuid::set_topology(&mut cpuid, topology, n)?;
         vcpu.set_cpuid2(&cpuid)?;
         enable_fast_strings(&vcpu)?;
+        cache_memory(&vcpu)?;
         if n == 0 {
             boot::set_registers(&vcpu, &registers(entry))?;
         }
@@ -135,6 +139,20 @@ fn enable_fast_strings(vcpu: &VcpuFd) -> Result<()> {
     );
     msrs.as_mut_slice()[0].data |= FAST_STRINGS;
     ensure!(vcpu.set_msrs(&msrs)? == 1, "KVM keeps IA32_MISC_ENABLE");
+    Ok(())
+}
+
+/// Has all memory be write-back but where the guest's page tables say, as
+/// they do for devices. Until firmware enables the MTRRs, all is uncached
+/// (Intel SDM volume 3, 14.11.2.1), which Linux goes by, and KVM did before
+/// 6.11 for a VM with a device whose DMA may be incoherent.
+fn cache_memory(vcpu: &VcpuFd) -> Result<()> {
+    let msrs = Msrs::from_entries(&[kvm_msr_entry {
+        index: IA32_MTRR_DEF_TYPE,
+        data: MTRR_ENABLE | WRITE_BACK,
+        ..Default::default()
+    }])?;
+    ensure!(vcpu.set_msrs(&msrs)? == 1, "KVM keeps IA32_MTRR_DEF_TYPE");
     Ok(())
 }
 
