@@ -178,6 +178,7 @@ fn a_vcpu_spawns_every_worker() {
             Thread::Net,
             Thread::NetSocket,
             Thread::NetCtrl,
+            Thread::Rng,
             Thread::Vsock,
         ] {
             let work = move || Seccomp::On.confine(worker).unwrap();

@@ -9,7 +9,7 @@ cannot support is refused with an error, never silently ignored.
 | PCI Express and hot-plug | Yes | Yes | Yes |
 | virtio-blk | Yes | Yes | Regular files only |
 | virtio-net | Tap or socket | Tap or socket | Socket |
-| virtio-vsock, virtio-console | Yes | Yes | Yes |
+| virtio-vsock, virtio-console, virtio-rng | Yes | Yes | Yes |
 | IOMMU | virtio-iommu, VT-d | virtio-iommu | virtio-iommu |
 | VFIO, vfio-user | Yes | Yes | No |
 | CPU dies | Yes | No | No |

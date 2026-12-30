@@ -16,7 +16,7 @@ use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use virtio_device::{
-    Blk, BlkConfig, Console, Endpoints, Iommu, Net, VirtioDevice, VirtioPci, Vsock,
+    Blk, BlkConfig, Console, Endpoints, Iommu, Net, Rng, VirtioDevice, VirtioPci, Vsock,
 };
 use virtio_spec::platform::REQUIRED;
 use virtio_spec::transport::common::{
@@ -50,6 +50,7 @@ enum Device {
     Iommu,
     /// With frames to receive, of these lengths.
     Net(Vec<u16>),
+    Rng,
     Vsock,
 }
 
@@ -120,6 +121,7 @@ fn device(kind: &Device, endpoints: &Arc<Endpoints>) -> Box<dyn VirtioDevice> {
             let taps = vec![OwnedFd::from(tap).into()];
             Box::new(Net::from_files("fuzz", [2, 0, 0, 0, 0, 1], taps))
         }
+        Device::Rng => Box::new(Rng::new().unwrap()),
         Device::Vsock => {
             LazyLock::force(&LISTENER);
             Box::new(Vsock::new(3, FILES.join("vsock")).unwrap())

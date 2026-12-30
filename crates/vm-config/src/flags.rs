@@ -2,7 +2,8 @@
 //! nodes.
 
 use crate::{
-    ConfigError, Device, Disk, Net, Node, PcieLink, Result, RootPort, Switch, Vfio, VfioUser, Vsock,
+    ConfigError, Device, Disk, Net, Node, PcieLink, Result, Rng, RootPort, Switch, Vfio, VfioUser,
+    Vsock,
 };
 use std::collections::BTreeMap;
 use std::num::{NonZeroU8, ParseIntError};
@@ -91,6 +92,15 @@ pub struct Devices {
         value_parser = disk
     )]
     disk: Vec<Placed>,
+    /// virtio-rng: random bytes from the host.
+    #[arg(
+        long = "rng",
+        value_name = "bus=PORT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = rng
+    )]
+    rng: Vec<Placed>,
     /// virtio-vsock: the guest at CID, the host on Unix sockets at PATH.
     #[arg(long = "vsock", value_name = "cid=CID,socket=PATH[,bus=PORT]", value_parser = vsock)]
     vsock: Vec<Placed>,
@@ -110,6 +120,7 @@ impl Devices {
             .chain(self.vfio))
         .chain(self.net)
         .chain(self.disk)
+        .chain(self.rng)
         .chain(self.vsock);
         for Placed { bus, device } in all.chain(endpoints) {
             match bus {
@@ -273,6 +284,15 @@ fn disk(s: &str) -> Result<Placed> {
     Ok(Placed::new(device, &mut o))
 }
 
+fn rng(s: &str) -> Result<Placed> {
+    let mut o = if s.is_empty() {
+        BTreeMap::new()
+    } else {
+        options(s, &["bus"])?
+    };
+    Ok(Placed::new(Device::Rng(Rng), &mut o))
+}
+
 fn vsock(s: &str) -> Result<Placed> {
     let mut o = options(s, &["cid", "socket", "bus"])?;
     let device = Device::Vsock(Vsock {
@@ -410,6 +430,23 @@ mod tests {
         assert_eq!(s.ports, [None, Some(Box::new(vfio("a")))]);
         let two = Flags::try_parse_from("--vfio-user socket=a --vfio-user socket=b".split(' '));
         assert!(two.unwrap().devices.subtree().is_err());
+    }
+
+    #[test]
+    fn an_rng_needs_no_options() {
+        let pci = assemble("--rng --root-port id=rp0 --rng bus=rp0").unwrap();
+        let rng = Device::Rng(Rng);
+        let rp = Device::RootPort(RootPort {
+            id: "rp0".into(),
+            iommu: false,
+            numa: 0,
+            device: Some(Box::new(rng.clone())),
+        });
+        assert_eq!(pci, [rp, rng]);
+        assert!(assemble("--rng source=/dev/zero").is_err());
+        let json = serde_json::to_string(&pci).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Device>>(&json).unwrap(), pci);
+        assert!(serde_json::from_str::<Device>(r#"{"type":"rng","source":"/a"}"#).is_err());
     }
 
     #[test]

@@ -39,7 +39,7 @@ enum Command {
     Plug {
         port: String,
         #[command(flatten)]
-        devices: Devices,
+        devices: Box<Devices>,
     },
     /// Press PORT's attention button, and wait for the guest to power the
     /// slot off.

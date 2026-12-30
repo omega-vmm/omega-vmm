@@ -21,7 +21,7 @@ machine, and exchange PCI Express packets with the guest over a socket.
 
 - **PCI Express**: switches, native hot-plug, Advanced Error Reporting,
   SR-IOV and peer-to-peer DMA
-- **Virtio devices**: network, block, vsock and console
+- **Virtio devices**: network, block, vsock, console and rng
 - **IOMMU**: virtio-iommu, or an emulated Intel VT-d
 - **Device passthrough**: VFIO and vfio-user
 - **CPU and memory topology**: sockets, dies, cores, threads and NUMA nodes

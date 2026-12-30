@@ -50,6 +50,8 @@ pub enum Thread {
     NetSocket,
     /// The virtio-net control queue.
     NetCtrl,
+    /// virtio-rng.
+    Rng,
     /// virtio-vsock.
     Vsock,
 }
