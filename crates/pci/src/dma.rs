@@ -36,9 +36,9 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// `ram` as `requester` reaches it.
-    pub fn new(ram: &GuestMemoryMmap, requester: Requester) -> Self {
-        let translated = IommuMemory::new(ram.clone(), requester, true, ());
+    /// Guest RAM as `requester` reaches it.
+    pub fn new(requester: Requester) -> Self {
+        let translated = IommuMemory::new(requester.ram.clone(), requester, true, ());
         let readers = translated.iommu().readers.add();
         Self {
             translated,
@@ -114,7 +114,7 @@ pub enum View<'a> {
 
 /// For a device whose DMA the VMM does.
 pub fn memory(ram: &GuestMemoryMmap) -> Memory {
-    Memory::new(ram, Requester::new(ram.clone(), None))
+    Memory::new(Requester::new(ram.clone(), None).expect("no mapper to fail"))
 }
 
 /// The most mappings an IOMMU gives a function of a guest with `ram`:
@@ -230,6 +230,8 @@ pub struct Requester {
 struct State {
     mappings: BTreeMap<u64, Mapping>,
     mapper: Option<Box<dyn Mapper>>,
+    /// What the mapper has mapped, by IOVA.
+    mapped: BTreeMap<u64, Mapping>,
     /// Where to look up what `mappings` lacks, if it is only a cache.
     walker: Option<Box<dyn Walker>>,
     /// What the mapper can map besides RAM; none overlap it or another.
@@ -237,8 +239,9 @@ struct State {
 }
 
 impl Requester {
-    /// A function that reaches all of `ram`, as `mapper`, if any, is told.
-    pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> Self {
+    /// A function that reaches all of `ram`, which `mapper`, if any, has
+    /// mapped.
+    pub fn new(ram: GuestMemoryMmap, mapper: Option<Box<dyn Mapper>>) -> io::Result<Self> {
         let r = Self {
             mappings_max: mappings_max(&ram),
             maps_bars: mapper.as_ref().is_some_and(|m| m.maps_bars()),
@@ -247,17 +250,22 @@ impl Requester {
             state: Mutex::new(State {
                 mappings: BTreeMap::new(),
                 mapper,
+                mapped: BTreeMap::new(),
                 walker: None,
                 bars: Vec::new(),
             }),
-            bypass: AtomicBool::new(false),
+            bypass: AtomicBool::new(true),
             device_tlb: None,
             changing: Mutex::default(),
             readers: AllReaders::default(),
             refused: AtomicU64::new(0),
         };
-        r.bypass();
-        r
+        let mut s = r.state.lock().unwrap();
+        for m in r.identity(&s) {
+            r.add(&mut s, m)?;
+        }
+        drop(s);
+        Ok(r)
     }
 
     /// With an Address Translation Cache, which `invalidate_device_tlb`
@@ -351,11 +359,11 @@ impl Requester {
                 .copied()
                 .collect();
             for m in changed.iter().filter(|m| bar(&was, m).is_some()) {
-                unmap(s, m);
+                warn_of(unmap(s, m));
             }
             for m in &changed {
                 if bar(&s.bars, m).is_some() {
-                    self.tell(s, m);
+                    warn_of(self.tell(s, m));
                 }
             }
             if self.bypass.load(Ordering::Acquire) {
@@ -503,7 +511,7 @@ impl Requester {
                 warn!("DMA: more than {} mappings", self.mappings_max);
                 break;
             }
-            self.add(s, m);
+            warn_of(self.add(s, m));
         }
         !stale.is_empty()
     }
@@ -512,7 +520,7 @@ impl Requester {
     pub fn map(&self, m: Mapping) {
         self.change(|s| {
             self.bypass.store(false, Ordering::Release);
-            self.add(s, m);
+            warn_of(self.add(s, m));
             false
         });
     }
@@ -529,7 +537,8 @@ impl Requester {
         });
     }
 
-    fn add(&self, s: &mut State, m: Mapping) {
+    /// Adds `m`, even if the mapper fails to.
+    fn add(&self, s: &mut State, m: Mapping) -> io::Result<()> {
         let mut iotlb = self.iotlb.write().unwrap();
         // Only the length overflows, and IOVAs end within 64 bits.
         drop(iotlb.set_mapping(
@@ -539,28 +548,28 @@ impl Requester {
             m.perm,
         ));
         drop(iotlb);
-        self.tell(s, &m);
         s.mappings.insert(m.iova, m);
+        self.tell(s, &m)
     }
 
     /// Has the mapper, if there is one, add `m`.
-    fn tell(&self, s: &mut State, m: &Mapping) {
+    fn tell(&self, s: &mut State, m: &Mapping) -> io::Result<()> {
         let Some(mapper) = &mut s.mapper else {
-            return;
+            return Ok(());
         };
         if m.perm == Permissions::No {
-            return;
+            return Ok(());
         }
         let told = if let Some(at) = self.backing(m) {
             mapper.map(m, at)
         } else if let Some(b) = bar(&s.bars, m) {
             mapper.map_bar(m, &b.dma_buf, m.gpa - b.gpa)
         } else {
-            return warn!("DMA map {m:x?}: neither guest RAM nor a BAR it reaches");
+            Err(io::Error::other("neither guest RAM nor a BAR it reaches"))
         };
-        if let Err(e) = told {
-            warn!("DMA map {m:x?}: {e}");
-        }
+        told.map_err(|e| io::Error::new(e.kind(), format!("DMA map {m:x?}: {e}")))?;
+        s.mapped.insert(m.iova, *m);
+        Ok(())
     }
 
     fn remove(&self, s: &mut State, m: &Mapping) {
@@ -569,9 +578,7 @@ impl Requester {
             .write()
             .unwrap()
             .invalidate_mapping(range, m.len as usize);
-        if self.backing(m).is_some() || bar(&s.bars, m).is_some() {
-            unmap(s, m);
-        }
+        warn_of(unmap(s, m));
     }
 
     /// What is behind the guest RAM `m` maps, if it is RAM.
@@ -591,13 +598,21 @@ fn bar<'a>(bars: &'a [BarMemory], m: &Mapping) -> Option<&'a BarMemory> {
     })
 }
 
-/// Has the mapper, if there is one, take away `m`, which it was told of.
-fn unmap(s: &mut State, m: &Mapping) {
+/// Has the mapper, if it mapped `m`, take it away.
+fn unmap(s: &mut State, m: &Mapping) -> io::Result<()> {
     if let Some(mapper) = &mut s.mapper
-        && m.perm != Permissions::No
-        && let Err(e) = mapper.unmap(m.iova, m.len)
+        && s.mapped.get(&m.iova) == Some(m)
     {
-        warn!("DMA unmap {m:x?}: {e}");
+        (mapper.unmap(m.iova, m.len))
+            .map_err(|e| io::Error::new(e.kind(), format!("DMA unmap {m:x?}: {e}")))?;
+        s.mapped.remove(&m.iova);
+    }
+    Ok(())
+}
+
+fn warn_of(result: io::Result<()>) {
+    if let Err(e) = result {
+        warn!("{e}");
     }
 }
 

@@ -6,6 +6,7 @@ use pci::{Access, Bdf, ConfigRequest, MsiSender};
 use pci_fabric::PciDevice;
 use pci_spec as spec;
 use pci_spec::sriov;
+use std::io;
 use std::sync::Arc;
 use vm_memory::GuestMemoryMmap;
 
@@ -23,19 +24,19 @@ pub struct VfioDevice {
 }
 
 impl VfioDevice {
-    /// `name` is for the log.
+    /// `name` is for the log. Fails if a function cannot reach all of `ram`.
     pub fn new(
         name: String,
         pf: Box<dyn Vfio>,
         vfs: Vec<Box<dyn Vfio>>,
         msi_sender: &MsiSender,
         ram: &GuestMemoryMmap,
-    ) -> Self {
-        let mut pf = Function::new(pf, false, msi_sender, ram);
+    ) -> io::Result<Self> {
+        let mut pf = Function::new(pf, false, msi_sender, ram)?;
         let vfs: Vec<_> = vfs
             .into_iter()
             .map(|d| Function::new(d, true, msi_sender, ram))
-            .collect();
+            .collect::<io::Result<_>>()?;
         let sriov = vfs.first().map(|vf| {
             let s = &mut pf.shadow;
             s.ext_cap(spec::EXT_CAP_ARI, 1, 8);
@@ -58,13 +59,13 @@ impl VfioDevice {
             }
             cap
         });
-        Self {
+        Ok(Self {
             name,
             pf,
             vfs,
             sriov,
             active: 0,
-        }
+        })
     }
 
     /// Starts and stops VFs, and places their BARs, as the PF's SR-IOV

@@ -233,7 +233,7 @@ impl PciDevice for Passed {
 
 fn passed(bar: u64) -> Node {
     let ram = guest_ram::shared(std::slice::from_ref(&(0..0x1_0000))).unwrap();
-    let dma = Arc::new(Requester::new(ram, Some(Box::new(Iommufd))));
+    let dma = Arc::new(Requester::new(ram, Some(Box::new(Iommufd))).unwrap());
     Node::Device(Arc::new(Slot::new(Box::new(Passed { dma, bar }))))
 }
 

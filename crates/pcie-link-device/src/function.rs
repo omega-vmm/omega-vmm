@@ -14,8 +14,8 @@ pub(crate) type Functions = RwLock<BTreeMap<u8, dma::Memory>>;
 
 pub(crate) fn memory(ram: &GuestMemoryMmap, link: &Arc<DownstreamPort>) -> dma::Memory {
     let atc = Box::new(Atc(Arc::downgrade(link)));
-    let requester = Requester::new(ram.clone(), None).with_device_tlb(atc);
-    dma::Memory::new(ram, requester)
+    let requester = Requester::new(ram.clone(), None).expect("no mapper to fail");
+    dma::Memory::new(requester.with_device_tlb(atc))
 }
 
 /// The Address Translation Caches of the device on a link.

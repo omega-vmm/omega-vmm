@@ -539,6 +539,7 @@ dependencies = [
  "clap",
  "env_logger",
  "guest-client",
+ "guest-ram",
  "hypervisor",
  "libc",
  "log",

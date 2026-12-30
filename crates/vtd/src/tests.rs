@@ -317,8 +317,9 @@ impl dma::DeviceTlb for Invalidations {
 fn a_device_tlb_context_lets_the_function_use_ats() {
     let mut vm = Vm::new();
     let invalidations = Invalidations::default();
-    let requester =
-        Requester::new(vm.ram.clone(), None).with_device_tlb(Box::new(invalidations.clone()));
+    let requester = Requester::new(vm.ram.clone(), None)
+        .unwrap()
+        .with_device_tlb(Box::new(invalidations.clone()));
     let requester = Arc::new(requester);
     vm.unit
         .sync(vec![(Bdf::from_id(SID), Arc::clone(&requester))]);

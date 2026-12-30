@@ -95,8 +95,8 @@ struct Checked {
 
 fn function(ram: &GuestMemoryMmap) -> (dma::Memory, Told) {
     let told = Told::default();
-    let requester = Requester::new(ram.clone(), Some(Box::new(told.clone())));
-    (dma::Memory::new(ram, requester), told)
+    let requester = Requester::new(ram.clone(), Some(Box::new(told.clone()))).unwrap();
+    (dma::Memory::new(requester), told)
 }
 
 impl Checked {

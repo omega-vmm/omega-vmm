@@ -803,9 +803,9 @@ mod tests {
             };
             let mut cfg = ConfigSpace::endpoint(id, 0, 0);
             cfg.bar(spec::BAR0, MIB, 0);
-            let ram = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let ram = guest_ram::shared(std::slice::from_ref(&(0..0x10000))).unwrap();
             let space = Space::default();
-            let dma = Requester::new(ram, Some(Box::new(space.clone())));
+            let dma = Requester::new(ram, Some(Box::new(space.clone()))).unwrap();
             let passed = Self {
                 cfg,
                 dma: Arc::new(dma),

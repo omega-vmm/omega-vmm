@@ -16,7 +16,7 @@ pub(super) fn over_socket(
     let vfs = (v.vfs.iter())
         .map(|s| -> Result<Box<dyn Vfio>> { Ok(Box::new(Client::connect(s)?)) })
         .collect::<Result<_>>()?;
-    Ok(VfioDevice::new(dev.to_string(), pf, vfs, msi_sender, mem))
+    Ok(VfioDevice::new(dev.to_string(), pf, vfs, msi_sender, mem)?)
 }
 
 /// `v`, which `dev` is.
@@ -28,5 +28,5 @@ pub(super) fn on_host(
 ) -> Result<VfioDevice> {
     let f = Box::new(Host::open(&v.device).with_context(|| v.device.clone())?);
     let vfs = Vec::new();
-    Ok(VfioDevice::new(dev.to_string(), f, vfs, msi_sender, mem))
+    Ok(VfioDevice::new(dev.to_string(), f, vfs, msi_sender, mem)?)
 }
