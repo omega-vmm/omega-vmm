@@ -13,6 +13,7 @@ mod syndrome;
 mod vcpu;
 
 use crate::Memory;
+use crate::descriptor_limit;
 use crate::failures::Failures;
 use anyhow::{Result, ensure};
 use event::eventfd::EventFd;
@@ -113,7 +114,7 @@ impl crate::Vm for Vm {
             version >= MACOS,
             "macOS {version}: guests need the interrupt controller of macOS {MACOS}"
         );
-        host::raise_descriptor_limit()?;
+        descriptor_limit::raise(host::descriptors_max()?)?;
         let vcpus = get(ffi::hv_vm_get_max_vcpu_count, "the most vCPUs")?;
         ensure!(
             u32::from(topology.count()) <= vcpus,
