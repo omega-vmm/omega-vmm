@@ -15,14 +15,16 @@ use pci::dma::InFlight;
 use seccomp::Thread;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
-    VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_ID_BYTES, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
-    VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
-    VIRTIO_BLK_T_OUT, virtio_blk_config,
+    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_F_WRITE_ZEROES, VIRTIO_BLK_ID_BYTES,
+    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_DISCARD,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_WRITE_ZEROES, VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP, virtio_blk_config,
 };
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_spec::features::bit;
@@ -32,6 +34,12 @@ pub(super) const QUEUE_SIZE: u16 = 128;
 pub(super) const FEATURES: u64 = bit(VIRTIO_BLK_F_FLUSH) | bit(VIRTIO_BLK_F_SEG_MAX);
 const SECTOR: u64 = disk_io::SECTOR as u64;
 const HEADER: u64 = 16;
+/// `struct virtio_blk_discard_write_zeroes`. A request has one.
+const SEGMENT: usize = 16;
+/// The most sectors to free or zero at once, as a reset waits for it: 1 GiB,
+/// and 64 MiB, which may have to be written.
+pub(super) const DISCARD_MAX: u32 = 1 << 21;
+pub(super) const ZERO_MAX: u32 = 1 << 17;
 /// Requests started before those done complete, so that the driver has some to
 /// go on with.
 const BATCH: usize = 8;
@@ -73,6 +81,8 @@ struct RequestCounts {
     reads: Histogram,
     writes: Histogram,
     flushes: Histogram,
+    discards: Histogram,
+    zeroings: Histogram,
     read_bytes: Counter,
     written_bytes: Counter,
     /// Requests the disk failed.
@@ -88,6 +98,8 @@ impl RequestCounts {
             Op::Read(_) => (&self.reads, Some(&self.read_bytes)),
             Op::Write(_) => (&self.writes, Some(&self.written_bytes)),
             Op::Flush => (&self.flushes, None),
+            Op::Discard { .. } => (&self.discards, None),
+            Op::Zero { .. } => (&self.zeroings, None),
         };
         durations.record(duration);
         if !ok {
@@ -106,6 +118,8 @@ struct Disk {
     bytes: u64,
     /// What the offset and length of a request must be a multiple of.
     block: u32,
+    /// The bytes that are freed together, if any are.
+    freed: Option<u32>,
     serial: [u8; VIRTIO_BLK_ID_BYTES as usize],
 }
 
@@ -130,19 +144,28 @@ impl Blk {
         } else {
             disk_io::SECTOR
         };
-        let disk = Disk {
-            bytes: len / u64::from(block) * u64::from(block),
-            block,
-            file: Arc::new(file),
-            readonly: config.readonly,
-            serial,
-        };
         let rings: Vec<_> = (0..config.queues)
             .map(|_| {
                 let ring = Ring::new(QUEUE_SIZE).map_err(explain)?;
                 Ok(Arc::new(Mutex::new(ring)))
             })
             .collect::<io::Result<_>>()?;
+        let file = Arc::new(file);
+        let can_free = |ring: &Arc<Mutex<Ring>>| ring.lock().unwrap().can_free(&file, len);
+        let freed = if !config.readonly && rings.first().is_some_and(can_free) {
+            let together = u32::try_from(file.metadata()?.blksize()).unwrap_or(block);
+            Some(together.max(block))
+        } else {
+            None
+        };
+        let disk = Disk {
+            bytes: len / u64::from(block) * u64::from(block),
+            block,
+            freed,
+            file,
+            readonly: config.readonly,
+            serial,
+        };
         Ok(Self {
             disk,
             counts: rings.iter().map(|_| Arc::default()).collect(),
@@ -170,6 +193,12 @@ impl VirtioDevice for Blk {
         let mut f = FEATURES;
         if self.config.readonly {
             f |= bit(VIRTIO_BLK_F_RO);
+        } else {
+            // The device writes the zeroes if the disk has no other way.
+            f |= bit(VIRTIO_BLK_F_WRITE_ZEROES);
+        }
+        if self.disk.freed.is_some() {
+            f |= bit(VIRTIO_BLK_F_DISCARD);
         }
         if self.config.direct {
             f |= bit(VIRTIO_BLK_F_BLK_SIZE);
@@ -185,13 +214,23 @@ impl VirtioDevice for Blk {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        let config = virtio_blk_config {
+        let mut config = virtio_blk_config {
             capacity: (self.disk.bytes / SECTOR).to_le(),
             seg_max: u32::from(QUEUE_SIZE - 2).to_le(),
             blk_size: self.disk.block.to_le(),
             num_queues: (self.queue_max_sizes.len() as u16).to_le(),
             ..Default::default()
         };
+        if let Some(together) = self.disk.freed {
+            config.max_discard_sectors = DISCARD_MAX.to_le();
+            config.max_discard_seg = 1_u32.to_le();
+            config.discard_sector_alignment = (together / disk_io::SECTOR).to_le();
+            config.write_zeroes_may_unmap = 1;
+        }
+        if !self.config.readonly {
+            config.max_write_zeroes_sectors = ZERO_MAX.to_le();
+            config.max_write_zeroes_seg = 1_u32.to_le();
+        }
         read(config.as_bytes(), offset, data);
     }
 
@@ -209,6 +248,7 @@ impl VirtioDevice for Blk {
             let requests = Requests {
                 vq,
                 disk: self.disk.clone(),
+                features,
                 durable,
                 ring: Arc::clone(ring),
                 slots: Vec::new(),
@@ -241,6 +281,8 @@ impl VirtioDevice for Blk {
         push(name, "op", "read", durations(|c| &c.reads));
         push(name, "op", "write", durations(|c| &c.writes));
         push(name, "op", "flush", durations(|c| &c.flushes));
+        push(name, "op", "discard", durations(|c| &c.discards));
+        push(name, "op", "write_zeroes", durations(|c| &c.zeroings));
         let name = "virtio_blk_bytes_total";
         push(name, "op", "read", total(|c| &c.read_bytes));
         push(name, "op", "write", total(|c| &c.written_bytes));
@@ -269,6 +311,8 @@ struct Slot {
 struct Requests {
     vq: Virtqueue,
     disk: Disk,
+    /// Those the driver accepted.
+    features: u64,
     /// Every write is on the disk itself once it completes.
     durable: bool,
     ring: Arc<Mutex<Ring>>,
@@ -347,6 +391,7 @@ impl Requests {
         let Self {
             vq,
             disk,
+            features,
             durable,
             ring,
             slots,
@@ -359,7 +404,7 @@ impl Requests {
         let any = vq.serve(BATCH, |vq, chain| {
             started += 1;
             let now = *now.get_or_insert_with(Instant::now);
-            let Some(slot) = disk.start(vq, &chain, now, counts)? else {
+            let Some(slot) = disk.start(vq, &chain, *features, now, counts)? else {
                 done += 1;
                 return Ok(());
             };
@@ -453,6 +498,7 @@ impl Disk {
         &self,
         vq: &mut Virtqueue,
         chain: &DescriptorChain,
+        features: u64,
         started: Instant,
         counts: &RequestCounts,
     ) -> Result<Option<Slot>, Broken> {
@@ -474,21 +520,27 @@ impl Disk {
         let sector = u64::from_le_bytes(h[8..].try_into().unwrap());
         let readable = chain.readable_len();
         let writable = chain.writable_len() - 1;
+        // One with no guest memory to read or write.
+        let slot = |vq: &Virtqueue, op| Slot {
+            op,
+            head: chain.head,
+            status,
+            used: 1,
+            len: 0,
+            iovecs: IoVecs::default(),
+            _io: vq.mem.begin(),
+            started,
+        };
         let (write, len) = match kind {
             VIRTIO_BLK_T_IN => (false, writable),
             VIRTIO_BLK_T_OUT => (true, readable - HEADER),
-            VIRTIO_BLK_T_FLUSH => {
-                let slot = Slot {
-                    op: Op::Flush,
-                    head: chain.head,
-                    status,
-                    used: 1,
-                    len: 0,
-                    iovecs: IoVecs::default(),
-                    _io: vq.mem.begin(),
-                    started,
+            VIRTIO_BLK_T_FLUSH => return Ok(Some(slot(vq, Op::Flush))),
+            VIRTIO_BLK_T_DISCARD | VIRTIO_BLK_T_WRITE_ZEROES => {
+                return match self.range(vq, chain, kind, features) {
+                    Ok(Some(op)) => Ok(Some(slot(vq, op))),
+                    Ok(None) => done(vq, VIRTIO_BLK_S_OK, 1),
+                    Err(status) => done(vq, status, 1),
                 };
-                return Ok(Some(slot));
             }
             VIRTIO_BLK_T_GET_ID => {
                 let id = &self.serial[..self.serial.len().min(writable as usize)];
@@ -499,13 +551,11 @@ impl Disk {
             }
             _ => return done(vq, VIRTIO_BLK_S_UNSUPP, 1),
         };
-        let end = sector.checked_mul(SECTOR).and_then(|s| s.checked_add(len));
-        if !len.is_multiple_of(SECTOR)
-            || end.is_none_or(|e| e > self.bytes)
-            || (write && self.readonly)
-        {
+        let refused = !len.is_multiple_of(SECTOR) || write && self.readonly;
+        let offset = self.offset(sector, len).filter(|_| !refused);
+        let Some(offset) = offset else {
             return done(vq, VIRTIO_BLK_S_IOERR, 1);
-        }
+        };
         let io = vq.mem.begin();
         let mut iovecs = IoVecs::default();
         let mapped = if write {
@@ -521,7 +571,6 @@ impl Disk {
         if len == 0 {
             return done(vq, VIRTIO_BLK_S_OK, 1);
         }
-        let offset = sector * SECTOR;
         let (op, used) = if write {
             (Op::Write(offset), 1)
         } else {
@@ -537,6 +586,56 @@ impl Disk {
             _io: io,
             started,
         }))
+    }
+
+    /// Where in bytes `len` bytes from `sector` on start, if the disk has
+    /// them all.
+    fn offset(&self, sector: u64, len: u64) -> Option<u64> {
+        let offset = sector.checked_mul(SECTOR)?;
+        (offset.checked_add(len)? <= self.bytes).then_some(offset)
+    }
+
+    /// What the discard or write zeroes request in `chain` has the ring do,
+    /// if anything, or the status it fails with.
+    fn range(
+        &self,
+        vq: &Virtqueue,
+        chain: &DescriptorChain,
+        kind: u32,
+        features: u64,
+    ) -> Result<Option<Op>, u32> {
+        let (feature, known, max) = if kind == VIRTIO_BLK_T_DISCARD {
+            (VIRTIO_BLK_F_DISCARD, 0, DISCARD_MAX)
+        } else {
+            let unmap = VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP;
+            (VIRTIO_BLK_F_WRITE_ZEROES, unmap, ZERO_MAX)
+        };
+        if features & bit(feature) == 0 {
+            return Err(VIRTIO_BLK_S_UNSUPP);
+        }
+        let mut segment = [0; SEGMENT];
+        if chain.readable_len() != HEADER + SEGMENT as u64
+            || vq.read(chain, HEADER, &mut segment).is_err()
+        {
+            return Err(VIRTIO_BLK_S_IOERR);
+        }
+        let sector = u64::from_le_bytes(segment[..8].try_into().unwrap());
+        let sectors = u32::from_le_bytes(segment[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(segment[12..].try_into().unwrap());
+        if flags & !known != 0 {
+            return Err(VIRTIO_BLK_S_UNSUPP);
+        }
+        let len = u64::from(sectors) * SECTOR;
+        let offset = self.offset(sector, len).filter(|_| sectors <= max);
+        let offset = offset.ok_or(VIRTIO_BLK_S_IOERR)?;
+        Ok(if len == 0 {
+            None
+        } else if kind == VIRTIO_BLK_T_DISCARD {
+            Some(Op::Discard { offset, len })
+        } else {
+            let free = flags != 0;
+            Some(Op::Zero { offset, len, free })
+        })
     }
 }
 

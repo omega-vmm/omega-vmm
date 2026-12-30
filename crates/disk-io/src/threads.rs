@@ -1,6 +1,6 @@
 //! Threads that each do one request at a time, for want of an `io_uring`.
 
-use crate::{Op, SECTOR};
+use crate::{Op, SECTOR, zeroes};
 use event::eventfd::{EFD_NONBLOCK, EventFd};
 use libc::iovec;
 use log::warn;
@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -107,6 +108,13 @@ impl Ring {
             ring.threads.push(thread);
         }
         Ok(ring)
+    }
+
+    /// Whether a discard frees blocks of `file`, of `len` bytes: asks for
+    /// those past its end.
+    pub fn can_free(&mut self, file: &Arc<File>, len: u64) -> bool {
+        let block = file.metadata().map_or(1, |m| m.blksize().max(1));
+        punch(file, len.next_multiple_of(block), block).is_ok()
     }
 
     /// Queues request `at`, for `submit` to start.
@@ -219,6 +227,30 @@ impl Job {
                 Ok(n)
             }
             Op::Flush => flush(&self.file).map(|()| 0),
+            Op::Discard { offset, len } => {
+                let (start, end) = whole_blocks(&self.file, offset, len)?;
+                if start < end
+                    && let Err(e) = punch(&self.file, start, end - start)
+                    && !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL))
+                {
+                    return Err(e);
+                }
+                Ok(0)
+            }
+            Op::Zero { offset, len, free } => {
+                let last = offset + len;
+                let (start, end) = whole_blocks(&self.file, offset, len)?;
+                if free && start < end && punch(&self.file, start, end - start).is_ok() {
+                    zero(&self.file, offset, start)?;
+                    zero(&self.file, end, last)?;
+                } else {
+                    zero(&self.file, offset, last)?;
+                }
+                if self.durable {
+                    flush(&self.file)?;
+                }
+                Ok(0)
+            }
         }
     }
 
@@ -249,6 +281,51 @@ impl Job {
 type Transfer = unsafe extern "C" fn(libc::c_int, *const iovec, libc::c_int) -> libc::ssize_t;
 type TransferAt =
     unsafe extern "C" fn(libc::c_int, *const iovec, libc::c_int, libc::off_t) -> libc::ssize_t;
+
+/// The blocks of `file` wholly in a range, the only ones to be freed: where
+/// they start and end.
+fn whole_blocks(file: &File, offset: u64, len: u64) -> io::Result<(u64, u64)> {
+    let block = file.metadata()?.blksize().max(1);
+    let end = offset + len;
+    Ok((offset.next_multiple_of(block), end / block * block))
+}
+
+/// Frees blocks of `file`, which then read as zeroes.
+fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let signed = |n| i64::try_from(n).map_err(|_| io::ErrorKind::InvalidInput);
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: signed(offset)?,
+        fp_length: signed(len)?,
+    };
+    // SAFETY: F_PUNCHHOLE reads a `fpunchhole_t`.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &raw const hole) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Writes zeroes to `file` from `at` to `end`.
+fn zero(file: &File, mut at: u64, end: u64) -> io::Result<()> {
+    while at < end {
+        let (data, n) = zeroes(end - at);
+        let offset = i64::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: there are `n` bytes at `data`.
+        let written = unsafe { libc::pwrite(file.as_raw_fd(), data.cast(), n, offset) };
+        match u64::try_from(written) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => at += n,
+            Err(_) => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Has the disk itself keep what was written: `fsync` leaves it in the
 /// disk's cache, but is all that some file systems have.

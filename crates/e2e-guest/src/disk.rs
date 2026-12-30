@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use pci_testing::pattern;
 use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -45,6 +47,27 @@ pub fn roundtrip(dev: &Path, seed: u64) -> Result<()> {
         "unaligned write differs"
     );
     ok("5 sectors at sector 7");
+    Ok(())
+}
+
+/// Has the driver zero `len` bytes of block device `dev` at `offset`, and
+/// free them if `free`: without a request of the device's for it, the first
+/// writes them and the second fails.
+pub fn zero(dev: &Path, offset: i64, len: i64, free: bool) -> Result<()> {
+    let disk = OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .with_context(|| dev.display().to_string())?;
+    let mode = libc::FALLOC_FL_KEEP_SIZE
+        | if free {
+            libc::FALLOC_FL_PUNCH_HOLE
+        } else {
+            libc::FALLOC_FL_ZERO_RANGE
+        };
+    // SAFETY: fallocate takes no pointers.
+    if unsafe { libc::fallocate(disk.as_raw_fd(), mode, offset, len) } < 0 {
+        return Err(io::Error::last_os_error()).context("fallocate");
+    }
     Ok(())
 }
 

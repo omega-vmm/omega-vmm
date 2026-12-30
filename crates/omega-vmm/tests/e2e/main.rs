@@ -8,6 +8,7 @@ use guest_client::{Start, Status, User};
 use pci_testing::pattern;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
 use std::process::Command;
@@ -149,6 +150,65 @@ fn disk_behind_an_iommu() {
         r#"virtio_queue_used_total{device="disk "#,
         r#"virtio_queue_interrupts_total{device="disk "#,
     ]);
+    vm.power_off();
+}
+
+/// What the guest discards or zeroes is freed on the host, if it may be, and
+/// nothing else changes.
+#[test]
+fn disk_blocks_are_freed() {
+    const MIB: usize = 1 << 20;
+    const LEN: usize = 2 * MIB;
+    let mut want = vec![0xa5; 16 * MIB];
+    let image = TempFile::new().unwrap();
+    image.as_file().write_all(&want).unwrap();
+    let vm = Vm::boot(&disk(&image, "vmm0"));
+    let dev = vm.sh(&format!("basename {}", find(&vm, "vmm0")));
+    let blocks = || {
+        image.as_file().sync_all().unwrap();
+        image.as_file().metadata().unwrap().blocks() * 512
+    };
+    // From the middle of a block to the middle of another, but for a discard.
+    for (at, frees, command) in [
+        (
+            2 * MIB,
+            true,
+            format!("blkdiscard -o {} -l {LEN} /dev/{dev}", 2 * MIB),
+        ),
+        (
+            6 * MIB + 512,
+            true,
+            format!("e2e-guest zero /dev/{dev} {} {LEN} --free", 6 * MIB + 512),
+        ),
+        (
+            10 * MIB + 512,
+            false,
+            format!("e2e-guest zero /dev/{dev} {} {LEN}", 10 * MIB + 512),
+        ),
+    ] {
+        let before = blocks();
+        vm.sh(&command);
+        let freed = before.saturating_sub(blocks());
+        // The file system may need a block to keep track.
+        let whole = LEN as u64 - 16384..=LEN as u64;
+        assert!(
+            if frees {
+                whole.contains(&freed)
+            } else {
+                freed == 0
+            },
+            "{command}: {freed}"
+        );
+        let data = fs::read(image.as_path()).unwrap();
+        if command.starts_with("blkdiscard") {
+            // What a discard leaves is undefined.
+            want[at..at + LEN].copy_from_slice(&data[at..at + LEN]);
+        } else {
+            want[at..at + LEN].fill(0);
+        }
+        assert!(data == want, "{command}: the rest of the disk changed");
+    }
+    vm.assert_counted(&[r#"op="discard"} "#, r#"op="write_zeroes"} "#]);
     vm.power_off();
 }
 
