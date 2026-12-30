@@ -1,6 +1,7 @@
 //! Changes to what is in the hierarchy's slots while the guest runs.
 
 use crate::api::Vmm;
+use crate::device_factory::NO_IOMMU;
 use crate::fabric::Error;
 use anyhow::anyhow;
 use pci::config_space::PortType;
@@ -19,6 +20,9 @@ impl Vmm {
         dev.give_macs();
         self.fabric.check_ids(std::slice::from_ref(&dev))?;
         self.host.check(&dev)?;
+        if dev.bypasses_iommu() && self.fabric.behind_iommu(id) {
+            return Err(Error::Invalid(anyhow!("{id}: {NO_IOMMU}")));
+        }
         if dev.maps_memory() && !self.factory.shares_memory() {
             let e = anyhow!("{dev}: it maps the guest's memory, which takes --shared-memory");
             return Err(Error::Invalid(e));

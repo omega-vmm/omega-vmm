@@ -341,6 +341,14 @@ impl Fabric {
         device.ok_or_else(|| Error::Empty(id.into()))
     }
 
+    /// Whether the IOMMU translates DMA from port `id`.
+    pub(crate) fn behind_iommu(&self, id: &str) -> bool {
+        self.config().iter().any(|dev| {
+            matches!(dev, vm_config::Device::RootPort(rp) if rp.iommu)
+                && dev.port_ids().iter().any(|port| port == id)
+        })
+    }
+
     /// Checks that `devices` add no port of an ID there is.
     pub(crate) fn check_ids(&self, devices: &[vm_config::Device]) -> anyhow::Result<()> {
         let mut ids: BTreeSet<String> = self.ports().into_iter().map(|p| p.id).collect();
@@ -464,14 +472,32 @@ mod tests {
         mem: &GuestMemoryMmap,
         doorbells: Arc<dyn Doorbells>,
     ) -> Arc<Fabric> {
+        try_boot(pci, mem, doorbells).unwrap()
+    }
+
+    fn try_boot(
+        pci: serde_json::Value,
+        mem: &GuestMemoryMmap,
+        doorbells: Arc<dyn Doorbells>,
+    ) -> anyhow::Result<Arc<Fabric>> {
         let fabric = Fabric::new(Arch::MAP.ecam, machine::mmio64(46), doorbells);
         let (msi_sender, mem) = (recording_msi_sender().0, mem.clone());
         let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
         let pci = serde_json::from_value(pci).unwrap();
-        fabric
-            .boot(&factory, pci, vm_config::Iommu::Virtio)
-            .unwrap();
-        fabric
+        fabric.boot(&factory, pci, vm_config::Iommu::Virtio)?;
+        Ok(fabric)
+    }
+
+    #[test]
+    fn no_fs_boots_behind_an_iommu() {
+        let fs = json!({"type": "fs", "socket": "/none.sock", "tag": "share"});
+        let switch = json!({"type": "switch", "id": "sw0", "ports": [fs]});
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        for device in [fs, switch] {
+            let pci = json!([{"type": "root_port", "id": "rp0", "iommu": true, "device": device}]);
+            let refused = try_boot(pci, &mem, Arc::new(())).unwrap_err().to_string();
+            assert!(refused.contains("would bypass the IOMMU"), "{refused}");
+        }
     }
 
     /// Where the function's first capability is, a port's PCI Express one.

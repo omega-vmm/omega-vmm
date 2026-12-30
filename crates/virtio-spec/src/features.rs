@@ -13,8 +13,8 @@ use virtio_bindings::virtio_config::{
     VIRTIO_F_SR_IOV, VIRTIO_F_VERSION_1,
 };
 use virtio_bindings::virtio_ids::{
-    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_IOMMU, VIRTIO_ID_NET, VIRTIO_ID_RNG,
-    VIRTIO_ID_VSOCK,
+    VIRTIO_ID_BLOCK, VIRTIO_ID_CONSOLE, VIRTIO_ID_FS, VIRTIO_ID_IOMMU, VIRTIO_ID_NET,
+    VIRTIO_ID_RNG, VIRTIO_ID_VSOCK,
 };
 use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, VIRTIO_NET_F_CTRL_MAC_ADDR,
@@ -188,6 +188,12 @@ pub const CONSOLE: Type = Type {
     needs: &[],
 };
 
+/// 5.11.3: `NOTIFICATION`.
+pub const FS: Type = Type {
+    defined: bits(&[0]),
+    needs: &[],
+};
+
 /// 5.13.3: `INPUT_RANGE` to `BYPASS_CONFIG`.
 pub const IOMMU: Type = Type {
     defined: bits(&[0, 1, 2, 3, 4, 5, 6]),
@@ -212,6 +218,7 @@ pub fn of(id: u16) -> Type {
         VIRTIO_ID_NET => NET,
         VIRTIO_ID_BLOCK => BLK,
         VIRTIO_ID_CONSOLE => CONSOLE,
+        VIRTIO_ID_FS => FS,
         VIRTIO_ID_IOMMU => IOMMU,
         VIRTIO_ID_RNG => RNG,
         VIRTIO_ID_VSOCK => VSOCK,

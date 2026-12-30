@@ -3,6 +3,7 @@ virtio_pci
 virtio_blk
 virtio_net
 virtio-rng
+virtiofs
 irqbypass
 vfio_pci
 vmw_vsock_virtio_transport

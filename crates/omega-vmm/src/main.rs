@@ -10,9 +10,9 @@ use vm_config::{self, Cpus, DEFAULT_CMDLINE, DEFAULT_CPUS, DEFAULT_MEMORY, Iommu
 
 /// Boot Linux with a PCI Express hierarchy: devices on links, over vfio-user
 /// or bound to vfio-pci on this host, and the VMM's own virtio-net,
-/// virtio-blk, virtio-rng and virtio-vsock. The guest is of this machine's
-/// architecture, x86-64 or arm64, and runs on KVM, or on macOS 15's
-/// Hypervisor.framework.
+/// virtio-blk, virtio-rng and virtio-vsock, and virtio-fs over vhost-user.
+/// The guest is of this machine's architecture, x86-64 or arm64, and runs on
+/// KVM, or on macOS 15's Hypervisor.framework.
 ///
 /// Every root port and switch downstream port is a hot-plug slot, which
 /// omega-remote can plug a device into or unplug one from.
@@ -40,7 +40,7 @@ struct Args {
         long,
         value_name = "FILE",
         conflicts_with_all = ["kernel", "initramfs", "cmdline", "memory", "shared_memory", "cpus",
-                              "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio"]
+                              "nested", "numa", "iommu", "root_ports", "switches", "pcie_link", "vfio_user", "vfio", "fs"]
     )]
     config: Option<PathBuf>,
     /// A bzImage; or for arm64 an Image, as it is, which starts soonest, gzip
@@ -56,9 +56,10 @@ struct Args {
     /// instead.
     #[arg(long, value_name = "SIZE", default_value_t = DEFAULT_MEMORY, conflicts_with = "numa")]
     memory: Size,
-    /// On Linux, let omega-remote plug in vfio-user and VFIO devices, which
-    /// map the guest's memory. The host's kernel by default gives such memory no
-    /// huge pages; a VM that starts with such a device has it anyway.
+    /// On Linux, let omega-remote plug in vfio-user, VFIO and virtio-fs
+    /// devices, which map the guest's memory. The host's kernel by default
+    /// gives such memory no huge pages; a VM that starts with such a device
+    /// has it anyway.
     #[arg(long)]
     shared_memory: bool,
     /// N cores, or a topology: vCPU n is thread n % threads of its core,

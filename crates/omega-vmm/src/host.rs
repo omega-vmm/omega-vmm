@@ -11,12 +11,13 @@ use machine::Topology as _;
 use seccomp::Seccomp;
 use vm_config::Wire;
 
-pub(crate) const NO_VFIO: &str = "vfio-user and VFIO devices need Linux";
+pub(crate) const NO_VFIO: &str = "VFIO, vfio-user and virtio-fs devices need Linux";
 
 /// What a host can do for a VM.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Features {
-    /// VFIO and vfio-user devices, for which alone RAM can be shared.
+    /// VFIO, vfio-user and vhost-user devices, for which alone RAM can be
+    /// shared.
     vfio: bool,
     taps: bool,
     seccomp: bool,
@@ -142,7 +143,7 @@ mod tests {
         const INTEL: &str = "--iommu intel is for x86-64 guests; use --iommu virtio";
         const DIES: &str = "dies=2,cores=2: \
                             an arm64 guest cannot be told of dies; use sockets=N";
-        const SHARED: &str = "--shared-memory: vfio-user and VFIO devices need Linux";
+        const SHARED: &str = "--shared-memory: VFIO, vfio-user and virtio-fs devices need Linux";
         let refused = |why: [Option<&str>; 3]| why.map(|w| w.map(str::to_owned));
         let say = |asked| said(&asked, Seccomp::Off);
 
@@ -164,11 +165,13 @@ mod tests {
         const TAP: &str = "macOS has no taps: give a network device a socket";
         let vfio = json!({"type": "vfio", "device": "0000:01:00.0"});
         let user = json!({"type": "vfio_user", "socket": "/a.sock"});
+        let fs = json!({"type": "fs", "socket": "/a.sock", "tag": "share"});
         let tap = json!({"type": "net", "tap": "tap0"});
         let socket = json!({"type": "net", "socket": "/a.sock"});
         for (device, why) in [
             (vfio, Some(format!("VFIO 0000:01:00.0: {NO_VFIO}"))),
             (user, Some(format!("vfio-user /a.sock: {NO_VFIO}"))),
+            (fs, Some(format!("fs share on /a.sock: {NO_VFIO}"))),
             (tap, Some(TAP.to_owned())),
             (socket, None),
         ] {

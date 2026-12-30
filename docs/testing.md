@@ -34,5 +34,8 @@ Use `vm.wait` for what the guest does in its own time, never a sleep.
 `cargo test` leaves them out. `cargo xtask e2e` builds what they need and
 runs them; what follows it chooses among them, as after `cargo test --`.
 
+On Linux those of virtio-fs run `/usr/libexec/virtiofsd`, of the package
+`virtiofsd`, which Debian 13 and Ubuntu 24.04 have.
+
 A test that fails prints what it did, then the guest's console with
 omega-vmm's log, which is also in `build/e2e/`.

@@ -188,19 +188,24 @@ mod tests {
     }
 
     fn setup_on(host: Features) -> Vmm {
+        setup_with(host, false)
+    }
+
+    /// The first port's devices are behind an IOMMU if `iommu`.
+    fn setup_with(host: Features, iommu: bool) -> Vmm {
         let mem = vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let fabric = Fabric::new(Arch::MAP.ecam, machine::mmio64(46), Arc::new(()));
         let msi_sender = recording_msi_sender().0;
         let factory = DeviceFactory::new(&fabric, &Arch::MAP, msi_sender, mem, Seccomp::On, 1);
-        let rp = |id: &str| {
+        let rp = |id: &str, iommu| {
             vm_config::Device::RootPort(RootPort {
                 id: id.into(),
-                iommu: false,
+                iommu,
                 numa: 0,
                 device: None,
             })
         };
-        let pci = vec![rp("rp0"), rp("rp1")];
+        let pci = vec![rp("rp0", iommu), rp("rp1", false)];
         fabric.boot(&factory, pci, Iommu::Virtio).unwrap();
         let vm = vm_config::Vm {
             kernel: "bzImage".into(),
@@ -288,6 +293,30 @@ mod tests {
         assert_eq!(body["error"], "rp0 is occupied: unplug its device first");
         let (_, device) = handle(&vmm, "GET", "/v1/ports/rp0/device", "");
         assert_eq!(device, switch("old"));
+    }
+
+    /// Nor, wherever it is, does it start one: its server is not there.
+    #[test]
+    fn no_fs_goes_behind_an_iommu() {
+        let vmm = setup_with(Features::linux::<Arch>(), true);
+        let fs = json!({"type": "fs", "socket": "/none.sock", "tag": "share"});
+        let switch = |id, dev: &Value| json!({"type": "switch", "id": id, "ports": [dev, null]});
+        let put = |port: &str, dev: &Value| {
+            let url = format!("/v1/ports/{port}/device");
+            let (code, body) = handle(&vmm, "PUT", &url, &dev.to_string());
+            (code, body["error"].as_str().unwrap_or_default().to_owned())
+        };
+        let refused = |port, dev: &Value, why| {
+            let (code, error) = put(port, dev);
+            assert_eq!(code, 400);
+            assert!(error.contains(why), "{port}: {error}");
+        };
+        refused("rp0", &fs, "would bypass the IOMMU");
+        refused("rp0", &switch("sw0", &fs), "would bypass the IOMMU");
+        assert_eq!(put("rp0", &switch("sw0", &Value::Null)).0, 201);
+        refused("sw0.1", &fs, "would bypass the IOMMU");
+        // Its memory is not shared.
+        refused("rp1", &fs, "takes --shared-memory");
     }
 
     #[test]

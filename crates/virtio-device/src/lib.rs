@@ -7,6 +7,8 @@
 mod blk;
 mod console;
 mod device;
+#[cfg(target_os = "linux")]
+mod fs;
 mod interrupt;
 mod iommu;
 mod net;

@@ -17,7 +17,7 @@ jobs:
       - name: Host packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q $(cat apt-requirements.txt)
+          sudo apt-get install -y -q $(cat apt-requirements.txt) virtiofsd
       - name: KVM access, and taps for the guests
         run: tools/enable-kvm.sh && tools/tap-pair.sh
       - uses: actions/cache@v4

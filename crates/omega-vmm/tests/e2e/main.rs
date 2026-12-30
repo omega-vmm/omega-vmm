@@ -11,9 +11,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::Child;
 use std::process::Command;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vm::{Vm, build};
 use vmm_sys_util::tempdir::TempDir;
 use vmm_sys_util::tempfile::TempFile;
@@ -232,6 +236,117 @@ fn rng() {
     vm.wait(&format!("! grep '^virtio_rng' {CURRENT}"));
     vm.remote("plug rp1 --rng").unwrap();
     check();
+    vm.power_off();
+}
+
+/// virtiofsd, serving the directory `share` in `dir` to one VM.
+#[cfg(target_os = "linux")]
+struct Virtiofsd {
+    process: Child,
+    dir: TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl Virtiofsd {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let (share, socket) = (dir.as_path().join("share"), dir.as_path().join("fs"));
+        fs::create_dir_all(&share).unwrap();
+        // It takes root to confine itself.
+        let process = Command::new("/usr/libexec/virtiofsd")
+            .args(["--sandbox", "none", "--socket-path"])
+            .arg(&socket)
+            .arg("--shared-dir")
+            .arg(share)
+            .spawn()
+            .expect("virtiofsd, of the package of that name");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "virtiofsd does not listen");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self { process, dir }
+    }
+
+    fn flag(&self) -> String {
+        let socket = self.dir.as_path().join("fs");
+        format!("--fs socket={},tag=share", socket.display())
+    }
+
+    /// Mounts it once the guest has it, and copies a file from the host's
+    /// side of it to the guest's, and back, each larger than a request.
+    #[track_caller]
+    fn check(&self, vm: &Vm) {
+        let share = self.dir.as_path().join("share");
+        let data = pattern(3, 4 << 20);
+        fs::write(share.join("host"), &data).unwrap();
+        vm.wait("mkdir -p /tmp/share && mount -t virtiofs share /tmp/share");
+        vm.sh("cd /tmp/share && cp host /tmp/copy && mkdir dir && cp /tmp/copy dir/guest && sync");
+        let back = fs::read(share.join("dir/guest")).unwrap();
+        assert!(back == data, "{} bytes back, or others", back.len());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Virtiofsd {
+    fn drop(&mut self) {
+        // It ends by itself once its VM has.
+        drop(self.process.kill());
+        drop(self.process.wait());
+    }
+}
+
+/// On the root bus, where nothing is plugged in; the same server goes on
+/// after a reboot.
+#[cfg(target_os = "linux")]
+#[test]
+fn virtio_fs() {
+    let server = Virtiofsd::new();
+    let mut vm = Vm::boot_to_reboot(&format!("--cpus 2 {}", server.flag()));
+    server.check(&vm);
+    let boot = vm.agent.boot_id().unwrap();
+    vm.stop("reboot");
+    vm.wait_boot(&boot);
+    vm.sh("mkdir -p /tmp/share && mount -t virtiofs share /tmp/share");
+    vm.sh("cd /tmp/share && cmp host dir/guest && rm -r dir");
+    vm.sh("umount /tmp/share");
+    server.check(&vm);
+    vm.power_off();
+}
+
+/// One is unplugged, and the server of the next dies: that has to be
+/// unplugged too, as Linux does nothing about a device that needs a reset.
+#[cfg(target_os = "linux")]
+#[test]
+fn virtio_fs_comes_and_goes() {
+    const GONE: &str = "! test -e /sys/bus/pci/devices/0000:01:00.0";
+    let vm = Vm::boot("--shared-memory --root-port id=rp0");
+    let plug = || {
+        let server = Virtiofsd::new();
+        vm.remote(&format!("plug rp0 {}", server.flag())).unwrap();
+        server.check(&vm);
+        server
+    };
+    let server = plug();
+    vm.sh("umount /tmp/share");
+    vm.remote("unplug rp0").unwrap();
+    vm.wait(GONE);
+    drop(server);
+
+    drop(plug());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let needs_reset = r#"virtio_device_needs_reset_total{device="fs share"} 1"#;
+    while !vm.metrics().contains(needs_reset) {
+        assert!(Instant::now() < deadline, "it has noticed nothing");
+        thread::sleep(Duration::from_millis(10));
+    }
+    vm.remote("unplug rp0").unwrap();
+    vm.wait(GONE);
+    let error = vm.try_sh("ls /tmp/share").unwrap_err();
+    assert!(error.contains("not connected"), "{error}");
+    vm.sh("umount /tmp/share");
+
+    let _server = plug();
     vm.power_off();
 }
 
@@ -515,6 +630,7 @@ fn macos_refuses_what_it_lacks() {
     assert_refused("--shared-memory", "need Linux");
     assert_refused("--vfio device=0000:01:00.0", "need Linux");
     assert_refused("--vfio-user socket=/nonexistent", "need Linux");
+    assert_refused("--fs socket=/nonexistent,tag=share", "need Linux");
     assert_refused("--net tap=tap0", "has no taps");
     assert_refused("--seccomp on", "no system call filters");
     assert_refused("--seccomp log", "no system call filters");
@@ -585,8 +701,7 @@ fn nested_guests_have_disks() {
 #[ignore = "needs a host that allows nesting: cargo xtask e2e nested"]
 fn nested_guest_passes_all_tests() {
     let mut vm = boot_nesting("--cpus 4 --memory 6G");
-    vm.agent
-        .set_timeout(Some(std::time::Duration::from_mins(10)));
+    vm.agent.set_timeout(Some(Duration::from_mins(10)));
     vm.sh("nested-suite >/dev/console 2>&1");
     vm.power_off();
 }
