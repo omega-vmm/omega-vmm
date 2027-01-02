@@ -124,6 +124,9 @@ const NW: u32 = 1;
 /// Read Completion Boundary of the Root Complex.
 const RCB: u64 = 64;
 
+/// The least Max Payload Size, which every function takes.
+pub const MIN_PAYLOAD: usize = 128;
+
 /// The fields of DW0, with which every TLP's header starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dw0 {
@@ -1023,20 +1026,23 @@ pub fn is_completion(tlp: &[u32]) -> bool {
         .is_some_and(|&dw0| Dw0::decode(dw0).ty == TYPE_CPL)
 }
 
-/// The completions with `data`, read from `addr`: one up to each Read
-/// Completion Boundary, or for no data, one with a DW of no meaning.
+/// The completions with `data`, read from `addr`: one up to each multiple of
+/// `max_payload`, which is one of the Read Completion Boundary, or for no
+/// data, one with a DW of no meaning.
 pub fn read_completions(
     completer: Bdf,
     requester: Bdf,
     tag: u8,
     addr: u64,
     data: &[u8],
+    max_payload: usize,
 ) -> Vec<Vec<u32>> {
+    let size = (max_payload as u64).max(RCB);
     let mut out = Vec::new();
     let mut at = 0;
     loop {
         let a = addr + at as u64;
-        let n = ((RCB - a % RCB) as usize).min(data.len() - at);
+        let n = ((size - a % size) as usize).min(data.len() - at);
         let cpl = Completion {
             completer,
             byte_count: (data.len() - at).max(1) as u16,

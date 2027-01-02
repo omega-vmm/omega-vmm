@@ -1,3 +1,4 @@
+use super::bridge::Bridge;
 use super::port::{Port, State};
 use super::root::RootComplex;
 use super::switch::Switch;
@@ -216,6 +217,20 @@ fn ari_forwarding_reaches_other_device_numbers() {
     write(&rc, root, cap + pcie::DEVCTL2, pcie::ARI_FORWARDING);
     // Forwarded now; the endpoint itself has no such function.
     assert_eq!(read(&rc, Bdf::new(1, 1, 0), 0), !0);
+}
+
+#[test]
+fn the_os_sets_the_payload_size_of_a_port() {
+    let mut port = Bridge::new(ROOT_PORT, PortType::RootPort, 1, None);
+    let cap = port.cfg.u32(spec::CAP_PTR) as u16;
+    assert_eq!(port.reg(pcie::DEVCAP) & 7, pcie::MPSS_512);
+    assert_eq!(port.routing().max_payload, 128);
+    // No more than it supports.
+    for (field, bytes) in [(1, 256), (2, 512), (5, 512), (0, 128)] {
+        let devctl = 0x2810_u32 | field << 5;
+        port.access(cap + pcie::DEVCTL, Access::Write(&devctl.to_le_bytes()));
+        assert_eq!(port.routing().max_payload, bytes, "{field}");
+    }
 }
 
 #[test]

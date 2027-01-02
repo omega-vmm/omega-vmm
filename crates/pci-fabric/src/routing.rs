@@ -103,14 +103,18 @@ pub struct Bridge {
     pub bus_master: bool,
     /// Whether ARI makes the device number part of the function number.
     pub ari: bool,
+    /// Max Payload Size, in bytes.
+    pub max_payload: usize,
 }
 
 /// Where a request from below goes.
 #[derive(Clone, Debug)]
 pub enum Destination {
     /// The Root Complex, which translates untranslated requests if `iommu`.
+    /// Its root port sends at most `max_payload` bytes in a completion.
     RootComplex {
         iommu: bool,
+        max_payload: usize,
     },
     Peer(Arc<dyn Peer>),
     UnsupportedRequest,
@@ -317,8 +321,11 @@ impl Routing {
             translated,
         };
         match self.devices().find(|p| p.has(link)) {
-            Some(p @ Node::Port { iommu, .. }) => match p.received(&req) {
-                Continue(_) => Destination::RootComplex { iommu: *iommu },
+            Some(p @ Node::Port { iommu, bridge, .. }) => match p.received(&req) {
+                Continue(_) => Destination::RootComplex {
+                    iommu: *iommu,
+                    max_payload: bridge.max_payload,
+                },
                 Break(d) => d,
             },
             _ => UR,

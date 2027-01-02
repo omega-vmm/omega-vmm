@@ -171,7 +171,8 @@ fn a_reset_ends_requests_and_holds_later_ones() {
             panic!("a second reset");
         };
         let (_, requester, tag) = Request::decode(&tlp).unwrap();
-        for cpl in tlp::read_completions(Bdf::new(1, 0, 0), requester, tag, 0x1000, &[7; 4]) {
+        let ep = Bdf::new(1, 0, 0);
+        for cpl in tlp::read_completions(ep, requester, tag, 0x1000, &[7; 4], 128) {
             Message::Tlp(cpl).write(&mut device).unwrap();
         }
         let cpl = after.join().unwrap().unwrap();

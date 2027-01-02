@@ -295,7 +295,7 @@ fn only_non_posted_requests_are_completed_with_ur() {
 fn a_completion_holds_whole_dws() {
     let (dev, root) = (Bdf::new(2, 0, 1), crate::ROOT);
     let data: Vec<u8> = (1..=5).collect();
-    let cpls = read_completions(root, dev, 1, 0x103d, &data);
+    let cpls = read_completions(root, dev, 1, 0x103d, &data, 64);
     let cpls: Vec<_> = (cpls.iter())
         .map(|c| Completion::decode(c).unwrap())
         .collect();
@@ -303,6 +303,27 @@ fn a_completion_holds_whole_dws() {
     assert_eq!(fields(&cpls[0]), (0x3d, 5, vec![0x0302_0100]));
     assert_eq!(fields(&cpls[1]), (0x40, 2, vec![0x0000_0504]));
     assert_eq!(cpls.len(), 2);
+}
+
+#[test]
+fn completions_end_at_multiples_of_the_payload_size() {
+    let (dev, root) = (Bdf::new(2, 0, 1), crate::ROOT);
+    let data: Vec<u8> = (0..600_u32).map(|n| n as u8).collect();
+    let cpls = read_completions(root, dev, 1, 0x10c0, &data, 256);
+    let cpls: Vec<_> = (cpls.iter())
+        .map(|c| Completion::decode(c).unwrap())
+        .collect();
+    let fields = |c: &Completion| (c.lower_addr, c.byte_count, c.data.len());
+    let all: Vec<_> = cpls.iter().map(fields).collect();
+    assert_eq!(
+        all,
+        [(0x40, 600, 16), (0, 536, 64), (0, 280, 64), (0, 24, 6)]
+    );
+    let got = cpls
+        .iter()
+        .flat_map(|c| &c.data)
+        .flat_map(|d| d.to_le_bytes());
+    assert!(got.eq(data));
 }
 
 #[test]

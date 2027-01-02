@@ -131,6 +131,7 @@ impl Bridge {
             buses: self.buses(),
             bus_master: self.bus_master(),
             ari: self.reg(pcie::DEVCTL2) & pcie::ARI_FORWARDING != 0,
+            max_payload: 128 << (self.reg(pcie::DEVCTL) >> 5 & 7).min(pcie::MPSS_512),
         }
     }
 

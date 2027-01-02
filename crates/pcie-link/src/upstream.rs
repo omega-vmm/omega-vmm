@@ -24,6 +24,11 @@ pub trait Upstream {
         _ = req;
         Route::RootComplex
     }
+    /// The Max Payload Size of the port that sends the completions of the
+    /// request `route` was last given.
+    fn max_payload(&self) -> usize {
+        tlp::MIN_PAYLOAD
+    }
     /// The request `route` was last given has been carried out, but for its
     /// completion.
     fn served(&mut self) {}
@@ -151,7 +156,7 @@ pub(crate) fn complete<H: Upstream + ?Sized>(
                 upstream.read(requester, addr, &mut data)
             };
             return if done {
-                tlp::read_completions(ROOT, requester, tag, addr, &data)
+                tlp::read_completions(ROOT, requester, tag, addr, &data, upstream.max_payload())
             } else {
                 failed(req, CplStatus::UnsupportedRequest)
             };

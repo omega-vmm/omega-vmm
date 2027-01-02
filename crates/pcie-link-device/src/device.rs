@@ -70,6 +70,7 @@ impl LinkDevice {
             events,
             serving: Arc::clone(&serving),
             in_flight: None,
+            max_payload: tlp::MIN_PAYLOAD,
         };
         let link = DownstreamPort::connect(&addr, CONNECT_TIMEOUT, up)
             .map_err(|e| io::Error::new(e.kind(), format!("{addr}: {e}")))?;

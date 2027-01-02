@@ -36,6 +36,8 @@ pub(crate) struct Router {
     pub(crate) serving: Arc<Readers>,
     /// The one `route` last let through.
     pub(crate) in_flight: Option<InFlight>,
+    /// The Max Payload Size of the root port that one came through.
+    pub(crate) max_payload: usize,
 }
 
 /// What a link reports to the VMM, from a thread that cannot lock the
@@ -156,9 +158,10 @@ impl Upstream for Router {
                 }));
                 return Route::Rejected(CplStatus::CompleterAbort);
             }
-            Destination::RootComplex { iommu } => {
+            Destination::RootComplex { iommu, max_payload } => {
                 let Some(forwarded) = self.root_complex(&routing, req, iommu) else {
                     self.in_flight = Some(in_flight);
+                    self.max_payload = max_payload;
                     return Route::RootComplex;
                 };
                 forwarded
@@ -167,6 +170,10 @@ impl Upstream for Router {
         // What waits for this device's requests is not to wait for the peer.
         drop(in_flight);
         forward(&*peer, &req)
+    }
+
+    fn max_payload(&self) -> usize {
+        self.max_payload
     }
 
     fn served(&mut self) {
