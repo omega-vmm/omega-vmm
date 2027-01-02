@@ -39,6 +39,7 @@ fn bridge(window: RangeInclusive<u64>, buses: RangeInclusive<u8>) -> Bridge {
         buses: Some(buses),
         bus_master: true,
         ari: false,
+        max_payload: 128,
     }
 }
 
@@ -105,7 +106,7 @@ fn is_ur(d: &Destination) -> bool {
 }
 
 fn to_rc(d: &Destination) -> bool {
-    matches!(d, Destination::RootComplex { iommu: true })
+    matches!(d, Destination::RootComplex { iommu: true, .. })
 }
 
 #[test]

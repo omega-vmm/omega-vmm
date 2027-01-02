@@ -22,6 +22,9 @@ pub const DEVCTL2: u16 = 0x28;
 pub const LINKCAP2: u16 = 0x2c;
 /// Link Control 2, and in its upper half Link Status 2.
 pub const LINKCTL2: u16 = 0x30;
+/// Device Capabilities: Max Payload Size Supported, 512 bytes.
+pub const MPSS_512: u32 = 0b010;
+
 /// The capability's length.
 pub const LEN: u16 = 0x3c;
 

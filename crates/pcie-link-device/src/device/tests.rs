@@ -68,7 +68,7 @@ fn device() -> (Addr, Receiver<Request>) {
                     let data: Vec<u8> = (0..u32::from(len))
                         .flat_map(|n| (DATA + n).to_le_bytes())
                         .collect();
-                    for cpl in tlp::read_completions(EP, requester, tag, addr, &data) {
+                    for cpl in tlp::read_completions(EP, requester, tag, addr, &data, 128) {
                         Message::Tlp(cpl).write(&mut link).unwrap();
                     }
                     tx.send(req).unwrap();
@@ -135,6 +135,7 @@ fn root_port(buses: RangeInclusive<u8>, windows: Vec<RangeInclusive<u64>>, below
             buses: Some(buses),
             bus_master: true,
             ari: false,
+            max_payload: 128,
         },
         acs: 0,
         iommu: false,
@@ -403,6 +404,7 @@ fn router(ram: &GuestMemoryMmap, functions: BTreeMap<u8, dma::Memory>) -> Router
         events: Box::new(|_| ()),
         serving: Arc::default(),
         in_flight: None,
+        max_payload: 128,
     }
 }
 
@@ -468,7 +470,7 @@ fn peer() -> (Addr, mpsc::Sender<Vec<u32>>, Receiver<Vec<u32>>) {
             };
             if let Ok((Request::MemRd { addr, .. }, requester, tag)) = Request::decode(&tlp) {
                 let data = DATA.to_le_bytes();
-                for cpl in tlp::read_completions(EP, requester, tag, addr, &data) {
+                for cpl in tlp::read_completions(EP, requester, tag, addr, &data, 128) {
                     Message::Tlp(cpl).write(&mut tx).unwrap();
                 }
             }
@@ -530,6 +532,7 @@ impl Peers {
                 buses: Some(bus..=bus),
                 bus_master: true,
                 ari: false,
+                max_payload: 128,
             },
             acs,
             iommu: false,
@@ -543,6 +546,7 @@ impl Peers {
                 buses: Some(1..=3),
                 bus_master: true,
                 ari: false,
+                max_payload: 128,
             },
             ports: vec![
                 port("sw0.0", 2, 0xc000_0000..=0xc00f_ffff, &self.a),
@@ -600,6 +604,40 @@ fn a_switch_routes_requests_between_peers_and_completions_back() {
     assert_eq!(p.at_b(), read);
     let cpl = p.at_a();
     assert_eq!((cpl.requester, cpl.tag, cpl.data), (A, 5, vec![DATA]));
+}
+
+#[test]
+fn the_root_port_completes_reads_by_its_payload_size() {
+    let ram = ram();
+    let data: Vec<u8> = (0..1024_u32).map(|n| (n / 4) as u8).collect();
+    ram.write_slice(&data, GuestAddress(DMA)).unwrap();
+    let p = Peers::new(&ram);
+    p.a.requesters(A, &mut Vec::new());
+    for max_payload in [128, 512] {
+        let mut root = root_port(
+            0..=3,
+            Vec::new(),
+            Node::Link(Arc::<LinkDevice>::clone(&p.a)),
+        );
+        if let Node::Port { bridge, .. } = &mut root {
+            bridge.max_payload = max_payload;
+        }
+        p.routing.set(Routing::new(vec![root]));
+        p.send(&DeviceRequest::Read {
+            requester: A,
+            tag: 5,
+            addr: DMA,
+            len: data.len(),
+            translated: false,
+        });
+        let mut got = Vec::new();
+        while got.len() < data.len() {
+            let cpl = p.at_a();
+            assert_eq!(cpl.data.len() * 4, max_payload);
+            got.extend(cpl.data.iter().flat_map(|d| d.to_le_bytes()));
+        }
+        assert_eq!(got, data);
+    }
 }
 
 #[test]

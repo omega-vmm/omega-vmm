@@ -261,13 +261,15 @@ impl ConfigSpace {
     pub fn pcie_cap(&mut self, kind: PortType, port: u8, slot: Option<u16>) -> u16 {
         use pcie::{
             ARI_FORWARDING, DEVCAP, DEVCAP2, DEVCTL, DEVCTL2, LEN, LINKCAP, LINKCAP2, LINKCTL,
-            LINKCTL2, ROOTCTL, SLOT_POWER_OFF, SLOTCAP, SLOTCTL,
+            LINKCTL2, MPSS_512, ROOTCTL, SLOT_POWER_OFF, SLOTCAP, SLOTCTL,
         };
         let off = self.cap(CAP_PCIE, LEN);
         let downstream = matches!(kind, PortType::RootPort | PortType::Downstream);
         let caps = 2 | (kind as u32) << 4 | u32::from(slot.is_some()) << 8;
         self.set_bits(off, caps << 16);
-        self.reg(off + DEVCAP, 1 << 15, 0);
+        let bridge = downstream || kind == PortType::Upstream;
+        let mpss = if bridge { MPSS_512 } else { 0 };
+        self.reg(off + DEVCAP, 1 << 15 | mpss, 0);
         self.reg(off + DEVCTL, 0x2810, 0x7fff);
         self.w1c(off + DEVCTL, 0xf << 16);
         let reporting = if downstream {
