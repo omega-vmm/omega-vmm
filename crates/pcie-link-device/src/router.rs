@@ -12,6 +12,7 @@ use pcie_link::tlp::{self, Completion, CplStatus, DeviceRequest};
 use pcie_link::{Route, Upstream};
 use std::io;
 use std::ops::RangeInclusive;
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, Permissions};
 
@@ -119,6 +120,25 @@ impl Router {
     }
 }
 
+/// Writes `data` at `addr`, for a guest that polls memory: on PCI Express it
+/// sees no posted write before those ahead of it, and drivers count on one
+/// write's end to come last too. A host's CPU may reorder plain stores.
+fn write_in_order(
+    mem: &impl Bytes<GuestAddress, E = vm_memory::GuestMemoryError>,
+    addr: u64,
+    data: &[u8],
+) -> Result<(), vm_memory::GuestMemoryError> {
+    // The end is what one aligned store of 8 bytes can write.
+    let end = (addr + data.len() as u64).saturating_sub(1) & !7;
+    let (body, tail) = data.split_at(end.saturating_sub(addr) as usize);
+    fence(Ordering::Release);
+    if !body.is_empty() {
+        mem.write_slice(body, GuestAddress(addr))?;
+        fence(Ordering::Release);
+    }
+    mem.write_slice(tail, GuestAddress(addr + body.len() as u64))
+}
+
 fn forward(peer: &dyn Peer, req: &DeviceRequest) -> Route {
     log::debug!("{req} -> peer");
     match peer.forward(req.encode()) {
@@ -198,7 +218,7 @@ impl Upstream for Router {
 
     fn write(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
         if let Some(mem) = self.memory(requester)
-            && let Err(e) = mem.write_slice(data, GuestAddress(addr))
+            && let Err(e) = write_in_order(&mem, addr, data)
         {
             warn!("DMA write of {} bytes at {addr:#x}: {e}", data.len());
         }
@@ -230,7 +250,7 @@ impl Upstream for Router {
 
     fn write_translated(&mut self, requester: Bdf, addr: u64, data: &[u8]) {
         if self.ats(requester).is_some()
-            && let Err(e) = self.translated.write_slice(data, GuestAddress(addr))
+            && let Err(e) = write_in_order(&self.translated, addr, data)
         {
             warn!(
                 "translated DMA write of {} bytes at {addr:#x}: {e}",
@@ -265,5 +285,57 @@ impl Upstream for Router {
 
     fn link_down(&mut self) {
         (self.events)(Event::Gone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_of_any_size_and_place_is_whole() {
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        for at in 0..17 {
+            for len in 0..40 {
+                mem.write_slice(&[0xff; 64], GuestAddress(0)).unwrap();
+                let data: Vec<u8> = (1..=len).collect();
+                write_in_order(&mem, at, &data).unwrap();
+                let mut got = [0; 64];
+                mem.read_slice(&mut got, GuestAddress(0)).unwrap();
+                let mut want = [0xff; 64];
+                want[at as usize..][..data.len()].copy_from_slice(&data);
+                assert_eq!(got, want, "{len} bytes at {at}");
+            }
+        }
+    }
+
+    /// Without order this fails at once with optimizations, on arm64, and
+    /// seldom without them.
+    ///
+    /// As a guest that polls the end of a write does, and then reads the rest
+    /// and the write before.
+    #[test]
+    fn the_end_of_a_write_is_seen_last() {
+        const ROUNDS: u64 = 500_000;
+        // Cache lines of their own, which is where a CPU reorders.
+        const END: u64 = 0x1000 + 128 - 8;
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let word = |at, order| mem.load::<u64>(GuestAddress(at), order).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for round in 1..=ROUNDS {
+                    write_in_order(&mem, 0x2000, &round.to_le_bytes().repeat(64)).unwrap();
+                    write_in_order(&mem, 0x1000, &round.to_le_bytes().repeat(16)).unwrap();
+                }
+            });
+            let mut seen = 0;
+            while seen < ROUNDS {
+                seen = u64::from_le(word(END, Ordering::Acquire));
+                for at in [0x1000, 0x1038, 0x2000, 0x2100, 0x21f8] {
+                    let old = u64::from_le(word(at, Ordering::Relaxed));
+                    assert!(old >= seen, "{at:#x} has {old} when the end has {seen}");
+                }
+            }
+        });
     }
 }
