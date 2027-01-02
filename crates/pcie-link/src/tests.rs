@@ -1,5 +1,5 @@
 use super::*;
-use crate::tlp::{self, Completion, Request};
+use crate::tlp::{self, Completion, DeviceRequest, Request};
 use pci_spec::Bdf;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -22,6 +22,21 @@ fn messages_round_trip() {
     assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Tlp(tlp)));
     assert_eq!(Message::read(&mut rx).unwrap(), Some(Message::Reset));
     assert_eq!(Message::read(&mut rx).unwrap(), None);
+}
+
+#[test]
+fn a_message_is_whole_once_all_of_it_is_there() {
+    let mut bytes = Vec::new();
+    Message::Tlp(vec![1, 2, 3]).encode(&mut bytes);
+    for n in 0..bytes.len() {
+        assert!(!Message::is_whole(&bytes[..n]), "{n} bytes");
+    }
+    assert!(Message::is_whole(&bytes));
+    Message::Reset.encode(&mut bytes);
+    assert!(Message::is_whole(&bytes));
+    assert!(Message::is_whole(&bytes[16..]));
+    // It would be longer than any is, which reading it finds.
+    assert!(Message::is_whole(&[0, 0xff, 0xff, 0xff]));
 }
 
 /// Whenever it comes: many times, each a little later into the read.
@@ -112,6 +127,35 @@ fn connected(
 }
 
 const WAIT: Duration = Duration::from_secs(5);
+
+/// The requests come in one write, and one of them in two.
+#[test]
+fn requests_that_come_together_complete_in_order() {
+    let (_port, mut device, _down) = connected("together", WAIT);
+    let read = |tag| DeviceRequest::Read {
+        requester: Bdf::new(1, 0, 0),
+        tag,
+        addr: 0x1000,
+        len: 4,
+        translated: false,
+    };
+    let mut bytes = Vec::new();
+    for tag in 0..100 {
+        Message::Tlp(read(tag).encode()).encode(&mut bytes);
+    }
+    let (most, rest) = bytes.split_at(bytes.len() - 5);
+    let mut tx = device.try_clone().unwrap();
+    let mut completed = |tag| {
+        let Some(Message::Tlp(tlp)) = Message::read(&mut device).unwrap() else {
+            panic!("no completion");
+        };
+        assert_eq!(Completion::decode(&tlp).unwrap().tag, tag);
+    };
+    tx.write_all(most).unwrap();
+    (0..99).for_each(&mut completed);
+    tx.write_all(rest).unwrap();
+    completed(99);
+}
 
 #[test]
 fn a_device_that_reads_nothing_loses_its_link() {
