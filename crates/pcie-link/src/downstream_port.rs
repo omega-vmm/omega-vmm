@@ -5,7 +5,7 @@ use log::{debug, warn};
 use pci_spec::Bdf;
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, BufReader, Write as _};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 /// How long the device has to answer, or to read what it is sent. Long
 /// enough for a simulated device in a waveform trace.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much of what the device sends is read at a time, and of completions for
+/// it written.
+const BATCH: usize = 1 << 16;
 
 thread_local! {
     /// This thread serves a device's requests.
@@ -41,6 +45,24 @@ impl Shared {
     /// `TIMEOUT` the link goes down, as part of `m` may have gone.
     fn send(&self, m: &Message) -> io::Result<()> {
         let sent = m.write(&mut self.tx.lock().unwrap());
+        self.sent(sent)
+    }
+
+    /// Sends the completions in `batch`, which it empties, unless a reset has
+    /// begun since there had been `resets`: that ended their requests.
+    fn complete(&self, batch: &mut Vec<u8>, resets: u64) -> io::Result<()> {
+        let mut tx = self.tx.lock().unwrap();
+        let sent = if self.state.lock().unwrap().resets == resets {
+            tx.write_all(batch)
+        } else {
+            Ok(())
+        };
+        drop(tx);
+        batch.clear();
+        self.sent(sent)
+    }
+
+    fn sent(&self, sent: io::Result<()>) -> io::Result<()> {
         if let Err(e) = &sent {
             if !self.state.lock().unwrap().closed {
                 warn!("link: down, as a send failed: {e}");
@@ -393,10 +415,21 @@ impl Drop for DownstreamPort {
 }
 
 /// Collects the device's completions and serves its requests, until the
-/// link goes down.
-fn serve<H: Upstream>(mut rx: Stream, shared: &Shared, mut upstream: H) {
+/// link goes down. The completions of requests that came together go
+/// together, before it waits for more.
+fn serve<H: Upstream>(rx: Stream, shared: &Shared, mut upstream: H) {
     SERVING.set(true);
+    let mut rx = BufReader::with_capacity(BATCH, rx);
+    let (mut batch, mut resets) = (Vec::new(), 0);
     loop {
+        let waits = !Message::is_whole(rx.buffer());
+        if (waits || batch.len() >= BATCH)
+            && !batch.is_empty()
+            && let Err(e) = shared.complete(&mut batch, resets)
+        {
+            warn!("link: {e}");
+            break;
+        }
         let tlp = match Message::read(&mut rx) {
             Ok(Some(Message::Tlp(tlp))) => tlp,
             Ok(Some(Message::Reset)) => {
@@ -409,6 +442,19 @@ fn serve<H: Upstream>(mut rx: Stream, shared: &Shared, mut upstream: H) {
                 break;
             }
         };
+        let (now, closing) = {
+            let s = shared.state.lock().unwrap();
+            (s.resets, s.closing)
+        };
+        // Of what was read before the port took the link down, no more is
+        // served.
+        if closing {
+            break;
+        }
+        if now != resets {
+            batch.clear();
+            resets = now;
+        }
         if tlp::is_completion(&tlp) {
             match Completion::decode(&tlp) {
                 Ok(cpl) if cpl.requester == ROOT => {
@@ -434,12 +480,8 @@ fn serve<H: Upstream>(mut rx: Stream, shared: &Shared, mut upstream: H) {
             }
             Err(e) => refuse(&mut upstream, &e),
         };
-        if let Err(e) = cpls
-            .into_iter()
-            .try_for_each(|c| shared.send(&Message::Tlp(c)))
-        {
-            warn!("link: {e}");
-            break;
+        for cpl in cpls {
+            Message::Tlp(cpl).encode(&mut batch);
         }
     }
     let mut closing = false;
