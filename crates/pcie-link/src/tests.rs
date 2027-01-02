@@ -4,7 +4,7 @@ use pci_spec::Bdf;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 fn pair() -> (Stream, Stream) {
@@ -116,14 +116,24 @@ fn connected(
     name: &str,
     timeout: Duration,
 ) -> (DownstreamPort, Stream, mpsc::Receiver<&'static str>) {
+    let (tx, down) = mpsc::channel();
+    let (port, device) = connected_to(name, timeout, Nothing(tx));
+    (port, device, down)
+}
+
+/// A port above `upstream`, and the device's end of its link.
+fn connected_to<H: Upstream + Send + 'static>(
+    name: &str,
+    timeout: Duration,
+    upstream: H,
+) -> (DownstreamPort, Stream) {
     let sock = std::env::temp_dir().join(format!("pcie-link-{name}-{}.sock", std::process::id()));
     let addr = Addr::Unix(sock.clone());
     let listener = addr.listen().unwrap();
     let device = std::thread::spawn(move || listener.accept().unwrap());
-    let (tx, down) = mpsc::channel();
-    let port = DownstreamPort::connect_with(&addr, Duration::ZERO, Nothing(tx), timeout).unwrap();
+    let port = DownstreamPort::connect_with(&addr, Duration::ZERO, upstream, timeout).unwrap();
     std::fs::remove_file(sock).unwrap();
-    (port, device.join().unwrap(), down)
+    (port, device.join().unwrap())
 }
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -261,4 +271,149 @@ fn a_device_cannot_answer_more_than_it_is_asked() {
         send(&mut device, last);
         assert_eq!(read.join().unwrap().unwrap().data, [1, 2]);
     });
+}
+
+/// A DW of memory at every address, and what reaches it or is an MSI. Once
+/// it is at `GATE`, a read says so and waits to go on.
+struct Word {
+    data: [u8; 4],
+    seen: Arc<Mutex<Vec<(&'static str, u32)>>>,
+    at_gate: mpsc::Sender<()>,
+    go_on: mpsc::Receiver<()>,
+}
+
+const GATE: u64 = 0x2000;
+const MSI: u64 = 0xfee0_0000;
+
+impl Upstream for Word {
+    fn read(&mut self, _: Bdf, addr: u64, data: &mut [u8]) -> bool {
+        if addr == GATE {
+            self.at_gate.send(()).unwrap();
+            self.go_on.recv().unwrap();
+        }
+        data.copy_from_slice(&self.data);
+        true
+    }
+    fn write(&mut self, _: Bdf, _: u64, data: &[u8]) {
+        self.data.copy_from_slice(data);
+        let data = u32::from_le_bytes(self.data);
+        self.seen.lock().unwrap().push(("write", data));
+    }
+    fn is_msi(&self, addr: u64) -> bool {
+        addr == MSI
+    }
+    fn msi(&mut self, _: u64, data: u32) {
+        self.seen.lock().unwrap().push(("msi", data));
+    }
+}
+
+const EP: Bdf = Bdf::new(1, 0, 0);
+
+fn device_read(tag: u8, addr: u64) -> Message {
+    Message::Tlp(
+        DeviceRequest::Read {
+            requester: EP,
+            tag,
+            addr,
+            len: 4,
+            translated: false,
+        }
+        .encode(),
+    )
+}
+
+fn device_write(addr: u64, data: u32) -> Message {
+    Message::Tlp(
+        DeviceRequest::Write {
+            requester: EP,
+            addr,
+            data: data.to_le_bytes().to_vec(),
+            translated: false,
+        }
+        .encode(),
+    )
+}
+
+fn send_together(device: &mut Stream, messages: &[Message]) {
+    let mut bytes = Vec::new();
+    for m in messages {
+        m.encode(&mut bytes);
+    }
+    device.write_all(&bytes).unwrap();
+}
+
+#[test]
+fn what_comes_together_is_done_in_order() {
+    let (seen, (at_gate, _gate), (_go, go_on)) = (Arc::default(), mpsc::channel(), mpsc::channel());
+    let word = Word {
+        data: [0; 4],
+        seen: Arc::clone(&seen),
+        at_gate,
+        go_on,
+    };
+    let (port, mut device) = connected_to("in-order", WAIT, word);
+    // A read behind each write to its address, and an MSI behind both.
+    let messages: Vec<_> = (0..100)
+        .flat_map(|n| {
+            [
+                device_write(0x1000, n),
+                device_read(n as u8, 0x1000),
+                device_write(MSI, n),
+            ]
+        })
+        .collect();
+    send_together(&mut device, &messages);
+    for n in 0..100 {
+        let Some(Message::Tlp(tlp)) = Message::read(&mut device).unwrap() else {
+            panic!("no completion");
+        };
+        let cpl = Completion::decode(&tlp).unwrap();
+        assert_eq!((u32::from(cpl.tag), cpl.data), (n, vec![n]));
+    }
+    // A CPU that has a completion sees the writes before it.
+    std::thread::scope(|s| {
+        let cpu = s.spawn(|| {
+            port.request(&Request::read(0x3000, 4)).unwrap();
+            seen.lock().unwrap().clone()
+        });
+        let Some(Message::Tlp(tlp)) = Message::read(&mut device).unwrap() else {
+            panic!("no request");
+        };
+        let (_, requester, tag) = Request::decode(&tlp).unwrap();
+        let mut messages: Vec<_> = (100..200).map(|n| device_write(0x1000, n)).collect();
+        let cpls = tlp::read_completions(EP, requester, tag, 0x3000, &[0; 4], 128);
+        messages.extend(cpls.into_iter().map(Message::Tlp));
+        send_together(&mut device, &messages);
+        let first = (0..100).flat_map(|n| [("write", n), ("msi", n)]);
+        let all: Vec<_> = first.chain((100..200).map(|n| ("write", n))).collect();
+        assert_eq!(cpu.join().unwrap(), all);
+    });
+}
+
+#[test]
+fn a_reset_drops_the_completions_still_to_go() {
+    let ((at_gate, gate), (go, go_on)) = (mpsc::channel(), mpsc::channel());
+    let word = Word {
+        data: [0; 4],
+        seen: Arc::default(),
+        at_gate,
+        go_on,
+    };
+    let (port, mut device) = connected_to("dropped", WAIT, word);
+    let reads = [device_read(1, 0x1000), device_read(2, GATE)];
+    send_together(&mut device, &reads);
+    gate.recv_timeout(WAIT).unwrap();
+    // The first is done, and the second under way.
+    port.begin_reset();
+    go.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    port.send_reset().unwrap();
+    assert_eq!(Message::read(&mut device).unwrap(), Some(Message::Reset));
+    Message::Reset.write(&mut device).unwrap();
+    port.await_reset().unwrap();
+    device_read(3, 0x1000).write(&mut device).unwrap();
+    let Some(Message::Tlp(tlp)) = Message::read(&mut device).unwrap() else {
+        panic!("no completion");
+    };
+    assert_eq!(Completion::decode(&tlp).unwrap().tag, 3);
 }
